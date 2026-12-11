@@ -213,8 +213,7 @@ impl Session {
             let tool = message.tool.as_mut().unwrap();
             // Keep the streamed argument order when the validated execution
             // arguments are equivalent; canonical JSON may sort object keys.
-            let keep_preview = matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored")
-                && serde_json::from_str::<serde_json::Value>(&message.text).ok()
+            let keep_preview = tool.draft && serde_json::from_str::<serde_json::Value>(&message.text).ok()
                     .zip(serde_json::from_str::<serde_json::Value>(&detail).ok())
                     .is_some_and(|(streamed, validated)| streamed == validated);
             if tool.draft && !keep_preview && tool.name != "write_file" && message.text != detail
@@ -1223,10 +1222,10 @@ impl Agenthera {
                                                 Some(_) => ("Failed", RED),
                                             };
                                             let metrics = tool.output_meter.label(true).or_else(|| message.meter.label(false));
-                                            let preview = if writing && tool.draft { write_preview(&message.text) } else { None };
+                                            let preview = if writing { write_preview(&message.text) } else { None };
                                             let source = if writing {
-                                                if tool.draft { preview.as_ref().and_then(|p| p.content.as_deref()) }
-                                                else { message.text.split_once("\n\n").map(|(_, text)| text) }
+                                                preview.as_ref().and_then(|p| p.content.as_deref())
+                                                    .or_else(|| if !tool.draft { message.text.split_once("\n\n").map(|(_, text)| text) } else { None })
                                             } else if tool.title.starts_with("Read ") {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
@@ -1250,29 +1249,32 @@ impl Agenthera {
                                                         plain_output(ui, "review", review);
                                                     }
                                                     muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
-                                                    if writing && tool.draft {
+                                                    if writing {
                                                         if let Some(preview) = &preview {
                                                             if let Some(content) = &preview.content {
-                                                                source_output(ui, "arguments", preview.path.as_deref(), content);
+                                                                source_output(ui, "arguments", preview.path.as_deref(), preview.language.as_deref(), content);
                                                             } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
+                                                        } else if !tool.draft {
+                                                            if let Some((path, content)) = message.text.split_once("\n\n") {
+                                                                source_output(ui, "arguments", Some(path), None, content);
+                                                            } else { plain_output(ui, "arguments", &message.text); }
                                                         } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
-                                                    } else if tool.title.starts_with("Write ") {
-                                                        if let Some((path, content)) = message.text.split_once("\n\n") {
-                                                            source_output(ui, "arguments", Some(path), content);
-                                                        } else { plain_output(ui, "arguments", &message.text); }
                                                     } else if editing {
                                                         if let Some(preview) = &edit_args {
                                                             render_edit_preview(ui, preview, matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch "));
-                                                        } else if tool.draft {
-                                                            muted(ui, "Waiting for edit arguments…");
+                                                        } else if tool.draft || message.text.trim_start().starts_with('{') {
+                                                            highlighted_output(ui, "arguments", &message.text, Some("json"));
                                                         } else { plain_output(ui, "arguments", &message.text); }
-                                                    } else if tool.draft {
+                                                    } else if tool.draft || message.text.trim_start().starts_with('{') {
                                                         highlighted_output(ui, "arguments", &message.text, Some("json"));
+                                                    } else if let Some(arguments) = &tool.arguments {
+                                                        highlighted_output(ui, "arguments", arguments, Some("json"));
                                                     } else { plain_output(ui, "arguments", &message.text); }
                                                     if !tool.live_output.is_empty() {
                                                         muted(ui, if tool.output.is_none() { "Live output" } else { "Partial output" });
                                                         if let Some(path) = tool.title.strip_prefix("Read ") {
-                                                            file_output(ui, "live_output", &tool.live_output, Some(path));
+                                                            let language = declared_language(tool.arguments.as_deref().unwrap_or(&message.text));
+                                                            file_output(ui, "live_output", &tool.live_output, language.as_deref().or(Some(path)));
                                                         } else { plain_output(ui, "live_output", &tool.live_output); }
                                                     }
                                                     if let Some(texture) = &tool.screenshot {
@@ -1282,8 +1284,17 @@ impl Agenthera {
                                                         muted(ui, "Result");
                                                         if let Some(path) = tool.title.strip_prefix("Read ").filter(|_| tool.success) {
                                                             let (source, footer) = read_page_parts(output);
-                                                            file_output(ui, "result", source, Some(path));
+                                                            let language = declared_language(tool.arguments.as_deref().unwrap_or(&message.text));
+                                                            file_output(ui, "result", source, language.as_deref().or(Some(path)));
                                                             if let Some(footer) = footer { muted(ui, footer); }
+                                                        } else if editing && tool.success {
+                                                            if let Some((summary, source)) = output.split_once("\nUpdated source anchors (first changed area):\n") {
+                                                                plain_output(ui, "result", summary);
+                                                                let (source, footer) = read_page_parts(source);
+                                                                let language = edit_args.as_ref().and_then(|p| p.language.as_deref().or(p.path.as_deref()));
+                                                                file_output(ui, "updated_source", source, language);
+                                                                if let Some(footer) = footer { muted(ui, footer); }
+                                                            } else { plain_output(ui, "result", output); }
                                                         } else { plain_output(ui, "result", output); }
                                                     }
                                                 });
@@ -1452,33 +1463,29 @@ fn partial_string(input: &str) -> Option<(String, usize, bool)> {
     None
 }
 
-// Decode partial JSON strings in write_file arguments without executing or modifying them.
-// Only top-level string fields are expected by this tool.
+// Shared prefix parser for all source-generating tool arguments.
 #[derive(Default)]
-struct WritePreview { path: Option<String>, content: Option<String> }
+struct WritePreview { path: Option<String>, language: Option<String>, content: Option<String> }
 
-fn write_preview(raw: &str) -> Option<WritePreview> {
-    let mut rest = raw.trim_start().strip_prefix('{')?.trim_start();
-    let mut preview = WritePreview::default();
-    // Both fields may arrive in either order. Preserve already decoded fields
-    // even if the next JSON key/value or escape has not arrived yet.
-    loop {
-        let Some((key, consumed, true)) = partial_string(rest) else { break; };
-        let Some(value_text) = rest[consumed..].trim_start().strip_prefix(':') else { break; };
-        rest = value_text.trim_start();
-        let Some((value, consumed, complete)) = partial_string(rest) else { break; };
-        match key.as_str() {
-            "path" if complete => preview.path = Some(value),
-            "content" => preview.content = Some(value),
-            _ => {}
-        }
-        if !complete { break; }
-        let Some(next) = rest[consumed..].trim_start().strip_prefix(',') else { break; };
-        rest = next.trim_start();
-    }
-    Some(preview)
+fn complete_string(value: &PreviewValue, field: &str) -> Option<String> {
+    value.field(field).and_then(PreviewValue::string)
+        .filter(|(_, complete)| *complete).map(|(text, _)| text.to_owned())
 }
 
+fn declared_language(raw: &str) -> Option<String> {
+    let (value, _, _) = partial_value(raw, 0)?;
+    complete_string(&value, "language").filter(|s| !s.trim().is_empty())
+}
+
+fn write_preview(raw: &str) -> Option<WritePreview> {
+    let (value, _, _) = partial_value(raw, 0)?;
+    if !matches!(&value, PreviewValue::Object(_)) { return None; }
+    Some(WritePreview {
+        path: complete_string(&value, "path"),
+        language: complete_string(&value, "language").filter(|s| !s.trim().is_empty()),
+        content: value.field("content").and_then(PreviewValue::string).map(|(text, _)| text.to_owned()),
+    })
+}
 
 #[derive(Default)]
 struct EditFragment {
@@ -1491,7 +1498,7 @@ struct EditFragment {
 }
 
 #[derive(Default)]
-struct EditPreview { path: Option<String>, fragments: Vec<EditFragment> }
+struct EditPreview { path: Option<String>, language: Option<String>, fragments: Vec<EditFragment> }
 
 // Preserve the order and completion state of streamed fields. In particular,
 // an opening quote is not a completed empty replacement (a deletion).
@@ -1604,12 +1611,14 @@ fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
     } else if value.field("old_text").is_some() || value.field("new_text").is_some() {
         vec![fragment(&value)]
     } else { Vec::new() };
-    Some(EditPreview { path, fragments })
+    let language = complete_string(&value, "language").filter(|s| !s.trim().is_empty());
+    Some(EditPreview { path, language, fragments })
 }
 
 fn render_edit_preview(ui: &mut egui::Ui, preview: &EditPreview, patch: bool) {
     if let Some(path) = &preview.path { muted(ui, path); }
     else { muted(ui, "Waiting for file path…"); }
+    if let Some(language) = &preview.language { ui.label(RichText::new(language).color(PURPLE).size(11.0)); }
     if !preview.fragments.iter().any(|f| f.old.is_some() || f.new.is_some()) {
         muted(ui, "Waiting for source fragments…");
     }
@@ -1631,7 +1640,7 @@ fn render_edit_preview(ui: &mut egui::Ui, preview: &EditPreview, patch: bool) {
                 if !text.is_empty() {
                     // Keep one visual row per source line, including while
                     // replacement text is streaming. Long rows scroll sideways.
-                    file_output(ui, id, text, preview.path.as_deref());
+                    file_output(ui, id, text, preview.language.as_deref().or(preview.path.as_deref()));
                 } else if !complete {
                     muted(ui, "Waiting for source text…");
                 } else if added { muted(ui, "Empty replacement (deletion)"); }
@@ -1648,9 +1657,10 @@ fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     });
 }
 
-fn source_output(ui: &mut egui::Ui, id: &str, path: Option<&str>, source: &str) {
+fn source_output(ui: &mut egui::Ui, id: &str, path: Option<&str>, language: Option<&str>, source: &str) {
     if let Some(path) = path { muted(ui, path); }
-    file_output(ui, id, source, path);
+    if let Some(language) = language { ui.label(RichText::new(language).color(PURPLE).size(11.0)); }
+    file_output(ui, id, source, language.or(path));
 }
 
 fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
@@ -1831,6 +1841,12 @@ contexts:
       with_prototype:
         - match: '(?i)(?=</script\s*>)'
           pop: true
+    - match: '(?i)<style\b[^>]*>'
+      scope: entity.name.tag.html
+      push: scope:source.css
+      with_prototype:
+        - match: '(?i)(?=</style\s*>)'
+          pop: true
     - include: scope:text.html.basic
 "#;
 
@@ -1838,8 +1854,13 @@ fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, 
     // File names (Makefile, Dockerfile, etc.) matter as well as extensions.
     let filename = language.rsplit(['/', '\\']).next().unwrap_or(language);
     let token = Path::new(filename).extension().and_then(|e| e.to_str()).unwrap_or(filename).to_ascii_lowercase();
+    if matches!(token.as_str(), "plaintext" | "plain text" | "text" | "txt" | "none") {
+        return syntaxes.find_syntax_plain_text();
+    }
     let preferred = match token.as_str() {
-        "js" | "mjs" | "cjs" | "javascript" => syntaxes.find_syntax_by_name("Agenthera JavaScript"),
+        "js" | "mjs" | "cjs" | "javascript" | "jsx" => syntaxes.find_syntax_by_name("Agenthera JavaScript"),
+        "ts" | "tsx" | "typescript" | "mts" | "cts" => syntaxes.find_syntax_by_name("TypeScript")
+            .or_else(|| syntaxes.find_syntax_by_name("Agenthera JavaScript")),
         "html" | "htm" => syntaxes.find_syntax_by_name("Agenthera HTML"),
         _ => None,
     };
@@ -1852,7 +1873,14 @@ fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, 
                 "htm" | "vue" | "svelte" => "html",
                 "jsonc" => "json",
                 "yml" => "yaml",
-                "psm1" | "psd1" => "ps1",
+                "psm1" | "psd1" | "powershell" => "ps1",
+                "shell" | "bash" | "sh" | "zsh" => "sh",
+                "c++" => "cpp",
+                "c#" | "csharp" => "cs",
+                "python" => "py",
+                "rust" => "rs",
+                "markdown" => "md",
+                "dockerfile" => "Dockerfile",
                 _ => return None,
             };
             if alias == "js" {
@@ -1888,7 +1916,68 @@ fn source_line_count(text: &str) -> usize {
     text.lines().count()
 }
 
+// JSON tool arguments need stable lexical colors even before a string,
+// number, key or nested object is complete. Never parse/reformat the payload.
+fn json_argument_job(text: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    let mut objects = Vec::new();
+    let mut key = false;
+    while pos < bytes.len() {
+        let start = pos;
+        let color = match bytes[pos] {
+            b'"' => {
+                pos += 1;
+                let mut escaped = false;
+                while pos < bytes.len() {
+                    let byte = bytes[pos];
+                    pos += 1;
+                    if escaped { escaped = false; }
+                    else if byte == b'\\' { escaped = true; }
+                    else if byte == b'"' { break; }
+                }
+                if key { PURPLE } else { GREEN }
+            }
+            b'{' | b'[' => {
+                let object = bytes[pos] == b'{';
+                objects.push(object);
+                key = object;
+                pos += 1;
+                MUTED
+            }
+            b'}' | b']' => {
+                objects.pop();
+                key = false;
+                pos += 1;
+                MUTED
+            }
+            b':' => { key = false; pos += 1; MUTED }
+            b',' => { key = objects.last() == Some(&true); pos += 1; MUTED }
+            b'-' | b'0'..=b'9' => {
+                pos += 1;
+                while pos < bytes.len() && matches!(bytes[pos], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') { pos += 1; }
+                Color32::from_rgb(224, 184, 104)
+            }
+            b't' | b'f' | b'n' => {
+                pos += 1;
+                while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() { pos += 1; }
+                Color32::from_rgb(224, 184, 104)
+            }
+            _ => {
+                pos += text[pos..].chars().next().unwrap().len_utf8();
+                TEXT
+            }
+        };
+        job.append(&text[start..pos], 0.0, egui::text::TextFormat {
+            font_id: FontId::monospace(13.0), color, ..Default::default()
+        });
+    }
+    job
+}
+
 fn highlighted_job(text: &str, language: &str, numbered: bool) -> egui::text::LayoutJob {
+    if !numbered && language.eq_ignore_ascii_case("json") { return json_argument_job(text); }
     use syntect::{easy::HighlightLines, highlighting::ThemeSet, util::LinesWithEndings};
     static THEMES: std::sync::OnceLock<ThemeSet> = std::sync::OnceLock::new();
     let syntaxes = syntax_set();
@@ -2305,6 +2394,38 @@ mod activity_tests {
         assert!(footer.unwrap().contains("next byte offset: 3"));
         let preview = write_preview(r#"{"path":"site.css","content":"a\n\nb"#).unwrap();
         assert_eq!(source_line_count(preview.content.as_deref().unwrap()), 3);
+    }
+
+    #[test]
+    fn source_tool_language_overrides_filename_during_streaming_and_after_start() {
+        let raw = r#"{"path":"example.txt","language":"javascript","content":"const answer = 42;"#;
+        let preview = write_preview(raw).unwrap();
+        assert_eq!(preview.language.as_deref(), Some("javascript"));
+        let code = preview.content.as_deref().unwrap();
+        let job = highlighted_job(code, preview.language.as_deref().unwrap(), false);
+        assert_ne!(token_color(&job, "const"), token_color(&job, "42"));
+        let plain = highlighted_job(code, "plaintext", false);
+        assert_eq!(token_color(&plain, "const"), token_color(&plain, "42"));
+        let mut chat = session();
+        let complete = format!("{raw}\"}}");
+        chat.tool_draft(11, "write_file", &complete, Instant::now());
+        let validated = serde_json::from_str::<serde_json::Value>(&complete).unwrap().to_string();
+        chat.start_tool(11, "Write example.txt".into(), validated);
+        assert_eq!(write_preview(&chat.messages[0].text).unwrap().language.as_deref(), Some("javascript"));
+        let edit = partial_edit_preview(r#"{"path":"example.txt","language":"css","ranges":[{"start":"1:aaaaaaaa"}],"texts":[".card { color: red;"#).unwrap();
+        assert_eq!(edit.language.as_deref(), Some("css"));
+        assert_eq!(edit.fragments[0].new.as_deref(), Some(".card { color: red;"));
+    }
+
+    #[test]
+    fn json_argument_colors_preserve_incomplete_nested_unicode() {
+        let raw = r#"{"program":"cargo","args":["build","🦀"],"limit":42,"enabled":true,"partial":"abc\"#;
+        let job = json_argument_job(raw);
+        assert_eq!(job.text, raw);
+        assert_ne!(token_color(&job, "program"), token_color(&job, "cargo"));
+        assert_ne!(token_color(&job, "cargo"), token_color(&job, "42"));
+        assert_eq!(token_color(&job, "🦀"), token_color(&job, "cargo"));
+        assert_eq!(token_color(&job, "abc"), token_color(&job, "cargo"));
     }
 
     #[test]
