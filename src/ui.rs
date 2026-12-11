@@ -1183,6 +1183,7 @@ impl Agenthera {
                                             let (status, color) = match &tool.output {
                                                 None if tool.draft => ("Generating", PURPLE),
                                                 None => ("Running", PURPLE),
+                                                Some(output) if tool.success && output.starts_with("Partially ") => ("Partial", PURPLE),
                                                 Some(_) if tool.success => ("Completed", GREEN),
                                                 Some(_) => ("Failed", RED),
                                             };

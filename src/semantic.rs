@@ -218,17 +218,21 @@ impl Scope {
                 if !edits.contains_key(&key) && edits.len() >= MAX_EDITS { return Err("Proposal exceeds 16 files.".into()); }
                 let before = match edits.get(&key) { Some(e) => e.before.clone(), None => utf8(&actual)? };
                 let current = edits.get(&key).map_or(before.as_str(), |e| e.after.as_str());
+                let mut report = String::new();
                 let after = if name == "write_file" {
                     if args["overwrite"].as_bool() != Some(true) { return Err("Use edit_file or apply_patch for existing files; overwrite=true is required for a complete replacement.".into()); }
                     let after = args["content"].as_str().ok_or("Missing content.")?;
                     if after.len() > MAX_FILE { return Err("Proposed file exceeds 64 KiB.".into()); }
                     after.to_owned()
                 } else {
-                    crate::editing::apply(current, &crate::editing::parse(name, args)?, MAX_FILE)?.text
+                    let patch = crate::editing::apply(current, &crate::editing::parse(name, args)?, MAX_FILE, crate::editing::allow_partial(name, args))?;
+                    report = patch.report();
+                    patch.text
                 };
                 if before == after { edits.remove(&key); }
                 else { edits.insert(key.clone(), Edit { path: key.clone(), before, after }); }
-                format!("Staged {path} for explicit review. No filesystem changes have been made.")
+                let action = if report.is_empty() { "Staged" } else { "Partially staged" };
+                format!("{action} {path} for explicit review. No filesystem changes have been made.{report}")
             }
             _ => unreachable!(),
         };

@@ -76,47 +76,84 @@ pub(crate) struct Patch {
     pub diff: String,
     pub added: usize,
     pub removed: usize,
+    pub accepted: Vec<usize>,
+    pub rejected: Vec<(usize, String)>,
+}
+
+impl Patch {
+    pub fn report(&self) -> String {
+        if self.rejected.is_empty() { return String::new(); }
+        let accepted = self.accepted.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        let rejected = self.rejected.iter().map(|(i, reason)| format!("Replacement {i}: {reason}")).collect::<Vec<_>>().join("\n");
+        format!("\nAccepted replacements: {accepted}.\nNot applied:\n{rejected}\nRead the affected source and retry ONLY the rejected replacements; do not regenerate or repeat accepted changes.")
+    }
+}
+
+pub(crate) fn allow_partial(name: &str, args: &Value) -> bool {
+    name == "apply_patch" && args["allow_partial"].as_bool() == Some(true)
 }
 
 fn crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
-pub(crate) fn apply(original: &str, replacements: &[Replacement<'_>], max: usize) -> Result<Patch, String> {
+pub(crate) fn apply(original: &str, replacements: &[Replacement<'_>], max: usize, partial: bool) -> Result<Patch, String> {
     if original.len() > max { return Err("File exceeds editing size limit.".into()); }
     // Models often emit LF even on Windows. Normalize fragments only if the
     // existing file consistently uses CRLF; mixed line endings stay exact.
     let windows_lines = original.contains("\r\n") &&
         !original.as_bytes().iter().enumerate().any(|(i, b)| *b == b'\n' && (i == 0 || original.as_bytes()[i - 1] != b'\r'));
     let mut resolved = Vec::with_capacity(replacements.len());
-    let mut added = 0usize;
-    let mut removed = 0usize;
+    let mut rejected = Vec::new();
     for (i, replacement) in replacements.iter().enumerate() {
         let old = if windows_lines { crlf(replacement.old) } else { replacement.old.to_owned() };
         let new = if windows_lines { crlf(replacement.new) } else { replacement.new.to_owned() };
-        let start = original.find(&old).ok_or_else(|| format!(
-            "Replacement {}: old_text not found. Read the current file and use an exact source fragment.", i + 1))?;
+        let Some(start) = original.find(&old) else {
+            rejected.push((i + 1, "old_text not found. Read the current file and use an exact source fragment.".to_owned()));
+            continue;
+        };
         // Check overlapping occurrences too: e.g. "aba" in "ababa".
         let next = start + old.chars().next().ok_or("Empty old_text.")?.len_utf8();
         if original[next..].contains(&old) {
-            return Err(format!("Replacement {}: old_text is ambiguous. Include more unique surrounding source.", i + 1));
+            rejected.push((i + 1, "old_text is ambiguous. Include more unique surrounding source.".to_owned()));
+            continue;
         }
-        let end = start + old.len();
-        added = added.saturating_add(new.len());
-        removed = removed.saturating_add(old.len());
-        resolved.push((start, end, new));
+        resolved.push((start, start + old.len(), new, i + 1));
     }
     resolved.sort_by_key(|r| r.0);
-    if resolved.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Err("Patch replacements overlap. Combine overlapping changes into one exact replacement.".into());
+    // Reject every member of an overlap, rather than choosing one arbitrarily.
+    let mut conflicts = vec![false; resolved.len()];
+    for i in 0..resolved.len() {
+        for j in i + 1..resolved.len() {
+            if resolved[j].0 >= resolved[i].1 { break; }
+            conflicts[i] = true;
+            conflicts[j] = true;
+        }
     }
+    let mut index = 0;
+    resolved.retain(|entry| {
+        let conflict = conflicts[index];
+        index += 1;
+        if conflict { rejected.push((entry.3, "overlaps another replacement; combine the changes into one exact replacement.".to_owned())); }
+        !conflict
+    });
+    rejected.sort_by_key(|r| r.0);
+    let mut accepted: Vec<_> = resolved.iter().map(|r| r.3).collect();
+    accepted.sort_unstable();
+    if !rejected.is_empty() && (!partial || resolved.is_empty()) {
+        let failures = rejected.iter().map(|(i, reason)| format!("Replacement {i}: {reason}")).collect::<Vec<_>>().join("\n");
+        let valid = accepted.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        return Err(format!("Patch validation failed; no changes saved.\n{failures}\nValidated but not saved: {}. If replacements are independent, retry with allow_partial=true; otherwise correct the rejected fragments and keep the validated fragments unchanged.", if valid.is_empty() { "none" } else { &valid }));
+    }
+    let added = resolved.iter().map(|r| r.2.len()).sum::<usize>();
+    let removed = resolved.iter().map(|r| r.1 - r.0).sum::<usize>();
     let size = original.len().saturating_sub(removed).saturating_add(added);
     if size > max { return Err("Edited file would exceed size limit.".into()); }
     let mut text = String::with_capacity(size);
     let mut diff = String::new();
     let mut cursor = 0;
     let mut line = 1;
-    for (start, end, new) in resolved {
+    for (start, end, new, _) in resolved {
         let unchanged = &original[cursor..start];
         line += unchanged.bytes().filter(|b| *b == b'\n').count();
         text.push_str(unchanged);
@@ -128,7 +165,7 @@ pub(crate) fn apply(original: &str, replacements: &[Replacement<'_>], max: usize
         cursor = end;
     }
     text.push_str(&original[cursor..]);
-    Ok(Patch { text, diff, added, removed })
+    Ok(Patch { text, diff, added, removed, accepted, rejected })
 }
 
 #[cfg(test)]
@@ -139,7 +176,7 @@ mod tests {
     fn precise_patch_keeps_unrelated_bytes_and_crlf() {
         let source = "before\r\nold\r\nmiddle\r\nremove\r\nafter\r\n";
         let args = json!({"edits":[{"old_text":"old","new_text":"new\nextra"},{"old_text":"remove\n","new_text":""}]});
-        let patch = apply(source, &parse("apply_patch", &args).unwrap(), 1024).unwrap();
+        let patch = apply(source, &parse("apply_patch", &args).unwrap(), 1024, false).unwrap();
         assert_eq!(patch.text, "before\r\nnew\r\nextra\r\nmiddle\r\nafter\r\n");
         assert!(patch.diff.contains("@@ Original line 2 @@"));
     }
@@ -151,14 +188,39 @@ mod tests {
             ("abcdef", json!([{"old_text":"abc","new_text":"x"},{"old_text":"cde","new_text":"y"}])),
         ] {
             let args = json!({"edits":edits});
-            assert!(apply(source, &parse("apply_patch", &args).unwrap(), 1024).is_err());
+            assert!(apply(source, &parse("apply_patch", &args).unwrap(), 1024, false).is_err());
         }
         assert!(parse("edit_file", &json!({"old_text":"","new_text":"x"})).is_err());
     }
     #[test]
+    fn partial_patch_preserves_valid_edits_and_reports_all_rejections() {
+        let args = json!({"edits":[{"old_text":"one","new_text":"ONE"},{"old_text":"missing","new_text":"x"},{"old_text":"two","new_text":"TWO"},{"old_text":"dup","new_text":"DUP"}]});
+        let replacements = parse("apply_patch", &args).unwrap();
+        let original = "one two dup dup";
+        let error = apply(original, &replacements, 1024, false).err().unwrap();
+        assert!(error.contains("Replacement 2") && error.contains("Replacement 4"));
+        let patch = apply(original, &replacements, 1024, true).unwrap();
+        assert_eq!(patch.text, "ONE TWO dup dup");
+        assert_eq!(patch.accepted, vec![1, 3]);
+        assert_eq!(patch.rejected.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2, 4]);
+        assert!(patch.report().contains("retry ONLY"));
+    }
+
+    #[test]
+    fn partial_patch_rejects_both_overlapping_ranges_and_never_guesses() {
+        let args = json!({"edits":[{"old_text":"abc","new_text":"X"},{"old_text":"cde","new_text":"Y"},{"old_text":"last","new_text":"LAST"}]});
+        let patch = apply("abcdef last", &parse("apply_patch", &args).unwrap(), 1024, true).unwrap();
+        assert_eq!(patch.text, "abcdef LAST");
+        assert_eq!(patch.accepted, vec![3]);
+        assert_eq!(patch.rejected.len(), 2);
+        let missing = json!({"old_text":"absent","new_text":"x"});
+        assert!(apply("abc", &parse("edit_file", &missing).unwrap(), 1024, true).is_err());
+    }
+
+    #[test]
     fn matches_original_snapshot_not_prior_replacements() {
         let args = json!({"edits":[{"old_text":"red","new_text":"blue"},{"old_text":"blue","new_text":"green"}]});
-        let patch = apply("red blue", &parse("apply_patch", &args).unwrap(), 1024).unwrap();
+        let patch = apply("red blue", &parse("apply_patch", &args).unwrap(), 1024, false).unwrap();
         assert_eq!(patch.text, "blue green");
     }
 }
