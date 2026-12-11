@@ -328,7 +328,7 @@ Managed llama.cpp binds to loopback on a dynamically allocated port, uses a gene
 | Markdown | egui_commonmark and pulldown-cmark |
 | Runtime authentication randomness | getrandom |
 | Concurrency | Standard library threads, channels and atomic cancellation |
-| Filesystem notifications | notify |
+| Filesystem notifications | notify 9 |
 
 No browser based frontend, JavaScript runtime or webview is required.
 

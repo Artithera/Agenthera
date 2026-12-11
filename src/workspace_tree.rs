@@ -3,7 +3,7 @@
 
 //! Lazy workspace explorer. Never follows directory symlinks or junctions.
 use eframe::egui;
-use notify::{event::ModifyKind, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{event::ModifyKind, Config, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}};
 
@@ -59,7 +59,8 @@ impl WorkspaceTree {
         let (tx, rx) = mpsc::sync_channel(2048);
         let overflow = Arc::new(AtomicBool::new(false));
         self.overflow = overflow.clone();
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let config = Config::default().with_follow_symlinks(false).with_event_kinds(EventKindMask::CORE);
+        let watcher = RecommendedWatcher::new(move |event: notify::Result<notify::Event>| {
             // Content edits do not affect directory membership.
             if event.as_ref().is_ok_and(|e| !matches!(e.kind,
                 EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) |
@@ -67,7 +68,7 @@ impl WorkspaceTree {
             if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(event) {
                 overflow.store(true, Ordering::Relaxed);
             }
-        }).and_then(|mut watcher| { watcher.watch(root, RecursiveMode::Recursive)?; Ok(watcher) });
+        }, config).and_then(|mut watcher| { watcher.watch(root, RecursiveMode::Recursive)?; Ok(watcher) });
         match watcher {
             Ok(watcher) => { self.watcher = Some(watcher); self.changes = Some(rx); }
             Err(e) => { self.watch_error = Some(format!("Live watch unavailable: {e}. Tool completion and manual refresh remain available.")); }
