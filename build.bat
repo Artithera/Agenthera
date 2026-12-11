@@ -45,7 +45,7 @@ if errorlevel 1 (
 
 echo.
 echo [2/2] Building release...
-cargo build --release
+cargo build --release --locked
 if errorlevel 1 (
     echo [ERROR] Release build failed.
     goto failed

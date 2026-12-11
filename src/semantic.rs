@@ -270,7 +270,7 @@ impl Store {
         let lock = dir.join("semantic.lock");
         if fs::symlink_metadata(&lock).is_ok_and(|m| linked(&m) || !m.is_file()) { return Err("Invalid semantic lock file.".into()); }
         let file = fs::OpenOptions::new().read(true).write(true).create(true).open(lock).map_err(|e| e.to_string())?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| "Another Agenthera instance owns this workspace's Semantic Engine.")?;
+        file.try_lock().map_err(|_| "Another Agenthera instance owns this workspace's Semantic Engine.")?;
         Ok(Self { root, dir, _lock: file })
     }
     fn path(&self, name: &str) -> Result<PathBuf, String> {

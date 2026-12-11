@@ -18,6 +18,9 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v5
       - name: Install Linux libraries
@@ -25,7 +28,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev
       - name: Update Rust
         run: rustup update stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          cache-on-failure: true
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
-        run: cargo +stable test
+        run: cargo +stable test --locked
       - name: Check
-        run: cargo +stable check
+        run: cargo +stable check --locked --bin agenthera

@@ -98,10 +98,10 @@ Launch **target/release/agenthera.exe**.
 
 For subsequent updates, double click **build.bat** in the repository root. It checks Git and Cargo, pulls with fast forward only, builds the release, reports success or failure, and pauses without launching the application.
 
-Alternatively, rebuild manually:
+Alternatively, rebuild manually. Release builds use parallel code generation and incremental compilation to speed up local updates while retaining optimization. The first build after a profile change may rebuild dependencies. Keep `target/` to reuse compiled artifacts.
 
 ~~~bash
-git pull --ff-only && cargo build --release
+git pull --ff-only && cargo build --release --locked
 ~~~
 
 ### Linux
@@ -605,6 +605,8 @@ Run regression tests and compilation checks:
 cargo test
 cargo check
 ~~~
+
+For faster type checking, use `cargo check --locked`. For distribution builds with the original thin LTO and single code generation unit, use `cargo build --profile dist --locked` (output in `target/dist/`). Build timings can be measured with `cargo build --release --locked --timings`. The repository requires a current stable Rust toolchain; native file locking requires Rust 1.89 or later.
 
 The [Rust checks workflow](https://github.com/Artithera/Agenthera/actions/workflows/ci.yml) runs these checks on Windows and Linux with an updated stable Rust toolchain. Regression tests cover workspace path validation, automatic parent directory creation, concurrent tool ordering, streamed tool assembly, reasoning separation, activity expansion, source line counts, CSS highlighting, Markdown formatting, review policy, semantic inheritance, TOML serialization, variable cycle rejection and transaction recovery. Refer to the workflow for actual build and test results.
 

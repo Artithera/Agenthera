@@ -26,13 +26,24 @@ notify = { version = "9.0.0", default-features = false }
 ureq = { version = "2.12", default-features = false }
 toml = "1.2.3"
 blake3 = "1.5"
-fs2 = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
+# Fast local iteration; inference runs in the separately built llama-server.
+[profile.dev]
+debug = 1
+
 [profile.release]
+lto = false
+codegen-units = 16
+incremental = true
+strip = true
+
+# Keep the original whole-program optimization for distributable binaries.
+[profile.dist]
+inherits = "release"
 lto = "thin"
 codegen-units = 1
-strip = true
+incremental = false
