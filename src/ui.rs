@@ -21,10 +21,30 @@ const BUTTON: Color32 = Color32::from_rgb(89, 63, 181);
 const GREEN: Color32 = Color32::from_rgb(83, 211, 147);
 const RED: Color32 = Color32::from_rgb(244, 118, 128);
 
+// Per-card streaming metrics. OpenAI-compatible streams expose text fragments,
+// not token boundaries; byte-based counts are estimates unless usage is reported.
+#[derive(Clone, Default)]
+struct StreamMeter { bytes: u64, first: Option<Instant>, last: Option<Instant>, exact: Option<u64> }
+impl StreamMeter {
+    fn add(&mut self, bytes: usize, at: Instant) {
+        if bytes == 0 { return; }
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.first = Some(self.first.map_or(at, |t| t.min(at)));
+        self.last = Some(self.last.map_or(at, |t| t.max(at)));
+    }
+    fn label(&self, output: bool) -> Option<String> {
+        if self.bytes == 0 && self.exact.is_none() { return None; }
+        let seconds = self.first.zip(self.last).map_or(0.0, |(first, last)| last.saturating_duration_since(first).as_secs_f64());
+        let tokens = self.exact.unwrap_or_else(|| self.bytes.div_ceil(4));
+        let rate = if seconds >= 0.1 { format!("{:.1} tok/s", tokens as f64 / seconds) } else { "— tok/s".into() };
+        Some(format!("{}{} tok · {}{}", if self.exact.is_some() { "" } else { "~" }, tokens, rate, if output { " (text)" } else { "" }))
+    }
+}
+
 #[derive(Clone)]
-struct Message { role: &'static str, text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool }
+struct Message { role: &'static str, text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool, meter: StreamMeter }
 #[derive(Clone)]
-struct ToolCard { id: u64, title: String, name: String, draft: bool, live_output: String, output: Option<String>, success: bool, review: Option<String> }
+struct ToolCard { id: u64, title: String, name: String, draft: bool, live_output: String, output: Option<String>, success: bool, review: Option<String>, output_meter: StreamMeter }
 #[derive(Clone)]
 struct SubagentCard {
     id: u64,
@@ -40,9 +60,10 @@ struct SubagentResult {
     success: bool,
     elapsed: Duration,
     tokens: Option<u64>,
+    completion_tokens: Option<u64>,
 }
 impl Message {
-    fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None, subagent: None, expanded: false } }
+    fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None, subagent: None, expanded: false, meter: StreamMeter::default() } }
 }
 #[derive(Clone)]
 struct Session { title: String, messages: Vec<Message>, pinned: bool, custom_title: bool }
@@ -55,19 +76,22 @@ impl Session {
         self.messages.push(message);
     }
 
-    fn tool_draft(&mut self, id: u64, name: &str, arguments: &str) {
+    fn tool_draft(&mut self, id: u64, name: &str, arguments: &str, at: Instant) {
         if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id)) {
             let tool = message.tool.as_mut().unwrap();
             if tool.draft {
                 tool.name.push_str(name);
                 tool.title = if tool.name.is_empty() { "Preparing tool".into() } else { tool.name.clone() };
                 message.text.push_str(arguments);
+                message.meter.add(name.len() + arguments.len(), at);
             }
         } else {
+            let mut meter = StreamMeter::default();
+            meter.add(name.len() + arguments.len(), at);
             self.push_activity(Message {
-                role: "tool", text: arguments.to_owned(), subagent: None, expanded: true,
+                role: "tool", text: arguments.to_owned(), subagent: None, expanded: true, meter,
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
-                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None }),
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default() }),
             });
         }
     }
@@ -84,9 +108,9 @@ impl Session {
             message.expanded = true;
         } else {
             self.push_activity(Message {
-                role: "tool", text: detail, subagent: None, expanded: true,
+                role: "tool", text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
-                    output: None, success: false, review: None }),
+                    output: None, success: false, review: None, output_meter: StreamMeter::default() }),
             });
         }
     }
@@ -98,23 +122,24 @@ impl Session {
 
     fn start_subagent(&mut self, id: u64, title: String, detail: String) {
         self.push_activity(Message {
-            role: "subagent", text: detail, tool: None, expanded: true,
+            role: "subagent", text: detail, tool: None, expanded: true, meter: StreamMeter::default(),
             subagent: Some(SubagentCard { id, title, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None }),
         });
     }
 
-    fn subagent_delta(&mut self, id: u64, reasoning: bool, text: &str) {
-        if let Some(agent) = self.messages.iter_mut().rev().filter_map(|m| m.subagent.as_mut())
-            .find(|a| a.id == id && a.result.is_none()) {
+    fn subagent_delta(&mut self, id: u64, reasoning: bool, text: &str, at: Instant) {
+        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.subagent.as_ref().is_some_and(|a| a.id == id && a.result.is_none())) {
+            message.meter.add(text.len(), at);
+            let agent = message.subagent.as_mut().unwrap();
             if reasoning { agent.reasoning.push_str(text); }
             else { agent.response.push_str(text); }
         }
     }
 
     fn finish_subagent(&mut self, id: u64, result: SubagentResult) {
-        if let Some(agent) = self.messages.iter_mut().filter_map(|m| m.subagent.as_mut())
-            .find(|a| a.id == id && a.result.is_none()) {
-            agent.result = Some(result);
+        if let Some(message) = self.messages.iter_mut().find(|m| m.subagent.as_ref().is_some_and(|a| a.id == id && a.result.is_none())) {
+            message.meter.exact = result.completion_tokens;
+            message.subagent.as_mut().unwrap().result = Some(result);
         }
     }
 
@@ -127,7 +152,7 @@ impl Session {
                 if agent.result.is_none() {
                     agent.result = Some(SubagentResult {
                         detail: "Task ended before the subagent reported a result.".into(),
-                        success: false, elapsed: agent.started.elapsed(), tokens: None,
+                        success: false, elapsed: agent.started.elapsed(), tokens: None, completion_tokens: None,
                     });
                 }
             }
@@ -356,15 +381,18 @@ impl Agenthera {
                     self.live_answer = None;
                     self.live_reasoning = None;
                 }
-                Event::Delta { reasoning, text } => {
+                Event::Delta { reasoning, text, at } => {
                     let chat = &mut self.sessions[self.selected];
                     let slot = if reasoning { &mut self.live_reasoning } else { &mut self.live_answer };
                     if let Some(index) = *slot {
                         chat.messages[index].text.push_str(&text);
+                        chat.messages[index].meter.add(text.len(), at);
                     } else {
                         *slot = Some(chat.messages.len());
-                        if reasoning { chat.push_activity(Message::new("reasoning", text)); }
-                        else { chat.messages.push(Message::new("assistant", text)); }
+                        let mut message = Message::new(if reasoning { "reasoning" } else { "assistant" }, text);
+                        message.meter.add(message.text.len(), at);
+                        if reasoning { chat.push_activity(message); }
+                        else { chat.messages.push(message); }
                     }
                     if !self.cancel.load(Ordering::Relaxed) {
                         self.status = if reasoning { "Reasoning".into() } else { "Generating response".into() };
@@ -376,29 +404,30 @@ impl Agenthera {
                     }
                     self.live_reasoning = None;
                 }
-                Event::ToolDraft { id, name, arguments } => {
+                Event::ToolDraft { id, name, arguments, at } => {
                     if let Some(index) = self.live_answer.take() {
                         self.sessions[self.selected].messages[index].role = "progress";
                     }
-                    self.sessions[self.selected].tool_draft(id, &name, &arguments);
+                    self.sessions[self.selected].tool_draft(id, &name, &arguments, at);
                     if !self.cancel.load(Ordering::Relaxed) { self.status = "Generating tool arguments".into(); }
                 }
                 Event::ToolStarted { id, title, detail } => {
                     self.sessions[self.selected].start_tool(id, title, detail);
                 }
-                Event::ToolOutput { id, text } => {
+                Event::ToolOutput { id, text, at } => {
                     if let Some(tool) = self.sessions[self.selected].active_tool(id) {
+                        tool.output_meter.add(text.len(), at);
                         tool.live_output.push_str(&text);
                     }
                 }
                 Event::SubagentStarted { id, title, detail } => {
                     self.sessions[self.selected].start_subagent(id, title, detail);
                 }
-                Event::SubagentDelta { id, reasoning, text } => {
-                    self.sessions[self.selected].subagent_delta(id, reasoning, &text);
+                Event::SubagentDelta { id, reasoning, text, at } => {
+                    self.sessions[self.selected].subagent_delta(id, reasoning, &text, at);
                 }
-                Event::SubagentFinished { id, detail, success, elapsed, tokens } => {
-                    self.sessions[self.selected].finish_subagent(id, SubagentResult { detail, success, elapsed, tokens });
+                Event::SubagentFinished { id, detail, success, elapsed, tokens, completion_tokens } => {
+                    self.sessions[self.selected].finish_subagent(id, SubagentResult { detail, success, elapsed, tokens, completion_tokens });
                 }
                 Event::ToolReview { id, detail } => {
                     if let Some(tool) = self.sessions[self.selected].active_tool(id) {
@@ -733,7 +762,7 @@ impl Agenthera {
                                                 Some(result) => ("Interrupted / error", RED, result.elapsed),
                                             };
                                             activity_header(ui, &mut message.expanded,
-                                                &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color);
+                                                &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, message.meter.label(false).as_deref());
                                             if message.expanded {
                                                 activity_body(ui, |ui| {
                                                 if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
@@ -761,7 +790,8 @@ impl Agenthera {
                                                 Some(_) if tool.success => ("Completed", GREEN),
                                                 Some(_) => ("Failed", RED),
                                             };
-                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", tool.title, status), color);
+                                            let metrics = tool.output_meter.label(true).or_else(|| message.meter.label(false));
+                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", tool.title, status), color, metrics.as_deref());
                                             if message.expanded {
                                                 activity_body(ui, |ui| {
                                                     if let Some(review) = &tool.review {
@@ -791,7 +821,7 @@ impl Agenthera {
                                                 });
                                             }
                                         } else {
-                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED);
+                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, message.meter.label(false).as_deref());
                                             if message.expanded {
                                                 activity_body(ui, |ui| activity_text(ui, &mut self.markdown, &message.text));
                                             }
@@ -1074,12 +1104,20 @@ fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     CommonMarkViewer::new().syntax_theme_dark("base16-ocean.dark").show(ui, cache, text);
 }
 
-fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32) {
+fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32, metrics: Option<&str>) {
     let symbol = if *expanded { "-" } else { "+" };
     let mut toggle = false;
     ui.horizontal(|ui| {
         toggle |= ui.small_button(symbol).clicked();
-        toggle |= ui.add(egui::Button::new(RichText::new(title).color(color).strong()).frame(false).wrap()).clicked();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(metrics) = metrics {
+                ui.label(RichText::new(metrics).monospace().size(11.0).color(MUTED))
+                    .on_hover_text("Generated output token count and average streaming speed. ~ means estimated from UTF-8 bytes; text indicates tool output rather than model inference.");
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                toggle |= ui.add(egui::Button::new(RichText::new(title).color(color).strong()).frame(false).wrap()).clicked();
+            });
+        });
     });
     if toggle { *expanded = !*expanded; }
     if *expanded { ui.separator(); }
@@ -1273,13 +1311,13 @@ mod activity_tests {
         assert!(chat.messages[1].expanded);
         assert!(!chat.messages[2].expanded);
         assert!(chat.messages[3].expanded);
-        chat.subagent_delta(1, true, "Assess ");
-        chat.subagent_delta(1, true, "risk");
-        chat.subagent_delta(2, false, "verdict");
+        chat.subagent_delta(1, true, "Assess ", Instant::now());
+        chat.subagent_delta(1, true, "risk", Instant::now());
+        chat.subagent_delta(2, false, "verdict", Instant::now());
         assert_eq!(chat.messages[2].subagent.as_ref().unwrap().reasoning, "Assess risk");
         assert_eq!(chat.messages[3].subagent.as_ref().unwrap().response, "verdict");
         chat.finish_subagent(1, SubagentResult {
-            detail: "Ask".into(), success: true, elapsed: Duration::from_secs(1), tokens: Some(42),
+            detail: "Ask".into(), success: true, elapsed: Duration::from_secs(1), tokens: Some(42), completion_tokens: Some(12),
         });
         assert_eq!(chat.messages[2].subagent.as_ref().unwrap().result.as_ref().unwrap().detail, "Ask");
         assert!(chat.messages[3].subagent.as_ref().unwrap().result.is_none());
@@ -1290,9 +1328,9 @@ mod activity_tests {
     #[test]
     fn tool_streams_are_routed_and_reused_by_id() {
         let mut chat = session();
-        chat.tool_draft(10, "write_", "{");
-        chat.tool_draft(11, "list_files", "{}");
-        chat.tool_draft(10, "file", "\"path\":\"x\"}");
+        chat.tool_draft(10, "write_", "{", Instant::now());
+        chat.tool_draft(11, "list_files", "{}", Instant::now());
+        chat.tool_draft(10, "file", "\"path\":\"x\"}", Instant::now());
         assert_eq!(chat.messages.len(), 2);
         assert_eq!(chat.messages[0].tool.as_ref().unwrap().name, "write_file");
         chat.start_tool(10, "Write x".into(), "x".into());
@@ -1302,6 +1340,18 @@ mod activity_tests {
         assert!(!chat.messages[0].tool.as_ref().unwrap().draft);
         assert_eq!(chat.messages[0].tool.as_ref().unwrap().live_output, "output");
         assert!(chat.messages[1].tool.as_ref().unwrap().live_output.is_empty());
+    }
+
+    #[test]
+    fn stream_meter_counts_across_chunks_and_freezes_at_last_delta() {
+        let mut meter = StreamMeter::default();
+        let now = Instant::now();
+        meter.add(3, now);
+        meter.add(5, now + Duration::from_secs(1));
+        assert_eq!(meter.label(false).as_deref(), Some("~2 tok · 2.0 tok/s"));
+        meter.exact = Some(4);
+        assert_eq!(meter.label(false).as_deref(), Some("4 tok · 4.0 tok/s"));
+        assert!(StreamMeter::default().label(false).is_none());
     }
 
     #[test]

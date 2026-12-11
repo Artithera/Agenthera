@@ -58,16 +58,16 @@ impl Default for Config {
 pub enum Event {
     Activity(String),
     RoundStarted,
-    Delta { reasoning: bool, text: String },
+    Delta { reasoning: bool, text: String, at: Instant },
     RoundTools,
-    ToolDraft { id: u64, name: String, arguments: String },
+    ToolDraft { id: u64, name: String, arguments: String, at: Instant },
     ToolStarted { id: u64, title: String, detail: String },
-    ToolOutput { id: u64, text: String },
+    ToolOutput { id: u64, text: String, at: Instant },
     ToolFinished { id: u64, detail: String, success: bool },
     ToolReview { id: u64, detail: String },
     SubagentStarted { id: u64, title: String, detail: String },
-    SubagentDelta { id: u64, reasoning: bool, text: String },
-    SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64> },
+    SubagentDelta { id: u64, reasoning: bool, text: String, at: Instant },
+    SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64>, completion_tokens: Option<u64> },
     Tokens(u64),
     WorkspaceChanged(Option<PathBuf>),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
@@ -199,10 +199,10 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
         let is_sse = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
         let mut tool_ids = [0u64; 16];
         let completion = stream::read_with_tools(response.into_reader(), is_sse, cancel, |reasoning, text| {
-            let _ = tx.send(Event::Delta { reasoning, text: text.to_owned() });
+            let _ = tx.send(Event::Delta { reasoning, text: text.to_owned(), at: Instant::now() });
         }, |index, name, arguments| {
             if tool_ids[index] == 0 { tool_ids[index] = NEXT_TOOL.fetch_add(1, Ordering::Relaxed); }
-            let _ = tx.send(Event::ToolDraft { id: tool_ids[index], name: name.to_owned(), arguments: arguments.to_owned() });
+            let _ = tx.send(Event::ToolDraft { id: tool_ids[index], name: name.to_owned(), arguments: arguments.to_owned(), at: Instant::now() });
         })?;
         check_cancel(cancel)?;
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
@@ -437,7 +437,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 check_cancel(cancel)?;
                 let entry = format!("{}{}", item.file_name().to_string_lossy(),
                     if kind.is_dir() { "/" } else if kind.is_symlink() { " [link]" } else { "" });
-                let _ = tx.send(Event::ToolOutput { id: activity_id, text: format!("{entry}\n") });
+                let _ = tx.send(Event::ToolOutput { id: activity_id, text: format!("{entry}\n"), at: Instant::now() });
                 entries.push(entry);
             }
             entries.sort();
@@ -462,7 +462,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 check_cancel(cancel)?;
                 let mut end = (start + 4096).min(text.len());
                 while !text.is_char_boundary(end) { end -= 1; }
-                tx.send(Event::ToolOutput { id: activity_id, text: text[start..end].to_owned() })
+                tx.send(Event::ToolOutput { id: activity_id, text: text[start..end].to_owned(), at: Instant::now() })
                     .map_err(|_| "UI closed.")?;
                 start = end;
             }
@@ -529,18 +529,18 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 status(tx, format!("Independent review agent assessing {program}"));
                 let _ = tx.send(Event::ToolReview { id: activity_id, detail: format!("{local_detail}\nReview agent: assessing command...") });
                 let result = review_agent::spawn(config, root, program, &args, objective, &cwd, &assessment, cancel, id, tx.clone());
-                let (allowed, detail, success, tokens) = match result {
+                let (allowed, detail, success, tokens, completion_tokens) = match result {
                     Ok(result) => {
                         if let Some(n) = result.usage { let _ = tx.send(Event::Tokens(n)); }
                         let verdict = result.verdict;
                         let allowed = verdict.permits(&assessment);
                         (allowed, format!("Reviewer risk: {}\nReviewer recommendation: {}\nReviewer reason: {}\nPolicy outcome: {}",
                             verdict.risk.label(), if verdict.recommends_accept() { "Accept" } else { "Ask" }, verdict.reason,
-                            if allowed { "Auto approved" } else { "Manual approval required" }), true, result.usage)
+                            if allowed { "Auto approved" } else { "Manual approval required" }), true, result.usage, result.completion_tokens)
                     }
-                    Err(e) => (false, format!("Reviewer unavailable or inconclusive: {e}"), false, None),
+                    Err(e) => (false, format!("Reviewer unavailable or inconclusive: {e}"), false, None, None),
                 };
-                let _ = tx.send(Event::SubagentFinished { id, detail: detail.clone(), success, elapsed: start.elapsed(), tokens });
+                let _ = tx.send(Event::SubagentFinished { id, detail: detail.clone(), success, elapsed: start.elapsed(), tokens, completion_tokens });
                 check_cancel(cancel)?;
                 (allowed, detail)
             } else { (false, "Review agent disabled (manual approval mode)".into()) };
@@ -603,7 +603,7 @@ fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncSender<Event
         let mut publish = |text: String| {
             if text.is_empty() { return; }
             let text = if first { first = false; format!("[{label}]\n{text}") } else { text };
-            let _ = events.send(Event::ToolOutput { id, text });
+            let _ = events.send(Event::ToolOutput { id, text, at: Instant::now() });
         };
         while let Ok(n) = pipe.read(&mut buf) {
             if n == 0 { break; }

@@ -79,6 +79,7 @@ pub struct Completion {
     pub answer: String,
     pub calls: Vec<Value>,
     pub usage: Option<u64>,
+    pub completion_tokens: Option<u64>,
     pub length_limited: bool,
 }
 
@@ -87,6 +88,7 @@ struct Decoder {
     text: Text,
     calls: Vec<Option<Call>>,
     usage: Option<u64>,
+    completion_tokens: Option<u64>,
     finish: Option<String>,
     done: bool,
     saw_choice: bool,
@@ -101,6 +103,7 @@ impl Decoder {
         let v: Value = serde_json::from_str(data).map_err(|e| format!("Invalid stream JSON: {e}"))?;
         if let Some(error) = v.get("error") { return Err(format!("Model stream error: {error}")); }
         if let Some(n) = v["usage"]["total_tokens"].as_u64() { self.usage = Some(n); }
+        if let Some(n) = v["usage"]["completion_tokens"].as_u64() { self.completion_tokens = Some(n); }
         let Some(choice) = v["choices"].as_array().and_then(|a| a.iter().find(|c| c["index"].as_u64().unwrap_or(0) == 0)) else { return Ok(()); };
         self.saw_choice = true;
         if let Some(reason) = choice["finish_reason"].as_str() { self.finish = Some(reason.to_owned()); }
@@ -132,7 +135,7 @@ impl Decoder {
         }
         self.text.content("", true, publish);
         if self.finish.as_deref() == Some("length") {
-            return Ok(Completion { answer: self.text.answer, calls: Vec::new(), usage: self.usage, length_limited: true });
+            return Ok(Completion { answer: self.text.answer, calls: Vec::new(), usage: self.usage, completion_tokens: self.completion_tokens, length_limited: true });
         }
         if !self.calls.is_empty() && !matches!(self.finish.as_deref(), Some("tool_calls" | "stop")) {
             return Err("Model did not finish generating tool calls. No incomplete calls were executed.".into());
@@ -145,7 +148,7 @@ impl Decoder {
             Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
         }).collect::<Result<Vec<_>, String>>()?;
         let calls = validate_calls(calls)?;
-        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, length_limited: false })
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, length_limited: false })
     }
 }
 
@@ -206,13 +209,13 @@ pub fn read_with_tools(
         };
         if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
         if choice["finish_reason"].as_str() == Some("length") {
-            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), length_limited: true });
+            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), length_limited: true });
         }
         if !calls.is_empty() && !matches!(choice["finish_reason"].as_str(), Some("tool_calls" | "stop")) {
             return Err("Incomplete tool calls were not executed.".into());
         }
         let calls = validate_calls(calls)?;
-        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), length_limited: false });
+        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), length_limited: false });
     }
     let mut decoder = Decoder::default();
     let mut line = String::new();
