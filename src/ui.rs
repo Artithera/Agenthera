@@ -1196,7 +1196,9 @@ impl Agenthera {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
                                             let edit_args = if editing { partial_edit_preview(&message.text) } else { None };
-                                            let lines = source.map(source_line_count).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
+                                            let lines = source.map(|text| if text.starts_with("[Source revision:") {
+                                                text.lines().skip(1).filter(|line| line.split_once('|').is_some_and(|(id, _)| id.split_once(':').is_some_and(|(n, h)| n.parse::<usize>().is_ok() && h.len() == 8))).count()
+                                            } else { source_line_count(text) }).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
                                             let title = if let Some(path) = edit_args.as_ref().and_then(|args| args.path.as_deref()) {
                                                 format!("{} {path}", if matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch ") { "Patch" } else { "Edit" })
                                             } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {

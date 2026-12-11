@@ -219,6 +219,7 @@ pub(crate) struct Preflight {
     offset: usize, string_start: Option<usize>, escaped: bool,
     pending: Option<String>, key: Option<String>, path: Option<String>,
     expected: Option<String>, checked: Option<String>, anchors: Vec<String>,
+    partial: bool,
     snapshot: Option<(String, Vec<String>)>,
 }
 impl Preflight {
@@ -245,6 +246,10 @@ impl Preflight {
                 match c {
                     '"' => { self.string_start = Some(i); self.escaped = false; }
                     ':' => { self.key = self.pending.take(); }
+                    // A true prefix only affects early rejection. Execution
+                    // still requires a valid JSON boolean and validates all edits.
+                    't' if self.key.as_deref() == Some("allow_partial") => { self.partial = true; }
+                    'f' if self.key.as_deref() == Some("allow_partial") => { self.partial = false; }
                     ',' | '{' | '}' | '[' | ']' => { self.pending = None; self.key = None; }
                     _ => {}
                 }
@@ -267,7 +272,7 @@ impl Preflight {
             }
             for id in self.anchors.drain(..) {
                 let valid = id.split_once(':').and_then(|(n,_)| n.parse::<usize>().ok()).and_then(|n|n.checked_sub(1)).and_then(|i|ids.get(i)).is_some_and(|a| a == &id);
-                if !valid { return Err(format!("Invalid streamed anchor {id}. Read current source and copy the exact line:hash; no patch was executed.")); }
+                if !valid && !self.partial { return Err(format!("Invalid streamed anchor {id}. Read current source and copy the exact line:hash; no patch was executed.")); }
             }
         }
         Ok(())
@@ -317,6 +322,30 @@ mod tests {
         let mut check = Preflight::default();
         assert!(check.scan(&raw, |_|Ok(Some(text.to_owned()))).is_err());
     }
+    #[test]
+    fn preflight_keeps_independent_edits_for_partial_validation() {
+        let text = "a\nb\n";
+        let raw = format!(r#"{{"path":"a.rs","revision":"{}","allow_partial":true,"edits":[{{"start":"1:bad","new_text":"unfinished"#, revision(text));
+        let mut check = Preflight::default();
+        check.scan(&raw, |_|Ok(Some(text.to_owned()))).unwrap();
+    }
+
+    #[test]
+    fn search_returns_anchors_and_skips_sensitive_paths() {
+        let dir = std::env::temp_dir().join(format!("agenthera-search-{}", crate::history::new_id()));
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join("visible.rs"), "fn needle() {}\n").unwrap();
+        fs::write(dir.join(".env"), "needle=private\n").unwrap();
+        fs::write(dir.join("target").join("generated.rs"), "needle generated\n").unwrap();
+        let root = dir.canonicalize().unwrap();
+        let result = search(&root, &root, &json!({"query":"needle"}), 4096, &AtomicBool::new(false)).unwrap();
+        assert!(result.contains("visible.rs revision="));
+        assert!(result.contains(&anchor(1,"fn needle() {}\n")));
+        assert!(!result.contains("private"));
+        assert!(!result.contains("generated.rs"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn preflight_handles_characterwise_streaming() {
         let text = "hello\n";

@@ -124,7 +124,7 @@ fn tools() -> Vec<Value> {
             json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":256,"maximum":65536}}), &["path"]),
         tool("search_files", "Find a literal in workspace files, returning file paths, revision identifiers and matching line anchors. Search before reading large files. Narrow by directory or extension. Sensitive and generated files are skipped.",
             json!({"path":{"type":"string"},"query":{"type":"string"},"extension":{"type":"string"},"case_sensitive":{"type":"boolean"},"max_results":{"type":"integer","minimum":1,"maximum":100}}), &["path","query"]),
-        tool("apply_anchored", "Preferred existing-file editor. Copy revision and line:hash anchors from a fresh read_file. Emit path, revision, then edits; emit start/end/op before new_text. Replace inclusive whole lines (end optional), or insert_before/insert_after one line. Empty new_text deletes the range. Do not copy original code or invent hashes. Changes are atomic by default; allow_partial=true only for independent edits. Reread after stale revision or use returned fresh anchors.",
+        tool("apply_anchored", "Preferred existing-file editor. Copy revision and line:hash anchors from a fresh read_file. Emit path, revision, allow_partial (if needed), then edits; emit start/end/op before new_text. Replace inclusive whole lines (end optional), or insert_before/insert_after one line. Empty new_text deletes the range. Do not copy original code or invent hashes. Changes are atomic by default; allow_partial=true only for independent edits. Reread after stale revision or use returned fresh anchors.",
             json!({"path":{"type":"string"},"revision":{"type":"string"},"allow_partial":{"type":"boolean","default":false},"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"start":{"type":"string"},"end":{"type":"string"},"op":{"type":"string","enum":["replace","insert_before","insert_after"]},"new_text":{"type":"string"}},"required":["start","new_text"]}}}), &["path","revision","edits"]),
         tool("edit_file", "Modify an existing UTF-8 file by replacing one exact, unique old_text fragment with new_text. Emit path first, then old_text, then new_text. Read relevant source first. Use an empty new_text to remove code; include unchanged neighboring text to insert code or disambiguate a match. Never reproduce the entire file to fix a small issue.",
             json!({"path":{"type":"string"},"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}}), &["path","old_text","new_text"]),
@@ -1605,6 +1605,29 @@ mod tests {
         assert_eq!(results[1].message["tool_call_id"], "1");
         assert!(results[0].message["content"].as_str().unwrap().contains("fn main"));
         assert!(results[1].message["content"].as_str().unwrap().contains("pub struct Settings"));
+    }
+
+    #[test]
+    fn anchored_read_edit_and_refresh_integrate_with_workspace_policy() {
+        let dir = std::env::temp_dir().join(format!("agenthera-anchors-{}", crate::history::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let path = root.join("a.rs");
+        fs::write(&path, "same\nsame\nkeep\n").unwrap();
+        let (tx, _rx) = mpsc::sync_channel(128);
+        let cancel = AtomicBool::new(false);
+        let gate = Mutex::new(());
+        let config = Config::default();
+        let read = execute(&root, "read_file", &json!({"path":"a.rs","start_line":2,"end_line":2}), &config, "", &tx, &cancel, 1, &gate).unwrap();
+        let rev = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
+        let anchor = read.lines().nth(1).unwrap().split('|').next().unwrap();
+        let args = json!({"path":"a.rs","revision":rev,"edits":[{"start":anchor,"new_text":"changed"}]});
+        let result = execute(&root, "apply_anchored", &args, &config, "", &tx, &cancel, 2, &gate).unwrap();
+        assert!(result.contains("Updated source anchors"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "same\nchanged\nkeep\n");
+        assert!(execute(&root, "apply_anchored", &args, &config, "", &tx, &cancel, 3, &gate).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "same\nchanged\nkeep\n");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
