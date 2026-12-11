@@ -17,14 +17,23 @@ const GREEN: Color32 = Color32::from_rgb(83, 211, 147);
 const RED: Color32 = Color32::from_rgb(244, 118, 128);
 
 #[derive(Clone)]
-struct Message { role: &'static str, text: String, tool: Option<ToolCard> }
+struct Message { role: &'static str, text: String, tool: Option<ToolCard>, expanded: bool }
 #[derive(Clone)]
 struct ToolCard { title: String, output: Option<String>, success: bool }
 impl Message {
-    fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None } }
+    fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None, expanded: false } }
 }
 #[derive(Clone)]
 struct Session { title: String, messages: Vec<Message>, pinned: bool, custom_title: bool }
+impl Session {
+    fn push_activity(&mut self, mut message: Message) {
+        for previous in &mut self.messages {
+            if previous.role == message.role { previous.expanded = false; }
+        }
+        message.expanded = true;
+        self.messages.push(message);
+    }
+}
 enum ConversationAction { Select(usize), Rename(usize), Pin(usize), Duplicate(usize), Delete(usize) }
 struct Approval { title: String, detail: String, reply: mpsc::Sender<bool> }
 
@@ -213,11 +222,12 @@ impl Agenthera {
                 Event::Activity(s) => { self.status = s.clone(); self.activities.push(s); }
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
                 Event::Reasoning(text) => {
-                    self.sessions[self.selected].messages.push(Message::new("reasoning", text));
+                    self.sessions[self.selected].push_activity(Message::new("reasoning", text));
                 }
                 Event::ToolStarted { title, detail } => {
-                    self.sessions[self.selected].messages.push(Message {
+                    self.sessions[self.selected].push_activity(Message {
                         role: "tool", text: detail, tool: Some(ToolCard { title, output: None, success: false }),
+                        expanded: true,
                     });
                 }
                 Event::ToolFinished { detail, success } => {
@@ -538,7 +548,7 @@ impl Agenthera {
                         }
                     }
                     let width = ui.available_width();
-                    for (i, message) in self.sessions[self.selected].messages.iter().enumerate() {
+                    for (i, message) in self.sessions[self.selected].messages.iter_mut().enumerate() {
                         ui.add_space(10.0);
                         ui.push_id(i, |ui| {
                             if message.role == "user" {
@@ -564,18 +574,20 @@ impl Agenthera {
                                                 Some(_) if tool.success => ("Completed", GREEN),
                                                 Some(_) => ("Failed", RED),
                                             };
-                                            egui::CollapsingHeader::new(RichText::new(format!("{}  ·  {}", tool.title, status)).color(color))
-                                                .default_open(false).show(ui, |ui| {
-                                                    muted(ui, "Arguments");
-                                                    plain_output(ui, "arguments", &message.text);
-                                                    if let Some(output) = &tool.output {
-                                                        muted(ui, "Result");
-                                                        plain_output(ui, "result", output);
-                                                    }
-                                                });
+                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", tool.title, status), color);
+                                            if message.expanded {
+                                                muted(ui, "Arguments");
+                                                plain_output(ui, "arguments", &message.text);
+                                                if let Some(output) = &tool.output {
+                                                    muted(ui, "Result");
+                                                    plain_output(ui, "result", output);
+                                                }
+                                            }
                                         } else {
-                                            egui::CollapsingHeader::new(RichText::new("Reasoning / progress").color(MUTED))
-                                                .default_open(false).show(ui, |ui| render_message(ui, &mut self.markdown, &message.text));
+                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED);
+                                            if message.expanded {
+                                                render_message(ui, &mut self.markdown, &message.text);
+                                            }
                                         }
                                     });
                                 });
@@ -822,6 +834,15 @@ fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     CommonMarkViewer::new().show(ui, cache, text);
 }
 
+fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32) {
+    let arrow = if *expanded { "▾" } else { "▸" };
+    if ui.add_sized([ui.available_width(), 26.0],
+        egui::Button::new(RichText::new(format!("{arrow}  {title}")).color(color))
+            .frame(false)).clicked() {
+        *expanded = !*expanded;
+    }
+}
+
 fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
     ui.push_id(id, |ui| {
         if ui.small_button("Copy").clicked() { ui.ctx().copy_text(text.to_owned()); }
@@ -853,4 +874,35 @@ impl eframe::App for Agenthera {
 
 impl Drop for Agenthera {
     fn drop(&mut self) { self.stop(); }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn newest_activity_expands_independently_by_type() {
+        let mut chat = session();
+        chat.push_activity(Message::new("reasoning", "first plan".into()));
+        chat.push_activity(Message::new("tool", "first tool".into()));
+        assert!(chat.messages[0].expanded);
+        assert!(chat.messages[1].expanded);
+        chat.push_activity(Message::new("tool", "second tool".into()));
+        assert!(chat.messages[0].expanded);
+        assert!(!chat.messages[1].expanded);
+        assert!(chat.messages[2].expanded);
+        chat.push_activity(Message::new("reasoning", "second plan".into()));
+        assert!(!chat.messages[0].expanded);
+        assert!(chat.messages[2].expanded);
+        assert!(chat.messages[3].expanded);
+    }
+
+    #[test]
+    fn final_answer_does_not_collapse_reasoning() {
+        let mut chat = session();
+        chat.push_activity(Message::new("reasoning", "plan".into()));
+        chat.messages.push(Message::new("assistant", "done".into()));
+        assert!(chat.messages[0].expanded);
+        assert!(!chat.messages[1].expanded);
+    }
 }
