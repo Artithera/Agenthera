@@ -150,7 +150,7 @@ impl Decoder {
                 if !args["content"].is_string() { break; }
             } else if call.name == "apply_anchored" {
                 if !args["revision"].is_string() || !args["edits"].is_array() { break; }
-            } else if crate::editing::parse(&call.name, &args).is_err() { break; }
+            } else { break; }
             prefix.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":args.to_string()}}));
         }
         prefix

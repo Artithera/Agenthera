@@ -25,12 +25,12 @@ fn number(args: &Value, field: &str, default: usize) -> Result<usize, String> {
             .ok_or_else(|| format!("{field} must be a positive integer.")),
     }
 }
-pub(crate) fn legacy_read(args: &Value) -> bool {
-    args["offset"].is_u64() || args["max_bytes"].is_u64()
-}
 fn budget(capacity: u32) -> usize { (capacity as usize).clamp(512, 32_768) }
 
 pub(crate) fn read_text(text: &str, args: &Value, capacity: u32) -> Result<String, String> {
+    if args.get("offset").is_some() || args.get("max_bytes").is_some() {
+        return Err("Byte reads are no longer supported; use start_line and end_line.".into());
+    }
     let rows = lines(text);
     let start = number(args, "start_line", 1)?;
     if start > rows.len() { return Err(format!("start_line {start} exceeds {} addressable lines.", rows.len())); }
@@ -44,7 +44,7 @@ pub(crate) fn read_text(text: &str, args: &Value, capacity: u32) -> Result<Strin
         let id = anchor(i + 1, line);
         if out.len() + id.len() + line.len() + 96 > budget(capacity) {
             if next == start {
-                return Err(format!("Line {start} exceeds the source response budget. Read it using legacy byte offsets or increase context capacity; no partial line anchor was returned."));
+                return Err(format!("Line {start} exceeds the source response budget. Increase context capacity or inspect a smaller source file; no partial line anchor was returned."));
             }
             break;
         }

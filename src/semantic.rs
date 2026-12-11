@@ -181,7 +181,7 @@ impl Scope {
     }
     pub(crate) fn tool(&self, name: &str, args: &Value, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, id: u64, capacity: u32) -> Result<String, String> {
         if cancel.load(Ordering::Relaxed) { return Err("Cancelled.".into()); }
-        if !matches!(name, "read_file" | "list_files" | "write_file" | "edit_file" | "apply_patch" | "apply_anchored") { return Err("Semantic runs cannot execute commands or external actions.".into()); }
+        if !matches!(name, "read_file" | "list_files" | "apply_anchored") { return Err("Semantic runs cannot execute commands or external actions.".into()); }
         let path = args["path"].as_str().ok_or("Missing path.")?;
         let rel = safe_relative(path)?;
         let write = crate::editing::is_mutation(name);
@@ -191,13 +191,8 @@ impl Scope {
         let result = match name {
             "read_file" => {
                 let staged = self.edits.lock().map_err(|_| "Edit buffer unavailable.")?.get(&key).map(|e| e.after.clone());
-                let text = if crate::source::legacy_read(args) {
-                    if let Some(text) = staged { crate::context::page_text(&text, args, capacity, MAX_FILE)? }
-                    else { crate::context::read_page(&actual, args, capacity, MAX_FILE)? }
-                } else {
-                    let text = match staged { Some(text) => text, None => utf8(&actual)? };
-                    crate::source::read_text(&text, args, capacity)?
-                };
+                let text = match staged { Some(text) => text, None => utf8(&actual)? };
+                let text = crate::source::read_text(&text, args, capacity)?;
                 self.read_bytes.fetch_add(text.len() as u64, Ordering::Relaxed);
                 text
             }
@@ -215,26 +210,17 @@ impl Scope {
                 }
                 entries.sort(); entries.join("\n")
             }
-            "write_file" | "edit_file" | "apply_patch" | "apply_anchored" => {
+            "apply_anchored" => {
                 // Existing regular files only; no hidden or redirected paths.
                 if !actual.is_file() { return Err("Semantic proposals currently require an existing regular file.".into()); }
                 let mut edits = self.edits.lock().map_err(|_| "Edit buffer unavailable.")?;
                 if !edits.contains_key(&key) && edits.len() >= MAX_EDITS { return Err("Proposal exceeds 16 files.".into()); }
                 let before = match edits.get(&key) { Some(e) => e.before.clone(), None => utf8(&actual)? };
                 let current = edits.get(&key).map_or(before.as_str(), |e| e.after.as_str());
-                let mut report = String::new();
-                let after = if name == "write_file" {
-                    if args["overwrite"].as_bool() != Some(true) { return Err("Use edit_file or apply_patch for existing files; overwrite=true is required for a complete replacement.".into()); }
-                    let after = args["content"].as_str().ok_or("Missing content.")?;
-                    if after.len() > MAX_FILE { return Err("Proposed file exceeds 64 KiB.".into()); }
-                    after.to_owned()
-                } else {
-                    let patch = if name == "apply_anchored" { crate::source::apply(current, args, MAX_FILE)? }
-                    else { crate::editing::apply(current, &crate::editing::parse(name, args)?, MAX_FILE, crate::editing::allow_partial(name, args))? };
-                    report = patch.report();
-                    patch.text
-                };
-                let fresh = if name == "apply_anchored" { crate::source::updated(&after, args, capacity) } else { String::new() };
+                let patch = crate::source::apply(current, args, MAX_FILE)?;
+                let report = patch.report();
+                let after = patch.text;
+                let fresh = crate::source::updated(&after, args, capacity);
                 if before == after { edits.remove(&key); }
                 else { edits.insert(key.clone(), Edit { path: key.clone(), before, after }); }
                 let action = if report.is_empty() { "Staged" } else { "Partially staged" };

@@ -4,7 +4,6 @@
 //! Context accounting and deterministic compaction. The displayed transcript
 //! is not modified. Only complete tool groups are removed from model context.
 use serde_json::{json, Value};
-use std::{fs, io::{Read, Seek, SeekFrom}, path::Path};
 
 pub(crate) fn excerpt(text: &str, limit: usize) -> String {
     if text.len() <= limit { return text.to_owned(); }
@@ -163,47 +162,6 @@ impl Context {
     }
 }
 
-fn page_options(args: &Value, capacity: u32, maximum: usize) -> Result<(u64, usize), String> {
-    let offset = match args.get("offset") { None | Some(Value::Null) => 0, Some(v) => v.as_u64().ok_or("offset must be a nonnegative byte offset.")? };
-    let budget = (capacity as usize / 2).clamp(512, maximum);
-    let limit = match args.get("max_bytes") { None | Some(Value::Null) => budget, Some(v) => v.as_u64().ok_or("max_bytes must be a positive integer.")?.clamp(256, budget as u64) as usize };
-    Ok((offset, limit))
-}
-fn format_page(bytes: &[u8], offset: u64, total: u64, limit: usize) -> Result<String, String> {
-    let take = bytes.len().min(limit);
-    let text = match std::str::from_utf8(&bytes[..take]) {
-        Ok(text) => text,
-        Err(e) if e.error_len().is_none() && offset + (take as u64) < total => {
-            std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(|_| "Invalid UTF-8 file.")?
-        }
-        Err(_) => return Err("File is not UTF-8, or offset starts inside a character. Use a previously returned offset.".into()),
-    };
-    let next = offset + text.len() as u64;
-    let mut output = text.to_owned();
-    if next < total {
-        output.push_str(&format!("\n[Output truncated; next byte offset: {next}; total bytes: {total}]"));
-    }
-    Ok(output)
-}
-pub(crate) fn read_page(path: &Path, args: &Value, capacity: u32, maximum: usize) -> Result<String, String> {
-    let (offset, limit) = page_options(args, capacity, maximum)?;
-    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() { return Err("Expected a regular file.".into()); }
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let total = file.metadata().map_err(|e| e.to_string())?.len();
-    if offset > total { return Err("Byte offset exceeds file length.".into()); }
-    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    file.take(limit as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    format_page(&bytes, offset, total, limit)
-}
-pub(crate) fn page_text(text: &str, args: &Value, capacity: u32, maximum: usize) -> Result<String, String> {
-    let (offset, limit) = page_options(args, capacity, maximum)?;
-    let offset_usize = usize::try_from(offset).map_err(|_| "Byte offset exceeds file length.")?;
-    let bytes = text.as_bytes().get(offset_usize..).ok_or("Byte offset exceeds file length.")?;
-    format_page(bytes, offset, text.len() as u64, limit)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,14 +198,5 @@ mod tests {
         assert!(context.prepare(&mut messages, &[], Some(1024)).is_ok());
         assert!(messages[1]["content"].as_str().unwrap().contains("Exact current request"));
         assert!(messages[1]["content"].as_str().unwrap().contains("Inventory compacted"));
-    }
-    #[test]
-    fn pages_preserve_utf8_and_offsets() {
-        let source = format!("{}é{}", "a".repeat(511), "b".repeat(100));
-        let first = page_text(&source, &json!({"max_bytes":512}), 1024, 65536).unwrap();
-        assert!(first.contains("next byte offset: 511"));
-        let second = page_text(&source, &json!({"offset":511}), 1024, 65536).unwrap();
-        assert!(second.starts_with('é'));
-        assert!(!second.contains("Output truncated"));
     }
 }
