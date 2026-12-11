@@ -126,7 +126,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
         check_cancel(cancel)?;
         status(tx, format!("Model request {round}/{max_rounds}"));
         let mut request = json!({"model":config.model,"messages":messages,
-            "tools":definitions,"tool_choice":"auto","stream":false",
+            "tools":definitions,"tool_choice":"auto","stream":false,
             "temperature":config.temperature,"top_p":config.top_p,"max_tokens":config.max_tokens});
         if config.managed {
             request["top_k"] = json!(config.top_k);
