@@ -3,7 +3,8 @@ param(
     [ValidateSet('cpu', 'cuda')]
     [string]$Backend = 'cpu',
     [string]$Release = 'latest',
-    [switch]$Force
+    [switch]$Force,
+    [switch]$ResolveOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +18,7 @@ $runtime = Join-Path $root 'runtime'
 $models = Join-Path $root 'models'
 $server = Join-Path $runtime 'llama-server.exe'
 New-Item -ItemType Directory -Force -Path $models | Out-Null
-if ((Test-Path $server) -and -not $Force) {
+if ((Test-Path $server) -and -not $Force -and -not $ResolveOnly) {
     Write-Host "Runtime already installed: $server"
     Write-Host 'Use -Force to replace it or switch backend.'
     return
@@ -43,16 +44,28 @@ $assets = @()
 if ($Release -eq 'latest') {
     # GitHub's latest designation can point to a source-only release, not a binary build.
     for ($page = 1; $page -le 5 -and $null -eq $releaseInfo; $page++) {
-        $releases = @(Invoke-RestMethod -Uri "$($api)?per_page=10&page=$page" -Headers $headers)
-        if ($releases.Count -eq 0) { break }
+        # Assign the JSON array directly: Windows PowerShell 5.1 can emit it as a single pipeline object.
+        $releases = Invoke-RestMethod -Uri "$($api)?per_page=10&page=$page" -Headers $headers
+        if ($null -eq $releases -or $releases.Count -eq 0) { break }
         foreach ($candidate in $releases) {
-            if ($candidate.draft -or $candidate.prerelease) { continue }
+            # Official llama.cpp rolling binary builds are published as prereleases.
+            if ($candidate.draft) { continue }
             $selected = @(Get-RuntimeAssets $candidate)
             if ($selected.Count -gt 0) {
                 $releaseInfo = $candidate
                 $assets = $selected
                 break
             }
+        }
+    }
+    if ($null -eq $releaseInfo) {
+        # Known upstream build with both CPU and CUDA 12.4 Windows x64 assets.
+        Write-Warning 'No compatible build found in recent releases; trying verified build b13171.'
+        $candidate = Invoke-RestMethod -Uri "$api/tags/b13171" -Headers $headers
+        $selected = @(Get-RuntimeAssets $candidate)
+        if (-not $candidate.draft -and $selected.Count -gt 0) {
+            $releaseInfo = $candidate
+            $assets = $selected
         }
     }
 } else {
@@ -65,6 +78,13 @@ if ($null -eq $releaseInfo) {
 }
 $asset = @($assets[0])
 Write-Host "Selected llama.cpp $($releaseInfo.tag_name) ($Backend)"
+foreach ($item in $assets) {
+    if ($item.digest -notmatch '^sha256:[a-fA-F0-9]{64}$') {
+        throw "No SHA256 digest supplied by GitHub for $($item.name)."
+    }
+    Write-Host "  $($item.name)"
+}
+if ($ResolveOnly) { return }
 $id = [Guid]::NewGuid().ToString('N')
 $stage = Join-Path $root ".runtime-install-$id"
 $backup = Join-Path $root ".runtime-backup-$id"
