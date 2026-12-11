@@ -151,7 +151,7 @@ impl Session {
     fn interrupt_pending_activities(&mut self) {
         for message in &mut self.messages {
             if let Some(tool) = &mut message.tool {
-                if tool.output.is_none() { tool.output = Some("Task ended before this tool reported a result.".into()); tool.success = false; tool.draft = false; }
+                if tool.output.is_none() { tool.output = Some("Task ended before this tool reported a result.".into()); tool.success = false; }
             }
             if let Some(agent) = &mut message.subagent {
                 if agent.result.is_none() {
@@ -454,7 +454,8 @@ impl Agenthera {
                     if let Some(tool) = self.sessions[self.selected].active_tool(id) {
                         tool.output = Some(detail);
                         tool.success = success;
-                        tool.draft = false;
+                        // A discarded streamed call still contains raw arguments, not a started tool description.
+                        // Preserve its preview and line count instead of treating JSON as source.
                         if success { tool.live_output = String::new(); }
                     }
                 }
@@ -820,9 +821,9 @@ impl Agenthera {
                                                 if tool.draft { preview.as_ref().and_then(|p| p.content.as_deref()) }
                                                 else { message.text.split_once("\n\n").map(|(_, text)| text) }
                                             } else if tool.title.starts_with("Read ") {
-                                                if tool.success { tool.output.as_deref() } else { Some(tool.live_output.as_str()) }
+                                                if tool.success { tool.output.as_deref().map(|text| text.strip_suffix("\n[Output truncated]").unwrap_or(text)) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
-                                            let lines = source.map(|text| text.lines().count());
+                                            let lines = source.map(source_line_count);
                                             let title = if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
                                             } else { tool.title.clone() };
@@ -1345,6 +1346,12 @@ fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, 
         .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
 }
 
+fn source_line_count(text: &str) -> usize {
+    // Count physical source lines, not visual rows, JSON escapes or the empty
+    // cursor position after a final line ending.
+    text.lines().count()
+}
+
 fn highlighted_job(text: &str, language: &str, numbered: bool) -> egui::text::LayoutJob {
     use syntect::{easy::HighlightLines, highlighting::ThemeSet, util::LinesWithEndings};
     static THEMES: std::sync::OnceLock<ThemeSet> = std::sync::OnceLock::new();
@@ -1353,7 +1360,7 @@ fn highlighted_job(text: &str, language: &str, numbered: bool) -> egui::text::La
     let syntax = source_syntax(syntaxes, language, text);
     let mut highlighter = HighlightLines::new(syntax, &themes.themes["base16-ocean.dark"]);
     let mut job = egui::text::LayoutJob::default();
-    let digits = if numbered { text.lines().count().max(1).to_string().len() } else { 0 };
+    let digits = if numbered { source_line_count(text).max(1).to_string().len() } else { 0 };
     for (index, line) in LinesWithEndings::from(text).enumerate() {
         if numbered {
             job.append(&format!("{:>digits$} │ ", index + 1), 0.0, egui::text::TextFormat {
@@ -1420,7 +1427,12 @@ fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>
                     data.insert_temp(key, (text.to_owned(), language.to_owned(), job.clone()));
                     job
                 });
-                ui.add(egui::Label::new(job).wrap());
+                if numbered {
+                    // Keep source rows aligned with line numbers; long lines scroll horizontally.
+                    egui::ScrollArea::horizontal().id_salt("source_horizontal").auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
+                    });
+                } else { ui.add(egui::Label::new(job).wrap()); }
             } else {
                 let mut job = egui::text::LayoutJob::default();
                 for line in text.split_inclusive('\n') {
@@ -1556,6 +1568,16 @@ mod activity_tests {
         assert_eq!(preview.path.as_deref(), Some("css/site.CSS"));
         assert_eq!(preview.content.as_deref(), Some("body {\n color: red;\n}"));
         assert_eq!(preview.content.unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn line_counts_match_physical_source_lines() {
+        assert_eq!(source_line_count(""), 0);
+        assert_eq!(source_line_count("a\r\nb\r\n"), 2);
+        assert_eq!(source_line_count("a\n\nb"), 3);
+        assert_eq!(source_line_count("a very long line"), 1);
+        let preview = write_preview(r#"{"path":"site.css","content":"a\n\nb"#).unwrap();
+        assert_eq!(source_line_count(preview.content.as_deref().unwrap()), 3);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::{
 
 const OUTPUT_LIMIT: usize = 32_768;
 const FILE_LIMIT: usize = 65_536;
+const WRITE_LIMIT: usize = 512 * 1024;
 static NEXT_SUBAGENT: AtomicU64 = AtomicU64::new(1);
 static NEXT_TOOL: AtomicU64 = AtomicU64::new(1);
 
@@ -111,7 +112,7 @@ fn tools() -> Vec<Value> {
             json!({"path":{"type":"string"}}), &["path"]),
         tool("read_file", "Read a UTF-8 text file inside the workspace.",
             json!({"path":{"type":"string"}}), &["path"]),
-        tool("write_file", "Create or replace a workspace text file. Creates missing parent directories automatically inside the workspace, subject to the same approval policy as the file. Emit the path argument before content so the streaming preview can identify the file language.",
+        tool("write_file", "Create or replace a workspace text file. Creates missing parent directories automatically inside the workspace, subject to the same approval policy as the file. Emit the path argument before content so the streaming preview can identify the file language. Maximum write size is 512 KiB; use smaller independent files for very large outputs.",
             json!({"path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
         tool("run_command", "Run an installed executable or explicit executable path. cwd is relative to the workspace root; program paths and arguments are relative to cwd. Each command is independent. Prefer cargo run with cwd set to the Rust project directory. Do not use cd or shell chaining. Subject to tool approval.",
             json!({"program":{"type":"string","description":"Installed tool name (cargo, git) or explicit executable path relative to cwd (./target/release/app.exe)"},"args":{"type":"array","items":{"type":"string"},"description":"Separate arguments, without shell quoting; paths relative to cwd"},"cwd":{"type":"string","description":"Existing workspace-relative directory, default ."}}),
@@ -209,13 +210,28 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
         })?;
         let is_sse = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
         let mut tool_ids = [0u64; 16];
-        let completion = stream::read_with_tools(response.into_reader(), is_sse, cancel, |reasoning, text| {
+        let decoded = stream::read_with_tools(response.into_reader(), is_sse, cancel, |reasoning, text| {
             let _ = tx.send(Event::Delta { reasoning, text: text.to_owned(), at: Instant::now() });
         }, |index, name, arguments| {
             if tool_ids[index] == 0 { tool_ids[index] = NEXT_TOOL.fetch_add(1, Ordering::Relaxed); }
             let _ = tx.send(Event::ToolDraft { id: tool_ids[index], name: name.to_owned(), arguments: arguments.to_owned(), at: Instant::now() });
-        })?;
+        });
         check_cancel(cancel)?;
+        let completion = match decoded {
+            Ok(completion) => completion,
+            Err(error) => {
+                let _ = tx.send(Event::RoundTools);
+                let had_tools = tool_ids.iter().any(|id| *id != 0);
+                for id in tool_ids.into_iter().filter(|id| *id != 0) {
+                    let _ = tx.send(Event::ToolFinished { id, detail: format!("Invalid or interrupted tool call; no file was written: {error}"), success: false });
+                }
+                if !had_tools || length_retries >= 3 || round == max_rounds { return Err(error); }
+                length_retries += 1;
+                status(tx, format!("Retrying interrupted tool generation ({length_retries}/3): {error}"));
+                messages[0]["content"] = json!(format!("{}\nPrevious tool generation was rejected before execution: {}. Generate valid complete JSON arguments, with escaped newlines and quotes; use smaller independent operations and do not repeat prior successful operations.", messages[0]["content"].as_str().unwrap_or(""), error));
+                continue;
+            }
+        };
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
         if let Some(n) = completion.completion_tokens { let _ = tx.send(Event::CompletionTokens(n)); }
         if completion.length_limited {
@@ -223,16 +239,17 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
             for id in tool_ids.into_iter().filter(|id| *id != 0) {
                 let _ = tx.send(Event::ToolFinished { id, detail: "Output token limit reached; incomplete call discarded without execution.".into(), success: false });
             }
-            let Some(current_budget) = budget else {
-                return Err("The model or server reached its generation/context limit despite unlimited output mode. Increase context or request smaller operations. No incomplete calls were executed.".into());
-            };
             if length_retries >= 3 || round == max_rounds {
                 return Err("Model reached its output token limit repeatedly. Increase context/output limits or request smaller file operations. No incomplete calls were executed.".into());
             }
             length_retries += 1;
-            let next_budget = current_budget.saturating_mul(2).min(32768);
-            budget = Some(next_budget);
-            status(tx, format!("Output limit reached. Retrying unfinished model request with up to {next_budget} output tokens (retry {length_retries}/3)."));
+            if let Some(current_budget) = budget {
+                let next_budget = current_budget.saturating_mul(2).min(32768);
+                budget = Some(next_budget);
+                status(tx, format!("Output limit reached. Retrying unfinished model request with up to {next_budget} output tokens (retry {length_retries}/3)."));
+            } else {
+                status(tx, format!("Server generation limit reached. Retrying with smaller independent operations (retry {length_retries}/3)."));
+            }
             // Do not send incomplete tool calls back to the model or repeat earlier executed tools.
             // A system reminder is attached to the original system message to preserve role ordering.
             messages[0]["content"] = json!(format!("{}\nThe previous generation hit its output limit. Retry the unfinished step using concise reasoning and smaller independent tool calls. Do not repeat successful earlier operations.",
@@ -635,7 +652,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
         "write_file" => {
             let path = argument(args, "path")?;
             let content = argument(args, "content")?;
-            if content.len() > FILE_LIMIT { return Err("Write exceeds 64 KiB.".into()); }
+            if content.len() > WRITE_LIMIT { return Err(format!("Write exceeds {} KiB; split into smaller files or operations.", WRITE_LIMIT / 1024)); }
             let target = writable(root, path)?;
             // Evaluate the canonical target as well as the submitted relative path.
             let decision = if Path::new(path).is_absolute() {
@@ -761,7 +778,19 @@ pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, target)
+        // Antivirus, indexers and editors can briefly hold Windows file handles.
+        // Retry sharing violations without ever deleting the original target.
+        let mut delay = 15;
+        for attempt in 0..6 {
+            match fs::rename(&temp, target) {
+                Ok(()) => return Ok(()),
+                Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) && attempt < 5 => {
+                    thread::sleep(Duration::from_millis(delay)); delay *= 2;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("bounded rename retry")
     })();
     if result.is_err() { let _ = fs::remove_file(&temp); }
     result.map_err(|e| format!("Atomic file replacement failed: {e}"))
@@ -874,6 +903,12 @@ mod tests {
         let config: Config = serde_json::from_value(json!({"max_tokens":-1})).unwrap();
         assert_eq!(config.max_tokens, -1);
         assert_eq!(serde_json::to_value(config).unwrap()["max_tokens"], json!(-1));
+    }
+
+    #[test]
+    fn larger_write_limit_is_separate_from_read_limit() {
+        assert_eq!(FILE_LIMIT, 64 * 1024);
+        assert_eq!(WRITE_LIMIT, 512 * 1024);
     }
 
     #[test]

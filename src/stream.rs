@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const LIMIT: u64 = 4 * 1024 * 1024;
+// SSE envelopes can be much larger than the generated source itself.
+const LIMIT: u64 = 32 * 1024 * 1024;
 const MAX_CALLS: usize = 16;
 const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";
