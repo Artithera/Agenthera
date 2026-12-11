@@ -51,7 +51,7 @@ pub struct Agenthera {
 fn session() -> Session { Session { title: "New conversation".into(), messages: Vec::new(), pinned: false, custom_title: false } }
 fn panel(color: Color32) -> Frame { Frame::default().fill(color).inner_margin(14) }
 fn card() -> Frame {
-    Frame::default().fill(CARD).stroke(Stroke::new(1.0, BORDER))
+    Frame::default().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(8).inner_margin(12)
 }
 fn muted(ui: &mut egui::Ui, s: impl Into<String>) {
@@ -81,7 +81,7 @@ impl Agenthera {
         style.visuals.widgets.hovered.weak_bg_fill = BORDER;
         style.visuals.widgets.active.bg_fill = BUTTON;
         style.visuals.selection.bg_fill = BUTTON;
-        style.visuals.selection.stroke = Stroke::new(1.0, TEXT);
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, TEXT);
         style.spacing.item_spacing = Vec2::new(8.0, 7.0);
         style.spacing.button_padding = Vec2::new(10.0, 6.0);
         style.text_styles.insert(egui::TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
