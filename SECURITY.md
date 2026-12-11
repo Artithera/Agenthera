@@ -27,13 +27,13 @@ Maintainers should assess the report, coordinate remediation and agree on an app
 
 ## Security model
 
-Agenthera operates with the permissions of the account running it. It is not an operating system sandbox.
+Agenthera's GUI, model runtime and direct file tools operate with the permissions of the account running it. CLI command execution requires an operating system sandbox: Windows Sandbox or Linux Bubblewrap. No unrestricted host fallback is provided.
 
 Managed llama.cpp binds to the loopback interface, uses a generated API key and is controlled by the runtime manager. External inference endpoints must be trusted: conversation content, tool results and review requests are transmitted to the configured endpoint. The current HTTP transport does not provide HTTPS.
 
-Workspace file tools validate paths and apply approval policies. CLI commands can execute arbitrary code, including project scripts, build hooks and dependencies. Path checks and review decisions do not eliminate filesystem race conditions or isolate subprocesses.
+Workspace file tools validate paths and apply approval policies. CLI commands can execute arbitrary code, including project scripts, build hooks and dependencies, only inside the selected OS sandbox. Networking is disabled; writable workspace changes persist and may influence future host builds. The preflight rejects links, special files and nested Linux mounts, but path checks do not eliminate concurrent host filesystem races. Windows guest output is untrusted; a failed VM shutdown or abrupt host exit may require manual session cleanup.
 
-Auto Review uses an independent LLM review subagent and a deterministic local policy. Automatic CLI approval requires both to permit the action. An unclassified installed executable can be approved by a valid low risk verdict when the low risk permission is enabled; explicit high and critical local findings still require confirmation. Invalid verdicts, uncertainty and policy disagreements require manual approval. Model output and review results are not proof of safety.
+Auto Review uses an independent LLM review subagent and a deterministic local policy. Automatic CLI approval requires both to permit the action. Unknown, high and critical local findings require confirmation. Windows guest commands require confirmation because guest executable identity is not attested from the host. Invalid verdicts, uncertainty and policy disagreements require manual approval. Model output and review results are not proof of safety.
 
 ## Security sensitive areas
 

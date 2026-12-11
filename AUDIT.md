@@ -32,3 +32,7 @@ Scope: source review of main at 4d755d7 and its predecessor, focusing on approva
 - Medium: Cancellation of a blocked HTTP read can wait for the inactivity timeout. Descendant command processes may outlive cancellation.
 - Verification: No committed Cargo.lock was present at the audit baseline. Resolve and audit the dependency graph with cargo audit and cargo deny, then commit a verified lockfile. No CVE status or benchmark results are asserted. CI is the compilation and regression test verification path.
 
+
+## Command isolation follow-up
+
+Mandatory Windows Sandbox and Linux Bubblewrap backends now replace direct command spawning. Workspace sharing is configurable read only or writable, network access is disabled, and missing backends fail closed. Preflight refuses redirected paths, hard links, special files and nested Linux mounts. Native runtime verification, OS-level filesystem race mitigation, resource quotas and recovery of orphaned Windows VM sessions remain outstanding. See README for prerequisites and compatibility limits.

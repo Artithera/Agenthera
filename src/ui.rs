@@ -1251,6 +1251,10 @@ impl Agenthera {
                                 muted(ui, "The model timeout applies to idle network reads/writes, not total generation time. CLI review requests retain a separate bounded request deadline.");
                                 ui.label("Additional system instructions");
                                 ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
+                                section(ui, "COMMAND ISOLATION");
+                                ui.label(crate::sandbox::backend_label());
+                                ui.checkbox(&mut self.config.sandbox_workspace_writes, "Allow commands to modify the selected workspace");
+                                muted(ui, "OS isolation is mandatory. Network and host home access are disabled. Missing or failed sandbox backends never run commands directly on the host. Windows requires Windows Sandbox and its CLI; install portable tools inside the workspace or use guest system tools.");
                                 section(ui, "TOOL APPROVAL");
                                 ui.checkbox(&mut self.config.review.enabled, "Auto Review");
                                 muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Only deterministically eligible commands can be automatically approved. Unknown, high and critical risk commands require confirmation.");
@@ -1258,7 +1262,7 @@ impl Agenthera {
                                     ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
                                     ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept low risk CLI reviewer verdicts");
                                     ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve trusted Rust project commands");
-                                    muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code with your account permissions.");
+                                    muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code inside the sandbox and may modify the selected workspace.");
                                 });
                                 if !self.config.review.enabled {
                                     muted(ui, "Manual mode: all file writes and terminal commands require approval.");

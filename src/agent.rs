@@ -8,7 +8,6 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
     sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -40,6 +39,7 @@ pub struct Config {
     pub batch_tool_calls: bool,
     pub timeout_secs: u64,
     pub command_timeout_secs: u64,
+    pub sandbox_workspace_writes: bool,
     pub instructions: String,
     pub review: review::Settings,
     #[serde(skip)]
@@ -54,7 +54,7 @@ impl Default for Config {
             workspace: std::env::current_dir().unwrap_or_default().display().to_string(),
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05,
-            max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300,
+            max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true,
             instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
@@ -167,7 +167,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
         "{}\n\nEnvironment: {} ({})\nWorkspace root: {}\n\
         Path contract: list_files, read_file and write_file resolve relative paths from the workspace root, never from a previous command. \
         run_command uses an optional workspace-relative cwd (default .); executable paths and CLI arguments are relative to that cwd. \
-        Every command is a separate process. Never run cd or assume a previous command changed the directory. \
+        Every command is a separate isolated process. Never run cd or assume a previous command changed the directory. Commands have no network or host home access. Use workspace-relative arguments; host-installed tools may not exist in the sandbox. On Windows use guest system tools or explicit workspace-relative portable executables. \
         To run a Rust project in a subfolder, prefer program=cargo, args=[run, --release], cwd=project. \
         Do not repeat the project folder in arguments when cwd already names it. Alternatively keep cwd=. and use --manifest-path project/Cargo.toml. \
         If running a binary directly, use its actual path relative to cwd (such as ./target/release/app), not a bare executable name. \
@@ -590,7 +590,7 @@ fn ensure_write_parents(
 // Never pass an unresolved relative executable to Command::new while changing
 // current_dir. Bare names come from the installed PATH; explicit paths are
 // resolved against the requested cwd, with no fallback to the application dir.
-fn resolve_program(root: &Path, cwd: &Path, program: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_program(root: &Path, cwd: &Path, program: &str) -> Result<PathBuf, String> {
     let p = Path::new(program);
     if program.is_empty() { return Err("Executable name is empty.".into()); }
     let explicit = p.is_absolute() || program.contains('/') || program.contains('\\') || program.starts_with('.');
@@ -754,18 +754,18 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             }
             let cwd = existing(root, cwd_value)?;
             if !cwd.is_dir() { return Err("Command cwd must be a directory.".into()); }
-            let resolved = resolve_program(root, &cwd, program)?;
-            let identity = resolved.canonicalize().map_err(|e| format!("Executable resolution changed: {e}"))?;
+            let plan = crate::sandbox::Plan::new(root, &cwd, program, &args, config.sandbox_workspace_writes)?;
+            let resolved = plan.review_path();
             let mut assessment = review::command(review_settings, root, &cwd, program, &args);
             // Bind auto approval to the same executable that will actually run.
-            if assessment.auto_approved && assessment.executable.as_deref().map(Path::new) != Some(resolved.as_path()) {
+            if assessment.auto_approved && (!plan.identity_verified() || assessment.executable.as_deref().map(Path::new) != Some(resolved)) {
                 assessment.auto_approved = false;
             }
             assessment.executable = Some(resolved.to_str().ok_or("Executable path is not valid UTF-8.")?.to_owned());
             let local_detail = format!("Local risk: {}\nLocal finding: {}\nPolicy eligibility: {}{}",
                 assessment.risk.label(), assessment.reason,
                 if assessment.auto_approved { "Eligible for reviewer acceptance" } else { "Requires user confirmation (risk, permission or executable resolution)" },
-                format!("\nResolved executable: {}", display_path(&resolved)));
+                format!("\nSandbox: {}\nResolved executable: {}", plan.description(), display_path(resolved)));
             let (auto_approved, agent_detail) = if review_settings.enabled {
                 let id = NEXT_SUBAGENT.fetch_add(1, Ordering::Relaxed);
                 let start = Instant::now();
@@ -799,14 +799,13 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             if !auto_approved {
                 approve(tx, cancel, format!("Run {program}"), format!(
                     "{review_detail}\n\nDirectory: {}\nExecutable: {program}\nArguments: {args:?}\n\n\
-                    Commands run with your account permissions and are not sandboxed.", display_path(&cwd)))?;
+                    Isolation: {}. Network access is disabled. Workspace files can be modified only when workspace writes are enabled; guest output is untrusted.", display_path(&cwd), plan.description()))?;
             }
             check_cancel(cancel)?;
-            if existing(root, cwd_value)? != cwd || resolve_program(root, &cwd, program)? != resolved
-                || resolved.canonicalize().ok().as_deref() != Some(identity.as_path()) {
+            if existing(root, cwd_value)? != cwd || !plan.revalidate(root, &cwd, program, &args)? {
                 return Err("Command directory or executable changed after review; submit a new command.".into());
             }
-            let outcome = command(&cwd, &resolved, &args, config.command_timeout_secs, cancel, tx, activity_id);
+            let outcome = plan.run(config.command_timeout_secs, cancel, tx, activity_id);
             let _ = tx.send(Event::WorkspaceChanged(None));
             outcome
         }
@@ -868,7 +867,7 @@ fn write_atomic_inner(target: &Path, bytes: &[u8], private: bool) -> Result<(), 
     result.map_err(|e| format!("Atomic file replacement failed: {e}"))
 }
 
-fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncSender<Event>, id: u64, label: &'static str) -> mpsc::Receiver<String> {
+pub(crate) fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncSender<Event>, id: u64, label: &'static str) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut result = Vec::new();
@@ -919,41 +918,6 @@ fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncSender<Event
     rx
 }
 
-fn command(root: &Path, program: &Path, args: &[String], timeout_secs: u64, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64)
-    -> Result<String, String>
-{
-    let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(root).stdin(Stdio::null())
-        .stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("Cannot execute {} from {}: {e}", display_path(program), display_path(root)))?;
-    let stdout = capture(child.stdout.take().ok_or("Missing stdout.")?, tx.clone(), id, "stdout");
-    let stderr = capture(child.stderr.take().ok_or("Missing stderr.")?, tx.clone(), id, "stderr");
-    let start = Instant::now();
-    let exit = loop {
-        let cancelled = cancel.load(Ordering::Relaxed);
-        if cancelled || start.elapsed() >= Duration::from_secs(timeout_secs.clamp(10, 3600)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(if cancelled { "Command cancelled; child stopped. Descendants may survive.".into() }
-                else { format!("Command timed out after {} seconds; child stopped. Descendants may survive.", timeout_secs.clamp(10, 3600)) });
-        }
-        match child.try_wait() {
-            Ok(Some(exit)) => break exit,
-            Ok(None) => {},
-            Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    Ok(format!("Exit: {exit}\nWorking directory: {}\nExecutable: {}\nstdout:\n{}\nstderr:\n{}",
-        display_path(root), display_path(program),
-        stdout.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| "[Pipe still open]".into()),
-        stderr.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| "[Pipe still open]".into())))
-}
 
 #[cfg(test)]
 mod tests {

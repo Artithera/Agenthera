@@ -199,7 +199,32 @@ To run an existing compiled binary directly:
 
 Use the actual binary name, and omit .exe on Unix. Do not include the project directory twice or attempt to persist a directory change through cd. Resolution failures report the exact searched path and working directory. Explicit executable paths remain subject to manual approval under the CLI review policy.
 
-Commands use the current user's permissions and are not sandboxed.
+### Mandatory command isolation
+
+All `run_command` operations execute through an operating system sandbox; there is no unrestricted host fallback. The selected workspace is the only project mount. Commands have no host home or network access. Under **Settings → Agent → Command isolation**, disable workspace writes for read only inspection. Writable workspace changes are real and persist; approval still applies. The sandbox does not guarantee safety of generated project content.
+
+| Platform | Backend | Prerequisites |
+| --- | --- | --- |
+| Windows | Windows Sandbox VM, one session per command | Windows 11 24H2 or newer, supported edition, virtualization, optional Windows Sandbox feature and current `wsb.exe` CLI |
+| Linux | Bubblewrap namespaces | System installed bubblewrap with user namespace support |
+| Other | Commands disabled | No backend implemented |
+
+On Windows enable the optional feature from an elevated PowerShell prompt (one time; restart if requested):
+
+~~~powershell
+Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All
+wsb --help
+~~~
+
+On Debian/Ubuntu install `bubblewrap` using the system package manager. If initialization fails, the command fails instead of executing on the host.
+
+Windows maps the project to `C:\AgentheraWorkspace` and uses a fresh VM with network, clipboard, GPU, printer, microphone and camera sharing disabled, protected client enabled and 2 GiB requested memory. Only the workspace plus a temporary read only control folder and bounded output relay are mapped. Bare commands resolve to guest System32 executables; explicit workspace-relative portable .exe files are supported. Host installed Rust, Node and other developer tools are not inherited. Windows commands require manual approval because guest binary identity cannot be validated through host PATH. Starting a fresh VM per command introduces overhead. On normal completion, timeout or cancellation Agenthera requests shutdown of its own session; failed cleanup is reported with the session ID. Abrupt host termination can leave a sandbox running; use `wsb list` and stop the specific Agenthera session.
+
+Linux exposes standard system binaries/libraries read only, mounts the selected workspace as `/workspace`, creates isolated temporary and home directories, and uses separate user, process, network, IPC and UTS namespaces. The host environment is not inherited. Portable tools must live within the workspace or in exposed system tool directories. The Bubblewrap parent death mechanism and PID namespace contain command descendants on ordinary cancellation.
+
+The preflight rejects broad system/home workspaces, symlinks, reparse points, special files, multiply linked files and nested Linux mounts. This is conservative: use a smaller, ordinary project directory when validation fails. It is not a defense against concurrent hostile host filesystem changes, OS sandbox vulnerabilities or denial of service through a writable workspace. Direct file tools retain their existing application level path checks and approval policies. Semantic rules still cannot execute commands.
+
+References: [Windows Sandbox CLI](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli), [Windows Sandbox configuration](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file), [Bubblewrap manual](https://manpages.debian.org/trixie/bubblewrap/bwrap.1.en.html).
 
 ### Concurrent tool execution
 

@@ -1,0 +1,429 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7.
+
+//! Fail closed command isolation. The host launches only the OS sandbox
+//! controller, never a model-selected executable.
+use crate::agent::{self, Event};
+use std::{
+    fs, path::{Path, PathBuf}, process::{Child, Command, ExitStatus, Stdio},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc}, thread, time::{Duration, Instant},
+};
+
+const MAX_ENTRIES: usize = 100_000;
+const OUTPUT_LIMIT: usize = 32_768;
+
+pub fn backend_label() -> &'static str {
+    if cfg!(windows) { "Windows Sandbox (isolated VM)" }
+    else if cfg!(target_os = "linux") { "Linux Bubblewrap (isolated namespaces)" }
+    else { "No supported sandbox backend; commands disabled" }
+}
+fn redirected(m: &fs::Metadata) -> bool {
+    #[cfg(windows)] { use std::os::windows::fs::MetadataExt; m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0 }
+    #[cfg(not(windows))] { m.file_type().is_symlink() }
+}
+fn single_link(path: &Path, metadata: &fs::Metadata) -> Result<bool, String> {
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Ok(metadata.nlink() == 1)
+    }
+    #[cfg(windows)] {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let _ = metadata;
+        let file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: file owns a valid handle throughout the call; info is a
+        // writable, correctly sized C structure.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(info.nNumberOfLinks == 1)
+    }
+    #[cfg(not(any(unix, windows)))] { let _ = (path, metadata); Err("Unsupported platform.".into()) }
+}
+fn reject_broad_root(root: &Path) -> Result<(), String> {
+    if root.parent().is_none() { return Err("Select a project directory, not a filesystem root.".into()); }
+    for variable in ["HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SystemRoot", "ProgramFiles", "ProgramData", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        if let Some(path) = std::env::var_os(variable).and_then(|p| fs::canonicalize(p).ok()) {
+            if path.starts_with(root) || (variable != "HOME" && variable != "USERPROFILE" && root.starts_with(&path)) {
+                return Err(format!("Workspace overlaps a protected host directory ({variable})."));
+            }
+        }
+    }
+    if let Some(data) = crate::runtime::preferences_path().parent().and_then(|p| p.canonicalize().ok()) {
+        if data.starts_with(root) || root.starts_with(&data) { return Err("Workspace overlaps Agenthera's private application data.".into()); }
+    }
+    #[cfg(target_os = "linux")]
+    for path in ["/usr", "/etc", "/proc", "/sys", "/dev", "/run", "/boot", "/var/lib", "/root"] {
+        let protected = Path::new(path);
+        if root.starts_with(protected) || protected.starts_with(root) { return Err("Workspace overlaps a protected system directory.".into()); }
+    }
+    Ok(())
+}
+
+// A writable shared inode could otherwise modify an external hard link.
+// Reject links, reparse points, special files and nested mounts before mapping.
+// This is deliberately conservative and is not a defense against concurrent
+// hostile host processes replacing files during or after validation.
+fn check_workspace(root: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    reject_broad_root(root)?;
+    if root.canonicalize().ok().as_deref() != Some(root) { return Err("Workspace root changed.".into()); }
+    #[cfg(target_os = "linux")]
+    {
+        // mountinfo escapes spaces, tabs, newlines and backslashes as octal.
+        // Reject even same-device bind mounts nested under the selected root.
+        let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("Cannot verify workspace mounts: {e}"))?;
+        for line in mounts.lines() {
+            if let Some(field) = line.split_whitespace().nth(4) {
+                let decoded = field.replace(r"\040", " ").replace(r"\011", "\t").replace(r"\012", "\n").replace(r"\134", "\\");
+                let mount = Path::new(&decoded);
+                if mount != root && mount.starts_with(root) { return Err("Nested host mounts are prohibited inside a sandbox workspace.".into()); }
+            }
+        }
+    }
+    let mut pending = vec![root.to_path_buf()];
+    let mut count = 0;
+    while let Some(path) = pending.pop() {
+        if cancel.load(Ordering::Relaxed) { return Err("Command cancelled before sandbox launch.".into()); }
+        let metadata = fs::symlink_metadata(&path).map_err(|e| format!("Workspace validation: {e}"))?;
+        count += 1;
+        if count > MAX_ENTRIES { return Err("Workspace exceeds sandbox preflight limit; select a smaller project.".into()); }
+        if redirected(&metadata) { return Err(format!("Workspace contains a symlink or reparse point: {}", agent::display_path(&path))); }
+        if metadata.is_dir() {
+            for item in fs::read_dir(&path).map_err(|e| e.to_string())? {
+                pending.push(item.map_err(|e| e.to_string())?.path());
+                if pending.len() > MAX_ENTRIES { return Err("Workspace exceeds sandbox preflight limit.".into()); }
+            }
+        } else if !metadata.is_file() || !single_link(&path, &metadata)? {
+            return Err(format!("Workspace contains a special file or multiply linked file: {}", agent::display_path(&path)));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    root: PathBuf, cwd: PathBuf, launcher: PathBuf, program: PathBuf, identity: Option<PathBuf>,
+    args: Vec<String>, writable: bool,
+}
+impl Plan {
+    pub fn new(root: &Path, cwd: &Path, program: &str, args: &[String], writable: bool) -> Result<Self, String> {
+        reject_broad_root(root)?;
+        if !cwd.starts_with(root) { return Err("Command cwd escapes workspace.".into()); }
+        let (launcher, program, identity) = platform_plan(root, cwd, program)?;
+        Ok(Self { root: root.to_path_buf(), cwd: cwd.to_path_buf(), launcher, program, identity, args: args.to_vec(), writable })
+    }
+    pub fn review_path(&self) -> &Path { &self.program }
+    pub fn identity_verified(&self) -> bool { self.identity.is_some() }
+    pub fn description(&self) -> String {
+        format!("{}; workspace {}; network disabled", backend_label(), if self.writable { "read/write" } else { "read only" })
+    }
+    pub fn revalidate(&self, root: &Path, cwd: &Path, program: &str, args: &[String]) -> Result<bool, String> {
+        Ok(*self == Self::new(root, cwd, program, args, self.writable)?)
+    }
+    pub fn run(&self, timeout: u64, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
+        let _ = tx.send(Event::Activity(format!("Validating workspace for {}", self.description())));
+        check_workspace(&self.root, cancel)?;
+        run_platform(self, Duration::from_secs(timeout.clamp(10, 3600)), cancel, tx, id)
+    }
+}
+fn wait_child(child: &mut Child, timeout: Duration, cancel: &AtomicBool) -> Result<ExitStatus, String> {
+    let start = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) || start.elapsed() >= timeout {
+            let _ = child.kill(); let _ = child.wait();
+            return Err(if cancel.load(Ordering::Relaxed) { "Sandbox command cancelled.".into() } else { "Sandbox command timed out.".into() });
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+fn system_program(path: &Path) -> bool {
+    ["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin"].iter().any(|base| path.starts_with(base))
+}
+#[cfg(target_os = "linux")]
+fn platform_plan(root: &Path, cwd: &Path, program: &str) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    // Never search a workspace or user-controlled PATH for the sandbox launcher.
+    let launcher = ["/usr/bin/bwrap", "/bin/bwrap"].iter().map(PathBuf::from)
+        .find(|p| p.is_file()).ok_or("Bubblewrap is required. Install the bubblewrap package. Commands are disabled until isolation is available.")?;
+    let launcher = launcher.canonicalize().map_err(|e| e.to_string())?;
+    if !system_program(&launcher) { return Err("Unexpected Bubblewrap location.".into()); }
+    let resolved = agent::resolve_program(root, cwd, program)?;
+    let identity = resolved.canonicalize().map_err(|e| e.to_string())?;
+    if !identity.starts_with(root) && !(system_program(&identity) && system_program(&resolved)) {
+        return Err("Executable is not in the workspace or an exposed system tool directory. Install a system tool or place a portable executable inside the workspace.".into());
+    }
+    Ok((launcher, resolved, Some(identity)))
+}
+#[cfg(target_os = "linux")]
+fn guest_path(root: &Path, path: &Path) -> PathBuf {
+    if let Ok(relative) = path.strip_prefix(root) { Path::new("/workspace").join(relative) } else { path.to_path_buf() }
+}
+#[cfg(target_os = "linux")]
+fn linux_command(plan: &Plan) -> Command {
+    let mut cmd = Command::new(&plan.launcher);
+    cmd.env_clear().current_dir("/").args([
+        "--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
+        "--disable-userns", "--cap-drop", "ALL", "--die-with-parent", "--new-session",
+        "--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "HOME", "/home/agenthera", "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "LANG", "C.UTF-8", "--proc", "/proc", "--dev", "/dev",
+        "--tmpfs", "/tmp", "--dir", "/home/agenthera",
+    ]);
+    // The guest receives only standard system binaries/libraries, read only.
+    // Host /etc, home, /run, sockets and devices are not shared wholesale.
+    for dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+        if Path::new(dir).exists() { cmd.args(["--ro-bind", dir, dir]); }
+    }
+    if Path::new("/etc/ld.so.cache").is_file() { cmd.args(["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"]); }
+    cmd.arg(if plan.writable { "--bind" } else { "--ro-bind" }).arg(&plan.root).arg("/workspace");
+    cmd.arg("--chdir").arg(guest_path(&plan.root, &plan.cwd))
+        .arg("--").arg(guest_path(&plan.root, &plan.program)).args(&plan.args);
+    cmd
+}
+#[cfg(target_os = "linux")]
+fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
+    let mut cmd = linux_command(plan);
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| format!("Cannot launch Bubblewrap: {e}. No host command was executed."))?;
+    let stdout = agent::capture(child.stdout.take().ok_or("Missing sandbox stdout.")?, tx.clone(), id, "stdout");
+    let stderr = agent::capture(child.stderr.take().ok_or("Missing sandbox stderr.")?, tx.clone(), id, "stderr");
+    let exit = wait_child(&mut child, timeout, cancel)?;
+    Ok(format!("Exit: {exit}\nIsolation: {}\nWorking directory: {}\nstdout:\n{}\nstderr:\n{}",
+        plan.description(), agent::display_path(&plan.cwd),
+        stdout.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| "[Pipe unavailable]".into()),
+        stderr.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| "[Pipe unavailable]".into())))
+}
+
+#[cfg(windows)]
+fn platform_plan(root: &Path, cwd: &Path, program: &str) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    let system = std::env::var_os("SystemRoot").ok_or("SystemRoot unavailable.")?;
+    let system32 = PathBuf::from(system).join("System32").join("wsb.exe");
+    let alias = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Microsoft/WindowsApps/wsb.exe"));
+    let launcher = std::iter::once(system32).chain(alias).find(|p| p.is_file())
+        .ok_or("Windows Sandbox CLI (wsb.exe) is required. Enable Windows Sandbox on Windows 11 24H2 or newer and update its client. No host execution fallback exists.")?;
+    if program.is_empty() { return Err("Executable is empty.".into()); }
+    // Never execute a host installation by name. Bare names resolve only to
+    // a fixed guest system directory; project binaries must be explicit.
+    let guest = if program.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) && !program.starts_with('.') && !program.contains("..") {
+        let name = if program.to_ascii_lowercase().ends_with(".exe") { program.to_owned() }
+            else if program.contains('.') { return Err("Use an explicit workspace-relative .exe path.".into()); }
+            else { format!("{program}.exe") };
+        agent::validate_path_components(Path::new(&name))?;
+        PathBuf::from(r"C:\Windows\System32").join(name)
+    } else {
+        let resolved = agent::resolve_program(root, cwd, program)?;
+        let rel = resolved.strip_prefix(root).map_err(|_| "Only explicit executables inside the workspace are allowed in Windows Sandbox.")?;
+        if !resolved.extension().is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("exe")) {
+            return Err("Windows Sandbox requires a native .exe executable; invoke scripts using a guest interpreter.".into());
+        }
+        Path::new(r"C:\AgentheraWorkspace").join(rel)
+    };
+    // Guest identity cannot be attested from host PATH. Require manual approval.
+    Ok((launcher, guest, None))
+}
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::{io::{Read, Seek, SeekFrom}, os::windows::process::CommandExt};
+    const CONTROL: &str = r"C:\AgentheraControl";
+    const RESULTS: &str = r"C:\AgentheraResults";
+    fn xml(text: &str) -> String {
+        text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+    }
+    fn mapping(host: &Path, guest: &str, readonly: bool) -> Result<String, String> {
+        let host = agent::display_path(host);
+        if host.contains('%') || host.chars().any(char::is_control) {
+            return Err("Sandbox host path contains unsupported environment or control characters.".into());
+        }
+        Ok(format!("<MappedFolder><HostFolder>{}</HostFolder><SandboxFolder>{}</SandboxFolder><ReadOnly>{readonly}</ReadOnly></MappedFolder>", xml(&host), xml(guest)))
+    }
+    fn config(plan: &Plan, control: &Path, results: &Path) -> Result<String, String> {
+        Ok(format!("<Configuration><Networking>Disable</Networking><vGPU>Disable</vGPU><AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><ClipboardRedirection>Disable</ClipboardRedirection><PrinterRedirection>Disable</PrinterRedirection><ProtectedClient>Enable</ProtectedClient><MemoryInMB>2048</MemoryInMB><MappedFolders>{}{}{}</MappedFolders></Configuration>",
+            mapping(&plan.root, r"C:\AgentheraWorkspace", !plan.writable)?, mapping(control, CONTROL, true)?, mapping(results, RESULTS, false)?))
+    }
+    // Standard Windows command-line argument quoting for CreateProcess.
+    fn quote(arg: &str) -> String {
+        let mut result = String::from("\"");
+        let mut slashes = 0;
+        for c in arg.chars() {
+            if c == '\\' { slashes += 1; continue; }
+            result.extend(std::iter::repeat_n('\\', slashes * if c == '"' { 2 } else { 1 } + usize::from(c == '"')));
+            result.push(c); slashes = 0;
+        }
+        result.extend(std::iter::repeat_n('\\', slashes * 2)); result.push('"'); result
+    }
+    fn control_command(launcher: &Path) -> Command {
+        let mut command = Command::new(launcher);
+        // Keep host working directory away from model-controlled project DLLs.
+        command.current_dir(launcher.parent().unwrap_or(Path::new(r"C:\Windows\System32")))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x08000000);
+        command
+    }
+    struct Vm { launcher: PathBuf, id: String, stopped: bool }
+    impl Vm {
+        fn stop(&mut self) -> Result<(), String> {
+            if self.stopped { return Ok(()); }
+            let mut child = control_command(&self.launcher).args(["stop", "--id", &self.id]).spawn().map_err(|e| e.to_string())?;
+            let status = wait_child(&mut child, Duration::from_secs(30), &AtomicBool::new(false))?;
+            if !status.success() { return Err(format!("Windows Sandbox stop failed for session {}: {status}. Stop that session manually using wsb.", self.id)); }
+            self.stopped = true; Ok(())
+        }
+    }
+    impl Drop for Vm { fn drop(&mut self) { if !self.stopped { let _ = self.stop(); } } }
+    fn session_id() -> String {
+        let s = crate::history::new_id();
+        format!("{}-{}-{}-{}-{}", &s[..8], &s[8..12], &s[12..16], &s[16..20], &s[20..])
+    }
+    fn relay_file(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+        if dir.canonicalize().ok().as_deref() != Some(dir) { return Err("Sandbox relay redirected.".into()); }
+        let path = dir.join(name);
+        let m = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if redirected(&m) || !m.is_file() || !single_link(&path, &m)? || path.canonicalize().ok().as_deref() != Some(path.as_path()) {
+            return Err("Invalid sandbox output file.".into());
+        }
+        let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        file.take((OUTPUT_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        bytes.truncate(OUTPUT_LIMIT);
+        Ok(bytes)
+    }
+    // Fixed guest bootstrap. It never interprets model arguments as PowerShell
+    // source. The VM writes only bounded output into a dedicated relay folder.
+    const SCRIPT: &str = include_str!("sandbox_guest.ps1");
+    pub(super) fn run(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
+        let temp = std::env::temp_dir().canonicalize().map_err(|e| e.to_string())?;
+        let relay = temp.join(format!("agenthera-sandbox-{}", crate::history::new_id()));
+        if relay.starts_with(&plan.root) { return Err("Sandbox control directory overlaps the workspace.".into()); }
+        fs::create_dir(&relay).map_err(|e| e.to_string())?;
+        let control = relay.join("control"); let results = relay.join("results");
+        fs::create_dir(&control).map_err(|e| e.to_string())?;
+        fs::create_dir(&results).map_err(|e| e.to_string())?;
+        let cwd = Path::new(r"C:\AgentheraWorkspace").join(plan.cwd.strip_prefix(&plan.root).map_err(|_| "Invalid sandbox cwd.")?);
+        let request = serde_json::json!({"program": plan.program, "cwd": cwd, "arguments": plan.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")});
+        fs::write(control.join("run.ps1"), SCRIPT).map_err(|e| e.to_string())?;
+        fs::write(control.join("request.json"), serde_json::to_vec(&request).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        for name in ["stdout.bin", "stderr.bin"] { fs::write(results.join(name), []).map_err(|e| e.to_string())?; }
+        let xml = config(plan, &control, &results)?;
+        let mut vm = Vm { launcher: plan.launcher.clone(), id: session_id(), stopped: false };
+        let _ = tx.send(Event::Activity(format!("Starting isolated Windows Sandbox session {}", vm.id)));
+        let start = Instant::now();
+        let operation = (|| {
+            let mut launch = control_command(&vm.launcher).args(["start", "--id", &vm.id, "--config", &xml]).spawn()
+                .map_err(|e| format!("Cannot start Windows Sandbox: {e}"))?;
+            let boot = wait_child(&mut launch, timeout, cancel)?;
+            if !boot.success() { return Err(format!("Windows Sandbox initialization failed: {boot}. Verify the feature and updated CLI are installed.")); }
+            if cancel.load(Ordering::Relaxed) { return Err("Sandbox command cancelled.".into()); }
+            let remaining = timeout.checked_sub(start.elapsed()).ok_or("Sandbox startup exceeded the command timeout.")?;
+            let mut child = control_command(&vm.launcher).args(["exec", "--id", &vm.id, "--run-as", "System", "--command",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\AgentheraControl\run.ps1"]).spawn()
+                .map_err(|e| format!("Cannot execute inside Windows Sandbox: {e}"))?;
+            let began = Instant::now();
+            let mut offsets = [0usize; 2];
+            let exit = loop {
+                if cancel.load(Ordering::Relaxed) || began.elapsed() >= remaining {
+                    let _ = child.kill(); let _ = child.wait();
+                    return Err("Sandbox command cancelled or timed out.".into());
+                }
+                for (i, name) in ["stdout.bin", "stderr.bin"].iter().enumerate() {
+                    // Do not trust guest files or their lengths. A relay read
+                    // failure is ignored until final validation after VM stop.
+                    if let Ok(bytes) = relay_file(&results, name) {
+                        if bytes.len() > offsets[i] {
+                            let part = &bytes[offsets[i]..]; offsets[i] = bytes.len();
+                            let _ = tx.send(Event::ToolOutput { id, text: String::from_utf8_lossy(part).into_owned(), at: Instant::now() });
+                        }
+                    }
+                }
+                match child.try_wait() {
+                    Ok(Some(exit)) => break exit,
+                    Ok(None) => thread::sleep(Duration::from_millis(150)),
+                    Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
+                }
+            };
+            Ok(exit)
+        })();
+        let stopped = vm.stop();
+        if let Err(error) = stopped { return Err(format!("{error}\nThe sandbox relay is retained at {}. No further host command was executed.", agent::display_path(&relay))); }
+        let result = operation.and_then(|exit| {
+            let stdout = relay_file(&results, "stdout.bin")?;
+            let stderr = relay_file(&results, "stderr.bin")?;
+            Ok(format!("Exit: {exit}\nIsolation: {}\nWorking directory: {}\nstdout:\n{}\nstderr:\n{}", plan.description(),
+                agent::display_path(&plan.cwd), String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+        });
+        // Do not recurse over guest-controlled output directories. Delete only
+        // known regular files; leave unexpected contents for inspection.
+        for (dir, names) in [(&control, &["run.ps1", "request.json"][..]), (&results, &["stdout.bin", "stderr.bin"][..])] {
+            if dir.canonicalize().ok().as_deref() == Some(dir.as_path()) {
+                for name in names {
+                    let path = dir.join(name);
+                    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !redirected(&m)) { let _ = fs::remove_file(path); }
+                }
+                let _ = fs::remove_dir(dir);
+            }
+        }
+        let _ = fs::remove_dir(&relay);
+        result
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn argument_quoting_and_xml_escaping() {
+            assert_eq!(quote(""), "\"\"");
+            assert_eq!(quote("a b"), "\"a b\"");
+            assert_eq!(quote("a\"b"), "\"a\\\"b\"");
+            assert_eq!(quote("a\\"), "\"a\\\\\"");
+            assert_eq!(xml("a<&\""), "a&lt;&amp;&quot;");
+        }
+    }
+}
+#[cfg(windows)]
+fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
+    windows::run(plan, timeout, cancel, tx, id)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn platform_plan(_: &Path, _: &Path, _: &str) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    Err("No operating system sandbox backend on this platform. Commands are disabled.".into())
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn run_platform(_: &Plan, _: Duration, _: &AtomicBool, _: &mpsc::SyncSender<Event>, _: u64) -> Result<String, String> {
+    Err("No supported sandbox backend.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn workspace_preflight_rejects_hard_links() {
+        let dir = std::env::temp_dir().join(format!("agenthera-sandbox-test-{}", crate::history::new_id()));
+        let root = dir.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(dir.join("external"), b"untouched").unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::hard_link(dir.join("external"), root.join("linked")).unwrap();
+        assert!(check_workspace(&root, &AtomicBool::new(false)).is_err());
+        fs::remove_file(root.join("linked")).unwrap();
+        fs::write(root.join("regular"), b"ok").unwrap();
+        assert!(check_workspace(&root, &AtomicBool::new(false)).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_plan_has_no_host_root_or_network_share() {
+        let plan = Plan { root: "/tmp/project".into(), cwd: "/tmp/project/src".into(), launcher: "/usr/bin/bwrap".into(),
+            program: "/usr/bin/printf".into(), identity: Some("/usr/bin/printf".into()), args: vec!["ok".into()], writable: true };
+        let command = linux_command(&plan);
+        let args: Vec<_> = command.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert!(args.contains(&"--unshare-net".into()));
+        assert!(args.contains(&"--die-with-parent".into()));
+        assert!(args.windows(3).any(|a| a == ["--bind", "/tmp/project", "/workspace"]));
+        assert!(args.windows(2).any(|a| a == ["--chdir", "/workspace/src"]));
+        assert!(!args.iter().any(|a| a == "--share-net" || a == "--unshare-user-try"));
+    }
+}
