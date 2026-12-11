@@ -70,7 +70,7 @@ impl Memory {
         let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
         if redirected(&meta) || !meta.is_dir() || dir.canonicalize().ok().as_deref() != Some(dir.as_path()) { return Err("Agent memory directory is redirected.".into()); }
         let lock = fs::OpenOptions::new().read(true).write(true).create(true).open(safe_file(&dir, "agent-memory.lock")?).map_err(|e| e.to_string())?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "Workspace agent memory is in use by another process.")?;
+        lock.try_lock().map_err(|_| "Workspace agent memory is in use by another process.")?;
         let path = safe_file(&dir, "agent.toml")?;
         let profile = match read(&path)? {
             Some(bytes) => {

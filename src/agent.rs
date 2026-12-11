@@ -1036,11 +1036,11 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             }
             check_cancel(cancel)?;
             write_atomic(&target, patch.text.as_bytes())?;
-            let _ = tx.send(Event::WorkspaceChanged(Some(target)));
             let action = if report.is_empty() { "Edited" } else { "Partially edited" };
             let fresh = if name == "apply_anchored" && !review::sensitive_read(Path::new(path)) && !review::sensitive_read(canonical) {
                 crate::source::updated(&patch.text, args, config.context_capacity)
             } else { String::new() };
+            let _ = tx.send(Event::WorkspaceChanged(Some(target)));
             Ok(format!("{action} {path}: {} replacement(s), +{} / -{} bytes. Unrelated content preserved.{report}{fresh}", patch.accepted.len(), patch.added, patch.removed))
         }
         "write_file" => {
