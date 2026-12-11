@@ -20,6 +20,7 @@ const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
 const ACTIVITY_MAX_HEIGHT: f32 = 1200.0;
 const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 300.0;
 const READ_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
+const CLI_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const REASONING_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
@@ -1242,6 +1243,7 @@ impl Agenthera {
                                             if message.expanded {
                                                 let height = if writing || editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
                                                     else if tool.name == "read_file" || tool.title.starts_with("Read ") { Some(READ_ACTIVITY_MAX_HEIGHT) }
+                                                    else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
                                                     else { None };
                                                 activity_body_sized(ui, height, |ui| {
                                                     if let Some(review) = &tool.review {
