@@ -12,7 +12,7 @@ const BG: Color32 = Color32::from_rgb(14, 15, 19);
 const SIDE: Color32 = Color32::from_rgb(19, 20, 25);
 const CARD: Color32 = Color32::from_rgb(28, 29, 35);
 const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
-const ACTIVITY_MAX_HEIGHT: f32 = 600.0;
+const ACTIVITY_MAX_HEIGHT: f32 = 1200.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -935,8 +935,16 @@ impl Agenthera {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Maximum output tokens");
-                                    ui.add(egui::DragValue::new(&mut self.config.max_tokens).range(1..=32768).speed(128));
+                                    let unlimited = self.config.max_tokens == -1;
+                                    if unlimited {
+                                        ui.label("-1 (Unlimited)");
+                                        if ui.button("Set limit").clicked() { self.config.max_tokens = Config::default().max_tokens; }
+                                    } else {
+                                        ui.add(egui::DragValue::new(&mut self.config.max_tokens).range(1..=32768).speed(128));
+                                        if ui.button("Unlimited (-1)").clicked() { self.config.max_tokens = -1; }
+                                    }
                                 });
+                                muted(ui, "Unlimited removes the agent output token cap; model context and server limits still apply.");
                                 if ui.button("Reset sampling").clicked() {
                                     let defaults = Config::default();
                                     self.config.temperature = defaults.temperature; self.config.top_p = defaults.top_p;
@@ -1079,7 +1087,7 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
 
 fn activity_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     // One bounded vertical scroll area per activity; header stays visible.
-    let height = (ui.ctx().content_rect().height() * 0.65).clamp(300.0, ACTIVITY_MAX_HEIGHT);
+    let height = (ui.ctx().content_rect().height() * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT);
     egui::ScrollArea::vertical().id_salt("activity_body").max_height(height)
         .auto_shrink([false, true]).stick_to_bottom(true).show(ui, body);
 }

@@ -33,7 +33,7 @@ pub struct Config {
     pub top_k: u32,
     pub min_p: f32,
     pub repeat_penalty: f32,
-    pub max_tokens: u32,
+    pub max_tokens: i32,
     pub max_rounds: usize,
     pub timeout_secs: u64,
     pub command_timeout_secs: u64,
@@ -115,6 +115,18 @@ fn tools() -> Vec<Value> {
     ]
 }
 
+fn output_budget(configured: i32) -> Option<u32> {
+    if configured == -1 { None } else { Some(configured.clamp(1, 32768) as u32) }
+}
+
+fn apply_output_budget(request: &mut Value, budget: Option<u32>, managed: bool) {
+    match budget {
+        Some(tokens) => request["max_tokens"] = json!(tokens),
+        None if managed => request["max_tokens"] = json!(-1),
+        None => { if let Some(fields) = request.as_object_mut() { fields.remove("max_tokens"); } }
+    }
+}
+
 fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool)
     -> Result<String, String>
 {
@@ -158,7 +170,8 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
     let definitions = tools();
 
     let max_rounds = config.max_rounds.clamp(1, 128);
-    let mut output_budget = config.max_tokens.clamp(1, 32768);
+    let configured_budget = output_budget(config.max_tokens);
+    let mut budget = configured_budget;
     let mut length_retries = 0;
     for round in 1..=max_rounds {
         check_cancel(cancel)?;
@@ -167,7 +180,8 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
         let mut request = json!({"model":config.model,"messages":messages,
             "tools":definitions,"tool_choice":"auto","stream":true,
             "stream_options":{"include_usage":true},
-            "temperature":config.temperature,"top_p":config.top_p,"max_tokens":output_budget});
+            "temperature":config.temperature,"top_p":config.top_p});
+        apply_output_budget(&mut request, budget, config.managed);
         if config.managed {
             request["top_k"] = json!(config.top_k);
             request["min_p"] = json!(config.min_p);
@@ -197,12 +211,16 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
             for id in tool_ids.into_iter().filter(|id| *id != 0) {
                 let _ = tx.send(Event::ToolFinished { id, detail: "Output token limit reached; incomplete call discarded without execution.".into(), success: false });
             }
+            let Some(current_budget) = budget else {
+                return Err("The model or server reached its generation/context limit despite unlimited output mode. Increase context or request smaller operations. No incomplete calls were executed.".into());
+            };
             if length_retries >= 3 || round == max_rounds {
                 return Err("Model reached its output token limit repeatedly. Increase context/output limits or request smaller file operations. No incomplete calls were executed.".into());
             }
             length_retries += 1;
-            output_budget = output_budget.saturating_mul(2).min(32768);
-            status(tx, format!("Output limit reached. Retrying unfinished model request with up to {output_budget} output tokens (retry {length_retries}/3)."));
+            let next_budget = current_budget.saturating_mul(2).min(32768);
+            budget = Some(next_budget);
+            status(tx, format!("Output limit reached. Retrying unfinished model request with up to {next_budget} output tokens (retry {length_retries}/3)."));
             // Do not send incomplete tool calls back to the model or repeat earlier executed tools.
             // A system reminder is attached to the original system message to preserve role ordering.
             messages[0]["content"] = json!(format!("{}\nThe previous generation hit its output limit. Retry the unfinished step using concise reasoning and smaller independent tool calls. Do not repeat successful earlier operations.",
@@ -210,7 +228,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
             continue;
         }
         length_retries = 0;
-        output_budget = config.max_tokens.clamp(1, 32768);
+        budget = configured_budget;
         let answer = completion.answer;
         let calls = completion.calls;
         if calls.is_empty() {
@@ -664,6 +682,24 @@ fn command(root: &Path, program: &Path, args: &[String], timeout_secs: u64, canc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlimited_output_budget_is_preserved_and_provider_compatible() {
+        assert_eq!(output_budget(-1), None);
+        assert_eq!(output_budget(2048), Some(2048));
+        assert_eq!(output_budget(0), Some(1));
+        assert_eq!(output_budget(i32::MAX), Some(32768));
+        let mut body = json!({"model":"local"});
+        apply_output_budget(&mut body, None, true);
+        assert_eq!(body["max_tokens"], json!(-1));
+        apply_output_budget(&mut body, None, false);
+        assert!(body.get("max_tokens").is_none());
+        apply_output_budget(&mut body, Some(2048), false);
+        assert_eq!(body["max_tokens"], json!(2048));
+        let config: Config = serde_json::from_value(json!({"max_tokens":-1})).unwrap();
+        assert_eq!(config.max_tokens, -1);
+        assert_eq!(serde_json::to_value(config).unwrap()["max_tokens"], json!(-1));
+    }
 
     #[test]
     fn atomic_write_creates_and_replaces_source() {

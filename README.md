@@ -196,7 +196,7 @@ To run an existing compiled binary directly:
 
 Use the actual binary name, and omit .exe on Unix. Do not include the project directory twice or attempt to persist a directory change through cd. Resolution failures report the exact searched path and working directory. Explicit executable paths remain subject to manual approval under the CLI review policy.
 
-Commands use the current user's permissions and are not sandboxed. Tool call names and arguments stream into activity cards as generated, including decoded file write previews. Actual file writes and commands execute only after complete arguments have been assembled, validated and approved. Directory results and command stdout and stderr are published as they arrive, within output limits. Incomplete streamed calls do not execute. Expanded activities use a viewport responsive scroll area up to 600 logical pixels tall and follow incoming text. Markdown code fences and streamed source previews use syntax highlighting. Terminal status lines are color coded. If the output token limit interrupts a generation, incomplete calls are discarded and the agent retries the unfinished step up to three times with a larger bounded output budget.
+Commands use the current user's permissions and are not sandboxed. Tool call names and arguments stream into activity cards as generated, including decoded file write previews. Actual file writes and commands execute only after complete arguments have been assembled, validated and approved. Directory results and command stdout and stderr are published as they arrive, within output limits. Incomplete streamed calls do not execute. Expanded activities use a viewport responsive scroll area up to 1200 logical pixels tall (110% of viewport height, clamped to 480–1200 pixels) and follow incoming text. Markdown code fences and streamed source previews use syntax highlighting. Terminal status lines are color coded. If the output token limit interrupts a generation, incomplete calls are discarded and the agent retries the unfinished step up to three times with a larger bounded output budget. Inference settings offer Unlimited (-1), which removes the agent's per-generation token cap (managed llama.cpp receives -1; external providers receive no max_tokens field). Server and model context limits, request timeouts, stream size limits, and independent CLI review budgets still apply.
 
 ## Auto Review
 
@@ -277,7 +277,7 @@ Settings are accessible through six tabs.
 | Top K | 40 |
 | Min P | 0.05 |
 | Repetition penalty | 1.05 |
-| Maximum output tokens | 2048 |
+| Maximum output tokens | 2048; select Unlimited (-1) to remove the agent cap |
 | Maximum tool rounds | 24 |
 | Model request timeout | 300 seconds |
 | Command timeout | 300 seconds (configurable, 10 to 3600 seconds) |
