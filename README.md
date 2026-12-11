@@ -203,7 +203,7 @@ Commands use the current user's permissions and are not sandboxed.
 
 ### Concurrent tool execution
 
-Independent file operations from the same model response execute concurrently, using four workers by default and a configurable limit of one to eight. Conflicting file paths, directory listings affected by writes, unresolved paths and commands act as ordering barriers. Manual approval prompts are serialized while unrelated authorized workers can continue. Results are returned to the model in original call order.
+By default the model generates one tool call per response and waits for its result before starting the next file. Enable **Batch multiple tool calls per model response** in Agent settings to permit multiple independent operations; those execute concurrently, using four workers by default and a configurable limit of one to eight. Conflicting file paths, directory listings affected by writes, unresolved paths and commands act as ordering barriers. Manual approval prompts are serialized while unrelated authorized workers can continue. Results are returned to the model in original call order.
 
 The managed inference runtime still generates arguments sequentially using a shared inference slot. Parallel file execution does not allocate additional model copies.
 
@@ -221,7 +221,7 @@ Tool names and arguments stream into activity cards as they are generated. Actua
 | Write activity content height | 300 logical pixels |
 | Other activity content height | 480 to 1200 logical pixels, depending on viewport |
 
-File writes use a temporary file in the destination directory and atomic replacement. Missing parent directories are created after approval. Transient Windows sharing violations receive up to five retries without deleting the original file. Interrupted or invalid tool generations retain their decoded preview and may retry up to three times. Incomplete calls are never executed.
+File writes use a temporary file in the destination directory and atomic replacement. Missing parent directories are created after approval. Transient Windows sharing violations receive up to five retries without deleting the original file. Interrupted or invalid tool generations retain their decoded preview and may retry up to three times. If a later call begins before the response terminates, a contiguous prefix of fully formed write calls can be recovered and processed through the normal approval policy; incomplete calls and interrupted commands are never executed. In sequential mode a model that starts a second call after completing a write has its response ended early so the first write can finish before generation resumes.
 
 File read and write cards display logical source line counts, individual line numbers and syntax highlighting based on filenames and extensions, including a CSS fallback. Partial source lines are highlighted during generation. Activity headers show estimated output tokens and average streaming speed; the ~ prefix denotes an estimate, while tool output is labeled text. Review cards use exact completion token usage when supplied by the model server.
 
@@ -439,7 +439,8 @@ Settings are accessible through six tabs.
 | Maximum output tokens | 2048; select Unlimited (-1) to remove the agent cap |
 | Maximum tool rounds | 24 |
 | Parallel file tools | 4 (1 to 8) |
-| Model request timeout | 300 seconds |
+| Batch multiple tool calls per response | Off |
+| Model inactivity timeout | 300 seconds (not a total generation deadline) |
 | Command timeout | 300 seconds (configurable, 10 to 3600 seconds) |
 
 These are starting values, not universal recommendations. Reduce GPU layers, context or batch size if a model exceeds available memory. Set GPU layers to 0 for CPU inference. Flash attention requires a compatible runtime and model.
@@ -570,7 +571,7 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 - Providers returning ordinary JSON responses do not stream incrementally.
 - Models without compatible tool calling may not complete agentic workflows reliably.
 - Requests and tool rounds have limits; long tasks may require follow up requests.
-- HTTP cancellation is cooperative and may wait for an in progress request to return or time out.
+- HTTP cancellation is cooperative and may wait for an in progress network read or write to return or reach the inactivity timeout. Healthy streamed generation is not limited by a total request duration.
 - Stopping a command does not guarantee termination of all descendant processes.
 - Filesystem validation, local risk rules and AI review do not provide operating system isolation.
 - Runtime binaries and GGUF model weights must be acquired separately.
@@ -583,7 +584,7 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 | Runtime fails to load | Inspect Runtime logs and verify the executable, dependent libraries, model compatibility and available memory. |
 | GPU memory exhausted | Reduce GPU layers, context tokens or batch size; use CPU inference if necessary. |
 | Tool calls do not work | Choose a model and runtime that support native OpenAI style tool calling. |
-| Long file generation fails | Inspect the activity error, increase request timeout or context if appropriate, and request smaller independent files. Incomplete tool arguments are not written. |
+| Long file generation fails | Inspect the activity error, increase the inactivity timeout for stalled inference or model context if appropriate, and request smaller independent files. Incomplete tool arguments are not written. |
 | Semantic rule does not run | Check model readiness, rule enablement, trigger enablement, scope limits and existing unresolved jobs. |
 | Semantic proposal conflicts | Inspect the original and current source; reject or rerun the rule rather than overwriting external changes. |
 | Auto Review requests approval | Inspect the risk findings and reviewer justification; confirm that the relevant permission is enabled. |

@@ -82,6 +82,8 @@ pub struct Completion {
     pub usage: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub length_limited: bool,
+    pub interrupted: Option<String>,
+    pub deferred: bool,
 }
 
 #[derive(Default)]
@@ -130,13 +132,48 @@ impl Decoder {
         Ok(())
     }
 
+    // Only recover a contiguous prefix of complete write calls when a later
+    // call has already begun. Never infer completeness from a filename or a
+    // partial JSON string. Commands and other tools are not recovered.
+    fn completed_write_prefix(&self) -> Vec<Value> {
+        let mut ids = std::collections::HashSet::new();
+        if self.calls.iter().flatten().any(|call| !call.id.is_empty() && !ids.insert(call.id.as_str())) {
+            return Vec::new();
+        }
+        let mut prefix = Vec::new();
+        for slot in self.calls.iter().take(self.calls.len().saturating_sub(1)) {
+            let Some(call) = slot else { break; };
+            if call.id.trim().is_empty() || call.name != "write_file" { break; }
+            let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else { break; };
+            if !args.is_object() || args["path"].as_str().is_none_or(|p| p.is_empty()) || !args["content"].is_string() { break; }
+            prefix.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":args.to_string()}}));
+        }
+        prefix
+    }
+
+    fn interrupted(mut self, reason: String, publish: &mut impl FnMut(bool, &str)) -> Result<Completion, String> {
+        let calls = self.completed_write_prefix();
+        if calls.is_empty() { return Err(reason); }
+        self.text.content("", true, publish);
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens,
+            interrupted: Some(reason), ..Default::default() })
+    }
+
+    fn deferred(mut self, publish: &mut impl FnMut(bool, &str)) -> Completion {
+        let calls = self.completed_write_prefix().into_iter().take(1).collect();
+        self.text.content("", true, publish);
+        Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens,
+            deferred: true, ..Default::default() }
+    }
+
     fn finish(mut self, publish: &mut impl FnMut(bool, &str)) -> Result<Completion, String> {
         if !self.saw_choice || (!self.done && self.finish.is_none()) {
-            return Err("Model stream ended before completion.".into());
+            return self.interrupted("Model stream ended before completion.".into(), publish);
         }
         self.text.content("", true, publish);
         if self.finish.as_deref() == Some("length") {
-            return Ok(Completion { answer: self.text.answer, calls: Vec::new(), usage: self.usage, completion_tokens: self.completion_tokens, length_limited: true });
+            let calls = self.completed_write_prefix();
+            return Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, length_limited: true, ..Default::default() });
         }
         if !self.calls.is_empty() && !matches!(self.finish.as_deref(), Some("tool_calls" | "stop")) {
             return Err("Model did not finish generating tool calls. No incomplete calls were executed.".into());
@@ -149,7 +186,7 @@ impl Decoder {
             Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
         }).collect::<Result<Vec<_>, String>>()?;
         let calls = validate_calls(calls)?;
-        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, length_limited: false })
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, length_limited: false, ..Default::default() })
     }
 }
 
@@ -187,6 +224,13 @@ pub fn read(
 
 pub fn read_with_tools(
     reader: impl Read, event_stream: bool, cancel: &AtomicBool,
+    publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
+) -> Result<Completion, String> {
+    read_agent(reader, event_stream, cancel, false, publish, tool_delta)
+}
+
+pub fn read_agent(
+    reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
     mut publish: impl FnMut(bool, &str), mut tool_delta: impl FnMut(usize, &str, &str),
 ) -> Result<Completion, String> {
     let mut reader = BufReader::new(reader.take(LIMIT + 1));
@@ -210,13 +254,13 @@ pub fn read_with_tools(
         };
         if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
         if choice["finish_reason"].as_str() == Some("length") {
-            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), length_limited: true });
+            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), length_limited: true, ..Default::default() });
         }
         if !calls.is_empty() && !matches!(choice["finish_reason"].as_str(), Some("tool_calls" | "stop")) {
             return Err("Incomplete tool calls were not executed.".into());
         }
         let calls = validate_calls(calls)?;
-        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), length_limited: false });
+        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), length_limited: false, ..Default::default() });
     }
     let mut decoder = Decoder::default();
     let mut line = String::new();
@@ -225,7 +269,16 @@ pub fn read_with_tools(
     loop {
         cancelled(cancel)?;
         line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| format!("Model stream: {e}"))?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) => {
+                cancelled(cancel)?;
+                if matches!(decoder.finish.as_deref(), Some("tool_calls" | "stop" | "length")) {
+                    return decoder.finish(&mut publish);
+                }
+                return decoder.interrupted(format!("Model stream: {e}"), &mut publish);
+            }
+        };
         cancelled(cancel)?;
         bytes += n as u64;
         if bytes > LIMIT { return Err("Model stream exceeded size limit.".into()); }
@@ -239,6 +292,13 @@ pub fn read_with_tools(
                 decoder.event(&data, &mut publish, &mut tool_delta)?;
                 data.clear();
                 if decoder.done { break; }
+                // Some model templates ignore parallel_tool_calls=false. As soon
+                // as the next call starts, preserve the first complete write and
+                // close this response. The next model request gets its actual result.
+                if sequential_writes && decoder.finish.is_none() && decoder.calls.len() > 1 && !decoder.completed_write_prefix().is_empty() {
+                    cancelled(cancel)?;
+                    return Ok(decoder.deferred(&mut publish));
+                }
             }
         } else if let Some(value) = line.strip_prefix("data:") {
             if !data.is_empty() { data.push('\n'); }
@@ -309,6 +369,48 @@ mod tests {
         for (calls, reason) in [(vec![call.clone(), call.clone()], "tool_calls"), (vec![call.clone()], "content_filter"), (vec![json!({"id":"bad","type":"function","function":{"name":"read_file","arguments":"[]"}})], "tool_calls")] {
             assert!(read(response(calls, reason).as_bytes(), false, &cancel, |_,_|{}).is_err());
         }
+    }
+
+    #[test]
+    fn long_batch_keeps_completed_write_when_later_call_is_interrupted() {
+        let events = [
+            delta(json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"write_file","arguments":"{\"path\":\"index.html\",\"content\":\"<html></html>\"}"}}]})),
+            delta(json!({"tool_calls":[{"index":1,"id":"b","function":{"name":"write_file","arguments":"{\"path\":\"styles.css\",\"content\":\"body {"}}]})),
+        ];
+        let source = stream(&events, false);
+        let result = read(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{}).unwrap();
+        assert!(result.interrupted.is_some());
+        assert_eq!(result.calls.len(), 1);
+        assert_eq!(result.calls[0]["id"], "a");
+        let deferred = read_agent(source.as_bytes(), true, &AtomicBool::new(false), true, |_,_|{}, |_,_,_|{}).unwrap();
+        assert!(deferred.deferred);
+        assert_eq!(deferred.calls.len(), 1);
+        assert!(read(source.as_bytes(), true, &AtomicBool::new(true), |_,_|{}).is_err());
+        let mut limited = events.to_vec();
+        limited.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}));
+        let limited = read(stream(&limited, true).as_bytes(), true, &AtomicBool::new(false), |_,_|{}).unwrap();
+        assert!(limited.length_limited);
+        assert_eq!(limited.calls.len(), 1);
+    }
+
+    #[test]
+    fn read_timeout_preserves_only_confirmed_write_prefix() {
+        struct FailingRead { body: std::io::Cursor<Vec<u8>> }
+        impl Read for FailingRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.body.read(buf)?;
+                if n == 0 { Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "test inactivity")) } else { Ok(n) }
+            }
+        }
+        let complete = delta(json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"write_file","arguments":"{\"path\":\"a.rs\",\"content\":\"ok\"}"}}]}));
+        let partial = delta(json!({"tool_calls":[{"index":1,"id":"b","function":{"name":"write_file","arguments":"{"}}]}));
+        let source = stream(&[complete.clone(), partial], false);
+        let result = read(FailingRead { body: std::io::Cursor::new(source.into_bytes()) }, true, &AtomicBool::new(false), |_,_|{}).unwrap();
+        assert!(result.interrupted.as_deref().unwrap().contains("test inactivity"));
+        assert_eq!(result.calls.len(), 1);
+        // A final call without a boundary or terminal signal is never recovered.
+        let source = stream(&[complete], false);
+        assert!(read(FailingRead { body: std::io::Cursor::new(source.into_bytes()) }, true, &AtomicBool::new(false), |_,_|{}).is_err());
     }
 
     #[test]

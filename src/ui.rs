@@ -1034,12 +1034,15 @@ impl Agenthera {
                                     ui.label("Parallel file tools");
                                     ui.add(egui::DragValue::new(&mut self.config.max_parallel_tools).range(1..=8));
                                 });
+                                ui.checkbox(&mut self.config.batch_tool_calls, "Batch multiple tool calls per model response");
+                                muted(ui, "Off: finish each write before generating the next. On: independent tools may be generated together and executed concurrently.");
                                 ui.horizontal(|ui| {
-                                    ui.label("Request timeout (seconds)");
+                                    ui.label("Model inactivity timeout (seconds)");
                                     ui.add(egui::DragValue::new(&mut self.config.timeout_secs).range(30..=3600));
                                     ui.label("Command timeout (seconds)");
                                     ui.add(egui::DragValue::new(&mut self.config.command_timeout_secs).range(10..=3600));
                                 });
+                                muted(ui, "The model timeout applies to idle network reads/writes, not total generation time. CLI review requests retain a separate bounded request deadline.");
                                 ui.label("Additional system instructions");
                                 ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
                                 section(ui, "TOOL APPROVAL");
