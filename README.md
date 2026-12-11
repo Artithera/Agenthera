@@ -170,7 +170,31 @@ This cycle continues until the model produces its final response, the task is st
 | write_file | Create or replace a text file inside the workspace |
 | run_command | Execute a program with separate arguments and optional workspace relative cwd |
 
-File operations validate relative paths and reject traversal outside the workspace. Writes require approval unless the relevant automatic policy permits them. Parent directories must already exist for direct file writes.
+File operations resolve relative paths against the workspace root, not a previous command's directory. Absolute paths are also accepted if canonical containment checks confirm that they are inside the workspace; absolute writes require confirmation. Parent directories must already exist.
+
+### Command paths
+
+Each command runs in an independent process. The optional cwd argument selects an existing directory relative to the workspace root. Executable paths and CLI arguments are relative to this directory. Installed tools resolve through PATH outside the workspace; explicit executable paths resolve to an absolute file before review and execution. Windows automatically adds the .exe suffix to explicit extensionless paths when needed.
+
+For a nested Rust project, use:
+
+~~~json
+{"program":"cargo","args":["run","--release"],"cwd":"project"}
+~~~
+
+Alternatively, use the workspace root with a manifest path:
+
+~~~json
+{"program":"cargo","args":["run","--release","--manifest-path","project/Cargo.toml"],"cwd":"."}
+~~~
+
+To run an existing compiled binary directly:
+
+~~~json
+{"program":"./target/release/app.exe","args":[],"cwd":"project"}
+~~~
+
+Use the actual binary name, and omit .exe on Unix. Do not include the project directory twice or attempt to persist a directory change through cd. Resolution failures report the exact searched path and working directory. Explicit executable paths remain subject to manual approval under the CLI review policy.
 
 Commands use the current user's permissions and are not sandboxed. Tool call names and arguments stream into activity cards as generated, including decoded file write previews. Actual file writes and commands execute only after complete arguments have been assembled, validated and approved. Directory results and command stdout and stderr are published as they arrive, within output limits. Incomplete streamed calls do not execute. Expanded activities have a bounded scroll area that follows incoming text.
 

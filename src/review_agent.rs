@@ -71,10 +71,10 @@ pub fn spawn(
     let payload = json!({
         "objective": objective,
         "platform": std::env::consts::OS,
-        "workspace": root,
-        "working_directory": cwd,
+        "workspace": crate::agent::display_path(root),
+        "working_directory": crate::agent::display_path(cwd),
         "executable": program,
-        "resolved_executable": local.executable,
+        "resolved_executable": local.executable.as_deref().map(|p| crate::agent::display_path(Path::new(p))),
         "arguments": args,
         "local_risk": local.risk.label(),
         "local_reason": local.reason,

@@ -86,7 +86,7 @@ fn bare(program: &str) -> bool {
 
 // Do not automatically launch executables found through the current directory or
 // a workspace-controlled PATH entry. Run the resolved absolute path instead.
-fn installed_program(root: &Path, program: &str) -> Option<String> {
+pub(crate) fn installed_program(root: &Path, program: &str) -> Option<String> {
     if !bare(program) { return None; }
     let executable = if cfg!(windows) && !program.to_ascii_lowercase().ends_with(".exe") {
         format!("{program}.exe")
