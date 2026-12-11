@@ -1014,6 +1014,11 @@ impl Agenthera {
         }
     }
 
+    fn composer_button(label: &str, highlighted: bool) -> egui::Button<'_> {
+        egui::Button::new(RichText::new(label).strong().color(if highlighted { BG } else { TEXT }))
+            .fill(if highlighted { GREEN } else { CARD })
+    }
+
     fn composer_footer(&mut self, ui: &mut egui::Ui, send_key: bool) {
         let busy = self.busy();
         let semantic_busy = self.semantic.active() || (!busy && self.inference_gate.load(Ordering::Acquire));
@@ -1030,17 +1035,18 @@ impl Agenthera {
                 ui.label(RichText::new(count).color(Color32::WHITE).size(12.0))
                     .on_hover_text(format!("{} context tokens used of {}; {} compactions this turn.", self.context_used, capacity, self.compactions));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    send = ui.add_enabled(can_send, egui::Button::new(RichText::new("Enter").strong()).fill(CARD))
+                    send = ui.add_enabled(can_send, Self::composer_button("Enter", can_send))
                         .on_hover_text("Enter to send; Shift + Enter for a new line").clicked() || (can_send && send_key);
-                    if ui.add_enabled(self.config.managed && self.runtime.active() && !semantic_busy, egui::Button::new("Eject"))
+                    let can_eject = self.config.managed && self.runtime.active() && !semantic_busy;
+                    if ui.add_enabled(can_eject, Self::composer_button("Eject", can_eject))
                         .on_hover_text("Stop the task and unload the local model").clicked() {
                         self.stop();
                         self.runtime.unload();
                     }
-                    if ui.add_enabled(busy, egui::Button::new("Stop")).on_hover_text("Stop generation or cancel model loading").clicked() {
+                    if ui.add_enabled(busy, Self::composer_button("Stop", busy)).on_hover_text("Stop generation or cancel model loading").clicked() {
                         self.stop();
                     }
-                    if ui.add_enabled(!busy && self.config.managed, egui::Button::new("Reasoning").selected(self.config.reasoning))
+                    if ui.add_enabled(!busy && self.config.managed, Self::composer_button("Reasoning", !busy && self.config.managed && self.config.reasoning))
                         .on_hover_text(if self.config.managed { "Toggle thinking for compatible model templates" } else { "Reasoning control requires a compatible managed model" })
                         .clicked() { self.config.reasoning = !self.config.reasoning; }
                     self.composer_model(ui, !busy && !semantic_busy);
