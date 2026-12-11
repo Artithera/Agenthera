@@ -461,8 +461,29 @@ pub(crate) fn display_path(path: &Path) -> String {
     text.into_owned()
 }
 
+// Reject ambiguous Windows names before any filesystem operation. Normal
+// components must not contain alternate data streams, device aliases or
+// characters that Win32 may normalize differently from verbatim paths.
+pub(crate) fn validate_path_components(path: &Path) -> Result<(), String> {
+    if cfg!(windows) {
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                let name = name.to_str().ok_or("Invalid UTF-8 path.")?;
+                let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+                if name.ends_with([' ', '.']) || name.chars().any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')) ||
+                    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") ||
+                    ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(*prefix).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))) {
+                    return Err("Ambiguous or reserved Windows path component.".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn workspace_candidate(root: &Path, path: &str) -> Result<PathBuf, String> {
     let p = Path::new(path);
+    validate_path_components(p)?;
     if p.is_absolute() {
         if p.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err("Parent traversal is not permitted in workspace paths.".into());
@@ -787,17 +808,33 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
 // Stage a complete replacement in the same directory. A failed write must not
 // truncate the existing source file; replacing also avoids modifying hard links.
 pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_inner(target, bytes, false)
+}
+
+pub(crate) fn write_private(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_inner(target, bytes, true)
+}
+
+fn write_atomic_inner(target: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     let parent = target.parent().ok_or("Missing target parent")?;
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
     let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let temp = parent.join(format!(".agenthera-write-{suffix}.tmp"));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)
-        .map_err(|e| e.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600); // Never expose a partially written temporary file.
+    }
+    let mut file = options.open(&temp).map_err(|e| e.to_string())?;
     let result = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         match fs::symlink_metadata(target) {
-            Ok(metadata) if metadata.is_file() && !redirected(&metadata) => file.set_permissions(metadata.permissions())?,
+            Ok(metadata) if metadata.is_file() && !redirected(&metadata) => {
+                if !private || !cfg!(unix) { file.set_permissions(metadata.permissions())?; }
+            },
             Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target is no longer a regular file")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
             Err(e) => return Err(e),
@@ -912,6 +949,29 @@ fn command(root: &Path, program: &Path, args: &[String], timeout_secs: u64, canc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn rejects_ambiguous_windows_paths() {
+        for name in ["src/file.txt:stream", "src/NUL.txt", "src/COM1.rs", "src/a. ", "src/LPT².txt"] {
+            assert!(validate_path_components(Path::new(name)).is_err(), "{name}");
+        }
+        assert!(validate_path_components(Path::new("src/main.rs")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_snapshots_have_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("agenthera-private-{}", crate::history::new_id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"private").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn model_http_uses_inactivity_not_total_request_deadline() {

@@ -39,7 +39,7 @@ impl Verdict {
         local.auto_approved && local.executable.is_some()
             && self.recommends_accept()
             && match local.risk {
-                Risk::Low | Risk::Unknown => self.risk == VerdictRisk::Low,
+                Risk::Low => self.risk == VerdictRisk::Low,
                 Risk::Moderate => matches!(self.risk, VerdictRisk::Low | VerdictRisk::Moderate),
                 _ => false,
             }
@@ -151,7 +151,7 @@ mod tests {
         assert!(accept.permits(&local(Risk::Low, true)));
         assert!(!accept.permits(&local(Risk::Low, false)));
         assert!(!accept.permits(&local(Risk::High, true)));
-        assert!(accept.permits(&local(Risk::Unknown, true)));
+        assert!(!accept.permits(&local(Risk::Unknown, true)));
         assert!(!accept.permits(&local(Risk::Unknown, false)));
         let ask = parse(r#"{"risk":"low","decision":"ask","reason":"Unclear objective"}"#).unwrap();
         assert!(!ask.permits(&local(Risk::Low, true)));

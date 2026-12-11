@@ -1253,7 +1253,7 @@ impl Agenthera {
                                 ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
                                 section(ui, "TOOL APPROVAL");
                                 ui.checkbox(&mut self.config.review.enabled, "Auto Review");
-                                muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Low risk verdicts may approve unclassified installed tools; high risk restrictions and explicit permissions still apply.");
+                                muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Only deterministically eligible commands can be automatically approved. Unknown, high and critical risk commands require confirmation.");
                                 ui.add_enabled_ui(self.config.review.enabled, |ui| {
                                     ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
                                     ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept low risk CLI reviewer verdicts");

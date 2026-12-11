@@ -26,6 +26,8 @@ fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default
 fn digest(bytes: &[u8]) -> String { blake3::hash(bytes).to_hex().to_string() }
 fn portable(path: &Path) -> String { path.to_string_lossy().replace('\\', "/") }
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if linked(&metadata) || !metadata.is_file() { return Err("Expected a regular, nonredirected file.".into()); }
     let mut bytes = Vec::new();
     fs::File::open(path).map_err(|e| e.to_string())?.take(limit as u64 + 1)
         .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -39,6 +41,7 @@ fn linked(m: &fs::Metadata) -> bool {
 fn safe_relative(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.contains('\\') || path.contains(':') { return Err("Use portable workspace relative paths.".into()); }
     let path = Path::new(path);
+    agent::validate_path_components(path)?;
     let mut result = PathBuf::new();
     for component in path.components() {
         match component {
@@ -232,9 +235,9 @@ impl Scope {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-enum Status { Queued, Running, Pending, Applying, Completed, Applied, Failed, Cancelled, Rejected, Interrupted, Conflict }
+enum Status { Queued, Running, Pending, Applying, Completed, Applied, Failed, Cancelled, Rejected, Interrupted, Conflict, RecoveryRequired }
 impl Status {
-    fn open(&self) -> bool { matches!(self, Self::Queued | Self::Running | Self::Pending | Self::Applying | Self::Conflict) }
+    fn open(&self) -> bool { matches!(self, Self::Queued | Self::Running | Self::Pending | Self::Applying | Self::Conflict | Self::RecoveryRequired) }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Job {
@@ -285,7 +288,7 @@ impl Store {
     fn save(&self, state: &State) -> Result<(), String> {
         let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_STATE { return Err("Semantic history exceeds storage limit.".into()); }
-        agent::write_atomic(&self.path("semantic-state.json")?, &bytes)
+        agent::write_private(&self.path("semantic-state.json")?, &bytes)
     }
 }
 
@@ -295,7 +298,8 @@ fn collect(root: &Path, rules: &Rules, state: &State, rule: &Rule) -> Result<Con
     let config = serde_json::to_vec(rule).map_err(|e| e.to_string())?;
     hasher.update(&config);
     let inherited = inherited(rules, rule); hasher.update(inherited.as_bytes());
-    let mut text = format!("Operation: {}\n{}\nScope: {}\nObjective: {}\nInherited behaviors:\n{}\nLocal behavior:\n{}\n", rule.operation.label(), rule.operation.instruction(), rule.scope, rule.objective, inherited, rule.behavior);
+    let mut text = String::new();
+    append_bounded(&mut text, &format!("Operation: {}\n{}\nScope: {}\nObjective: {}\nLocal behavior:\n{}\nInherited behaviors:\n{}\n", rule.operation.label(), rule.operation.instruction(), rule.scope, rule.objective, rule.behavior, inherited), MAX_CONTEXT);
     for name in &rule.uses {
         let value = state.variables.get(name).map(String::as_str).unwrap_or("(not computed)");
         hasher.update(name.as_bytes()); hasher.update(value.as_bytes());
@@ -315,6 +319,9 @@ fn collect(root: &Path, rules: &Rules, state: &State, rule: &Rule) -> Result<Con
             Err(e) => return Err(e.to_string()),
         };
         if linked(&m) || checked(root, &rel).is_err() { continue; }
+        if rel == safe_relative(&rule.scope)? && !rule.directory && m.is_dir() {
+            return Err("File rule points to a directory; change its scope explicitly.".into());
+        }
         if m.is_dir() {
             let mut children = Vec::new();
             for item in fs::read_dir(&path).map_err(|e| e.to_string())? {
@@ -379,13 +386,13 @@ fn rollback(store: &Store, edits: &[Edit]) -> Result<(), String> {
 }
 fn recover(store: &Store, state: &mut State) -> Result<(), String> {
     for job in &mut state.jobs {
-        if job.status == Status::Running {
+        if matches!(job.status, Status::Running | Status::Queued) {
             job.status = Status::Interrupted; job.result = "Interrupted by application exit. Retry explicitly.".into(); job.finished = now();
         } else if job.status == Status::Applying {
-            match rollback(store, &job.edits) {
-                Ok(()) => { job.status = Status::Interrupted; job.result = "Recovered incomplete transaction; original content restored.".into(); }
-                Err(e) => { job.status = Status::Conflict; job.result = e; }
-            }
+            // The journal resides in a workspace that may have come from an
+            // untrusted repository. Opening it must never modify source files.
+            job.status = Status::RecoveryRequired;
+            job.result = "Incomplete transaction detected. Inspect the saved original and proposed contents before authorizing rollback.".into();
         }
     }
     store.save(state)
@@ -401,7 +408,10 @@ fn apply(store: &Store, rules: &Rules, state: &mut State, index: usize) -> Resul
         if utf8(&checked(&store.root, &rel)?)? != edit.before { return Err(format!("{} changed since proposal; rerun the rule.", edit.path)); }
     }
     state.jobs[index].status = Status::Applying;
-    store.save(state)?;
+    if let Err(error) = store.save(state) {
+        state.jobs[index].status = Status::Pending;
+        return Err(error);
+    }
     let edits = state.jobs[index].edits.clone();
     let result = (|| {
         for edit in &edits {
@@ -468,7 +478,7 @@ struct Live { id: u64, elapsed: f64, tokens: u64, rate: f64, context: u64, read:
 struct View {
     rules: Arc<Rules>, state: Arc<State>, armed: bool, ready: bool, live: Option<Live>, notice: String,
 }
-enum Command { Connection(Option<Config>), Arm(bool), Reload, Save(Rule), Remove(String), Run(String), Cancel(u64), Apply(u64), Reject(u64), Shutdown }
+enum Command { Connection(Option<Config>), Arm(bool), Reload, Save(Rule), Remove(String), Run(String), Cancel(u64), Apply(u64), Reject(u64), Recover(u64), Shutdown }
 fn enqueue(store: &Store, state: &mut State, rule: &Rule, reason: &str, context: Context) -> Result<(), String> {
     if state.jobs.iter().any(|j| j.rule == rule.id && j.status.open()) { return Ok(()); }
     while state.jobs.len() >= MAX_JOBS {
@@ -556,10 +566,27 @@ fn worker(root: PathBuf, gate: Arc<AtomicBool>, rx: mpsc::Receiver<Command>, vie
                         if let Some(job) = state.jobs.iter_mut().find(|j| j.id == id && j.status == Status::Pending) { job.status = Status::Rejected; job.edits.clear(); job.finished = now(); store.save(&state)?; changed = true; }
                     }
                     Command::Apply(id) => {
+                        // Re-read configuration at the approval boundary, not from a stale UI view.
+                        let current = store.load_rules()?;
+                        if digest(&serde_json::to_vec(&current).map_err(|e| e.to_string())?) != config_digest {
+                            armed = false;
+                            return Err("Rules changed on disk; reload and review the proposal again.".into());
+                        }
                         let _guard = Gate::acquire(&gate).ok_or("Wait for current inference to finish before applying.")?;
                         let index = state.jobs.iter().position(|j| j.id == id).ok_or("Unknown job.")?;
                         changed = true; apply(&store, &rules, &mut state, index)?;
                         notice = "Approved transaction applied.".into();
+                    }
+                    Command::Recover(id) => {
+                        let _guard = Gate::acquire(&gate).ok_or("Wait for current inference to finish before recovering.")?;
+                        let job = state.jobs.iter_mut().find(|j| j.id == id && matches!(j.status, Status::RecoveryRequired | Status::Conflict))
+                            .ok_or("No transaction awaiting recovery.")?;
+                        match rollback(&store, &job.edits) {
+                            Ok(()) => { job.status = Status::Interrupted; job.result = "Approved rollback completed.".into(); job.finished = now(); }
+                            Err(error) => { job.status = Status::Conflict; job.result = error; }
+                        }
+                        changed = true;
+                        store.save(&state)?;
                     }
                     Command::Shutdown => shutdown = true,
                 }
@@ -619,7 +646,8 @@ fn worker(root: PathBuf, gate: Arc<AtomicBool>, rx: mpsc::Receiver<Command>, vie
                 changed = true;
             }
         }
-        if !shutdown && (dirty.swap(false, Ordering::Relaxed) || scan_at.elapsed() >= Duration::from_secs(30)) {
+        if !shutdown && scan_at.elapsed() >= Duration::from_millis(750) &&
+            (dirty.swap(false, Ordering::Relaxed) || scan_at.elapsed() >= Duration::from_secs(30)) {
             scan_at = Instant::now();
             match store.load_rules() {
                 Ok(next) => {
@@ -637,6 +665,10 @@ fn worker(root: PathBuf, gate: Arc<AtomicBool>, rx: mpsc::Receiver<Command>, vie
                     match collect(&store.root, &rules, &state, rule) {
                         Ok(context) => {
                             match state.hashes.get(&rule.id) {
+                                None if !rule.variable.is_empty() && !state.variables.contains_key(&rule.variable) => {
+                                    if let Err(e) = enqueue(&store, &mut state, rule, "Initialize variable", context) { armed = false; notice = e; break; }
+                                    changed = true;
+                                }
                                 None => { state.hashes.insert(rule.id.clone(), context.fingerprint); changed = true; }
                                 Some(hash) if *hash != context.fingerprint => {
                                     if let Err(e) = enqueue(&store, &mut state, rule, "Content or variable changed", context) { armed = false; notice = e; break; }
@@ -804,8 +836,8 @@ impl Engine {
                         if matches!(job.status, Status::Failed | Status::Interrupted | Status::Cancelled | Status::Completed | Status::Rejected) {
                             if ui.button("Run rule again").clicked() { self.send(Command::Run(job.rule.clone())); }
                         }
-                        if job.status == Status::Pending {
-                            ui.strong("Review all proposed changes before applying");
+                        if matches!(job.status, Status::Pending | Status::RecoveryRequired | Status::Conflict) {
+                            ui.strong(if job.status == Status::Pending { "Review all proposed changes before applying" } else { "Review saved contents before authorizing rollback" });
                             for edit in &job.edits {
                                 ui.collapsing(&edit.path, |ui| {
                                     ui.weak("Original"); egui::ScrollArea::vertical().id_salt(("before", &edit.path)).max_height(150.0).show(ui, |ui| { ui.monospace(&edit.before); });
@@ -813,8 +845,10 @@ impl Engine {
                                 });
                             }
                             ui.horizontal(|ui| {
-                                if ui.button("Approve and apply").clicked() { self.send(Command::Apply(job.id)); }
-                                if ui.button("Reject").clicked() { self.send(Command::Reject(job.id)); }
+                                if job.status == Status::Pending {
+                                    if ui.button("Approve and apply").clicked() { self.send(Command::Apply(job.id)); }
+                                    if ui.button("Reject").clicked() { self.send(Command::Reject(job.id)); }
+                                } else if ui.button("Approve rollback").clicked() { self.send(Command::Recover(job.id)); }
                             });
                         }
                         if !job.log.is_empty() { ui.collapsing("Execution log", |ui| { egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| { ui.monospace(&job.log); }); }); }
@@ -887,6 +921,21 @@ mod tests {
         assert!(validate(&decoded).is_ok());
         assert!(inherited(&decoded, &child).contains("Preserve behavior"));
     }
+    #[test]
+    fn context_scan_rejects_directory_in_file_scope_and_bounds_inheritance() {
+        let dir = std::env::temp_dir().join(format!("agenthera-context-{}", crate::history::new_id()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let child = Rule { id: "child".into(), scope: "src".into(), directory: false, ..Default::default() };
+        let rules = Rules { version: 1, rules: vec![child.clone()] };
+        assert!(collect(&root, &rules, &State::default(), &child).is_err());
+        let child = Rule { directory: true, objective: "x".repeat(8192), behavior: "y".repeat(8192), ..child };
+        let mut rules = Rules { version: 1, rules: vec![child.clone()] };
+        for i in 0..4 { rules.rules.push(Rule { id: format!("parent{i}"), behavior: "z".repeat(8192), ..Default::default() }); }
+        assert!(collect(&root, &rules, &State::default(), &child).unwrap().text.len() <= MAX_CONTEXT);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn transaction_recovery_preserves_foreign_content() {
         let dir = std::env::temp_dir().join(format!("agenthera-semantic-{}-{}", std::process::id(), now()));

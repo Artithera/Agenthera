@@ -268,7 +268,7 @@ Enabled ancestor folder rules contribute their persistent behavior to descendant
 | Interval | Execute at a configured recurring interval |
 | Change or interval | Combine both automatic trigger types |
 
-The scheduler uses filesystem notifications, periodic checks and BLAKE3 content fingerprints. The initial change scan establishes a baseline. Unchanged fingerprints do not enqueue duplicate change tasks, and a rule cannot have multiple unresolved jobs simultaneously. Variable dependency cycles are rejected. Automatic edits cannot recursively trigger an uncontrolled rewrite chain because changes require explicit approval and the scheduler consumes its own approved modifications.
+The scheduler uses filesystem notifications, periodic checks and BLAKE3 content fingerprints. The initial change scan establishes a baseline, and initializes missing reactive variables. Filesystem change scans are rate limited to at most one per 750 milliseconds. Unchanged fingerprints do not enqueue duplicate change tasks, and a rule cannot have multiple unresolved jobs simultaneously. Variable dependency cycles are rejected. Automatic edits cannot recursively trigger an uncontrolled rewrite chain because changes require explicit approval and the scheduler consumes its own approved modifications.
 
 ### Portable TOML configuration
 
@@ -336,7 +336,7 @@ Semantic tasks are read only by default. Additional watch paths grant read acces
 
 Enabling staged edits permits proposals for existing UTF-8 files inside the rule scope. Proposed changes remain in memory during inference and are persisted for review when the task finishes. No source file changes until the user selects **Approve and apply**.
 
-The transaction process checks the original contents, records a persistent write ahead journal, replaces each file atomically and attempts rollback if a failure occurs. Startup recovery restores incomplete transactions where possible without overwriting unrelated external changes. Conflicts are retained for inspection. Multiple file replacements are recoverable but are not a single operating system atomic operation.
+The transaction process checks the original contents, records a persistent write ahead journal, replaces each file atomically and attempts rollback if a failure occurs. Startup detects incomplete transactions and asks for explicit rollback approval after displaying saved contents. Recovery does not overwrite unrelated external changes. Conflicts are retained for inspection. Multiple file replacements are recoverable but are not a single operating system atomic operation.
 
 ### Semantic Activity
 
@@ -356,7 +356,7 @@ The scheduler runs on a background worker while Agenthera is open. It shares the
 | Persistent state | 64 MiB |
 | Interval | 60 to 31,536,000 seconds |
 
-The initial Semantic Engine does not provide a background system service, simultaneous model inference, direct creation or deletion of files in proposals, command execution, or operating system CPU, GPU and RAM telemetry. Interrupted inference can be retried explicitly rather than automatically replayed.
+The initial Semantic Engine does not provide a background system service, simultaneous model inference, direct creation or deletion of files in proposals, command execution, or operating system CPU, GPU and RAM telemetry. Interrupted or queued inference from a previous launch can be retried explicitly rather than automatically replayed.
 
 ## Auto Review
 
@@ -379,7 +379,7 @@ flowchart TD
 
 The reviewer considers task relevance, executable identity, argument scope, destructive changes, network transfer, credentials, privilege escalation, persistence, project hooks and arbitrary code execution.
 
-Its response is validated against a structured verdict containing risk, recommendation and justification. A low risk acceptance can approve an unclassified installed executable if the low risk permission is enabled; explicit high and critical findings, unresolved executables and disabled permissions still require confirmation. Recognized moderate risk Rust project operations require their separate opt in.
+Its response is validated against a structured verdict containing risk, recommendation and justification. A low risk acceptance can approve only a deterministically eligible installed executable if the low risk permission is enabled. Unknown, high and critical findings, unresolved executables and disabled permissions require confirmation. Recognized moderate risk Rust project operations require their separate opt in.
 
 | Risk | Example | Default handling when Auto Review is enabled |
 | --- | --- | --- |
@@ -387,7 +387,7 @@ Its response is validated against a structured verdict containing risk, recommen
 | Moderate | cargo test | Recognized Rust build and test operations require a separate opt in |
 | High | git push, shell execution | Manual approval |
 | Critical | diskpart, administrative operations | Manual approval |
-| Unknown | Unclassified installed executable | Eligible only with a valid low risk acceptance and the low risk permission enabled; unresolved executables require confirmation |
+| Unknown | Unclassified installed executable | Manual approval |
 
 Risk levels are contextual assessments, not guarantees of safety. Even repository inspection or build commands can have unexpected effects depending on local configuration.
 
@@ -476,7 +476,7 @@ Conversations are stored locally in the application's data directory beside sett
 - Windows: `%LOCALAPPDATA%\Agenthera\conversations\`
 - Linux: `$XDG_CONFIG_HOME/Agenthera/conversations/` or `~/.config/Agenthera/conversations/`
 
-Agenthera restores messages, reasoning, file and command activities, review verdicts, token and timing metrics, drafts, pins, titles, expansion state and the last selected conversation. The sidebar supports title search and sorts pinned and recently updated conversations. Renaming, pinning, duplicating and deleting conversations update the saved history. Successful writes replace only changed conversation snapshots during autosave; a background worker serializes updates and the index is committed atomically. Streaming checkpoints occur approximately every two seconds, with immediate checkpoints requested for major actions and a final flush on normal exit. A storage lock prevents concurrent writers from different application instances.
+Agenthera restores messages, reasoning, file and command activities, review verdicts, token and timing metrics, drafts, pins, titles, expansion state and the last selected conversation. The sidebar supports title search and sorts pinned and recently updated conversations. Renaming, pinning, duplicating and deleting conversations update the saved history. Successful writes replace only changed conversation snapshots during autosave; a background worker serializes updates and the index is committed atomically. Streaming checkpoints occur approximately every two seconds, with immediate checkpoints requested for major actions and a final flush on normal exit. A storage lock prevents concurrent writers from different application instances. On Unix, new history snapshots and semantic state use owner only file permissions; Windows uses inherited filesystem permissions.
 
 After an unexpected exit, unfinished tools and partial responses are marked interrupted rather than automatically replayed. Completed chats can be continued using their saved user and assistant messages. Tool activity records remain available for inspection, but are not automatically replayed into inference context. Invalid or corrupted history is reported instead of overwritten. History contains conversation text and potentially sensitive source code and command output; keep the directory private. Deletion removes the conversation snapshot during normal save, not a guaranteed forensic erase. A crash before the index commit may leave an unreferenced snapshot on disk.
 

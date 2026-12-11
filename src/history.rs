@@ -48,7 +48,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     regular_or_missing(path)?;
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    agent::write_atomic(path, &bytes)
+    agent::write_private(path, &bytes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

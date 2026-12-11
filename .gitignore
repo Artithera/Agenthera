@@ -8,3 +8,8 @@
 !/models/README.md
 /.runtime-install-*/
 /.runtime-backup-*/
+
+# Local semantic execution state may contain source code and private results.
+**/.agenthera/semantic-state.json
+**/.agenthera/semantic.lock
+**/.agenthera-write-*.tmp

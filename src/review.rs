@@ -207,13 +207,13 @@ fn classify(root: &Path, cwd: &Path, program: &str, args: &[String]) -> (Risk, &
     if matches!(name.as_str(), "cp" | "mv" | "copy" | "move" | "mkdir" | "touch" | "chmod" | "chown" | "tee") {
         return (Risk::Moderate, "Filesystem mutation may overwrite files or change permissions", false);
     }
-    (Risk::Unknown, "No local classification; independent reviewer must establish low risk and executable identity must resolve", false)
+    (Risk::Unknown, "No deterministic local classification; manual confirmation required", false)
 }
 
 pub fn command(settings: Settings, root: &Path, cwd: &Path, program: &str, args: &[String]) -> Assessment {
     let (risk, mut reason, rust_build) = classify(root, cwd, program, args);
     let mut executable = None;
-    let allowed = settings.enabled && ((matches!(risk, Risk::Low | Risk::Unknown) && settings.low_risk_commands)
+    let allowed = settings.enabled && ((risk == Risk::Low && settings.low_risk_commands)
         || (risk == Risk::Moderate && rust_build && settings.rust_commands));
     if allowed {
         executable = installed_program(root, program);
@@ -277,7 +277,7 @@ mod tests {
             ("unknown-tool", vec![], Risk::Unknown),
         ] {
             assert_eq!(classify(&root, &root, program, &args(&argv)).0, risk, "{program} {argv:?}");
-            if matches!(risk, Risk::High | Risk::Critical) {
+            if matches!(risk, Risk::High | Risk::Critical | Risk::Unknown) {
                 assert!(!command(enabled(), &root, &root, program, &args(&argv)).auto_approved);
             }
         }
