@@ -25,6 +25,8 @@ struct SubagentCard {
     id: u64,
     title: String,
     started: Instant,
+    reasoning: String,
+    response: String,
     result: Option<SubagentResult>,
 }
 #[derive(Clone)]
@@ -51,8 +53,16 @@ impl Session {
     fn start_subagent(&mut self, id: u64, title: String, detail: String) {
         self.push_activity(Message {
             role: "subagent", text: detail, tool: None, expanded: true,
-            subagent: Some(SubagentCard { id, title, started: Instant::now(), result: None }),
+            subagent: Some(SubagentCard { id, title, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None }),
         });
+    }
+
+    fn subagent_delta(&mut self, id: u64, reasoning: bool, text: &str) {
+        if let Some(agent) = self.messages.iter_mut().rev().filter_map(|m| m.subagent.as_mut())
+            .find(|a| a.id == id && a.result.is_none()) {
+            if reasoning { agent.reasoning.push_str(text); }
+            else { agent.response.push_str(text); }
+        }
     }
 
     fn finish_subagent(&mut self, id: u64, result: SubagentResult) {
@@ -98,7 +108,7 @@ pub struct Agenthera {
     settings: bool,
     right_tab: usize,
     activities: Vec<String>,
-    files: Vec<String>,
+    files: crate::workspace_tree::WorkspaceTree,
     rx: Option<mpsc::Receiver<Event>>,
     live_answer: Option<usize>,
     live_reasoning: Option<usize>,
@@ -176,7 +186,7 @@ impl Agenthera {
             models: Vec::new(), settings_tab: 0, settings_notice: notice,
             sessions: vec![session()], selected: 0, rename: None, delete: None, draft: String::new(),
             markdown: CommonMarkCache::default(), composer: crate::composer::Composer::default(),
-            settings: false, right_tab: 0, activities: Vec::new(), files: Vec::new(), rx: None,
+            settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None,
             live_answer: None, live_reasoning: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
             elapsed: Duration::ZERO, tokens: 0, status: "Ready".into(), failed: false,
@@ -210,17 +220,7 @@ impl Agenthera {
     }
 
     fn refresh_files(&mut self) {
-        self.files.clear();
-        match std::fs::read_dir(&self.config.workspace) {
-            Ok(entries) => {
-                for entry in entries.flatten().take(200) {
-                    let suffix = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) { "/" } else { "" };
-                    self.files.push(format!("{}{suffix}", entry.file_name().to_string_lossy()));
-                }
-                self.files.sort();
-            }
-            Err(e) => self.files.push(format!("Cannot open workspace: {e}")),
-        }
+        self.files.refresh(Path::new(&self.config.workspace));
     }
 
     fn start(&mut self) {
@@ -331,6 +331,9 @@ impl Agenthera {
                 }
                 Event::SubagentStarted { id, title, detail } => {
                     self.sessions[self.selected].start_subagent(id, title, detail);
+                }
+                Event::SubagentDelta { id, reasoning, text } => {
+                    self.sessions[self.selected].subagent_delta(id, reasoning, &text);
                 }
                 Event::SubagentFinished { id, detail, success, elapsed, tokens } => {
                     self.sessions[self.selected].finish_subagent(id, SubagentResult { detail, success, elapsed, tokens });
@@ -552,8 +555,8 @@ impl Agenthera {
                 ui.separator();
                 if self.right_tab == 0 {
                     if ui.button("Refresh workspace").clicked() { self.refresh_files(); }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for f in &self.files { ui.label(RichText::new(f).monospace().size(12.0)); }
+                    egui::ScrollArea::both().id_salt("workspace_tree").auto_shrink([false, false]).show(ui, |ui| {
+                        self.files.show(ui);
                     });
                     return;
                 }
@@ -673,6 +676,14 @@ impl Agenthera {
                                                 if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
                                                 muted(ui, "Assigned task");
                                                 plain_output(ui, "subagent_task", &message.text);
+                                                if !agent.reasoning.is_empty() {
+                                                    muted(ui, "Reasoning");
+                                                    render_message(ui, &mut self.markdown, &agent.reasoning);
+                                                }
+                                                if !agent.response.is_empty() {
+                                                    muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Model verdict" });
+                                                    plain_output(ui, "subagent_response", &agent.response);
+                                                }
                                                 if let Some(result) = &agent.result {
                                                     if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
                                                     muted(ui, "Review result");
@@ -1024,6 +1035,11 @@ mod activity_tests {
         assert!(chat.messages[1].expanded);
         assert!(!chat.messages[2].expanded);
         assert!(chat.messages[3].expanded);
+        chat.subagent_delta(1, true, "Assess ");
+        chat.subagent_delta(1, true, "risk");
+        chat.subagent_delta(2, false, "verdict");
+        assert_eq!(chat.messages[2].subagent.as_ref().unwrap().reasoning, "Assess risk");
+        assert_eq!(chat.messages[3].subagent.as_ref().unwrap().response, "verdict");
         chat.finish_subagent(1, SubagentResult {
             detail: "Ask".into(), success: true, elapsed: Duration::from_secs(1), tokens: Some(42),
         });

@@ -59,6 +59,7 @@ pub enum Event {
     ToolFinished { detail: String, success: bool },
     ToolReview(String),
     SubagentStarted { id: u64, title: String, detail: String },
+    SubagentDelta { id: u64, reasoning: bool, text: String },
     SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64> },
     Tokens(u64),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
@@ -365,7 +366,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 });
                 status(tx, format!("Independent review agent assessing {program}"));
                 let _ = tx.send(Event::ToolReview(format!("{local_detail}\nReview agent: assessing command...")));
-                let result = review_agent::spawn(config, root, program, &args, objective, &assessment, cancel);
+                let result = review_agent::spawn(config, root, program, &args, objective, &assessment, cancel, id, tx.clone());
                 let (allowed, detail, success, tokens) = match result {
                     Ok(result) => {
                         if let Some(n) = result.usage { let _ = tx.send(Event::Tokens(n)); }

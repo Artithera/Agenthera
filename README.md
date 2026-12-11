@@ -35,12 +35,12 @@ Agenthera is in active development. The current implementation provides the core
 | Chat | Responsive centered layout, Markdown messages, live formatted composer, native clipboard |
 | Activities | Expandable tool arguments, command results, review findings and completion status |
 | Conversations | Create, rename, pin, duplicate, copy transcript and delete |
-| Observability | Inline activity cards, workspace root browser, run logs, runtime logs, elapsed time and reported token usage |
+| Observability | Inline activity cards, expandable workspace directory tree, run logs, runtime logs, elapsed time and reported token usage |
 | Configuration | Sampling parameters, model load settings, workspace, additional system instructions and saved preferences |
 
 ### Conversation interface
 
-Agenthera uses a dark native interface with embedded Roboto typography. User messages align right, assistant messages align left, and reasoning, tool and subagent activities appear in the center of the conversation. The right sidebar contains Files and Logs only.
+Agenthera uses a dark native interface with embedded Roboto typography and monochrome emoji font fallbacks. User messages align right, assistant messages align left, and reasoning, tool and subagent activities appear in the center of the conversation. The right sidebar contains Files and Logs only.
 
 New tool activities expand automatically while older tool activities collapse. Reasoning activities follow an independent expansion state, remaining expanded when commands execute. Subagent cards have their own expansion state, separate from tools and reasoning. Older activities can be reopened manually.
 
@@ -221,7 +221,7 @@ Read and directory listing tools remain automatic after path validation. Ordinar
 
 The CLI reviewer reuses the loaded model, avoiding a second model allocation. It runs on a separate worker thread, not a separate model server. Reviews add inference latency and token usage. An unavailable reviewer, malformed verdict, timeout or disagreement requires manual approval.
 
-Each review subagent has a separate centered activity card showing its assigned task, running or completed status, elapsed time, reported tokens and review result. The associated CLI tool activity retains the final approval decision. Automatic CLI execution resolves eligible executables outside the workspace to reduce executable spoofing risks.
+Each review subagent has a separate centered activity card showing its assigned task, streaming model exposed reasoning and verdict text, running or completed status, elapsed time, reported tokens and review result. The associated CLI tool activity retains the final approval decision. Automatic CLI execution resolves eligible executables outside the workspace to reduce executable spoofing risks.
 
 > **Security:** Auto Review is an additional control, not a security boundary. Only enable automatic permissions for trusted workspaces. Builds, tests and approved commands can execute arbitrary code with your account permissions.
 
@@ -307,6 +307,7 @@ Managed llama.cpp binds to loopback on a dynamically allocated port, uses a gene
 | src/main.rs | Application entry point and native window |
 | src/ui.rs | Conversation interface, settings, activity timeline and dialogs |
 | src/composer.rs | Source preserving live Markdown formatting |
+| src/workspace_tree.rs | Lazy expandable workspace directory explorer |
 | src/agent.rs | Agent loop, tools, approval handling and command execution |
 | src/stream.rs | Incremental response decoding and tool call assembly |
 | src/runtime.rs | GGUF discovery, preferences and managed inference process |
@@ -366,7 +367,7 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 ## Current limitations
 
 - Conversations are not yet persisted between application launches.
-- The workspace browser displays root entries rather than a full interactive project tree.
+- The workspace tree loads folders on expansion and refreshes on request or task completion; directory links are not followed.
 - Direct file operations support UTF-8 text with bounded file sizes and output. Write approvals show complete proposed contents rather than a diff.
 - Reasoning is displayed only when the inference provider exposes it in response fields or explicit think tags.
 - Providers returning ordinary JSON responses do not stream incrementally.
