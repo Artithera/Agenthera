@@ -13,7 +13,7 @@ const SIDE: Color32 = Color32::from_rgb(19, 20, 25);
 const CARD: Color32 = Color32::from_rgb(28, 29, 35);
 const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
 const ACTIVITY_MAX_HEIGHT: f32 = 1200.0;
-const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 2000.0;
+const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 300.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -1138,7 +1138,7 @@ fn activity_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
 
 fn activity_body_sized(ui: &mut egui::Ui, writing: bool, body: impl FnOnce(&mut egui::Ui)) {
     let viewport = ui.ctx().content_rect().height();
-    let height = if writing { (viewport * 2.0).clamp(800.0, WRITE_ACTIVITY_MAX_HEIGHT) }
+    let height = if writing { WRITE_ACTIVITY_MAX_HEIGHT }
         else { (viewport * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT) };
     let mut scroll = egui::ScrollArea::vertical().id_salt("activity_body").max_height(height)
         .auto_shrink([false, true]).stick_to_bottom(true);
