@@ -1604,12 +1604,20 @@ fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
     static SYNTAX: std::sync::OnceLock<SyntaxSet> = std::sync::OnceLock::new();
     SYNTAX.get_or_init(|| {
         let defaults = SyntaxSet::load_defaults_newlines();
-        if defaults.find_syntax_by_extension("css").is_some() { return defaults; }
-        // Some syntax packs omit CSS. Keep a bundled grammar for common CSS
-        // selectors, declarations, strings, numbers and multiline comments.
+        let needs_css = defaults.find_syntax_by_extension("css").is_none();
         let mut builder = defaults.into_builder();
-        if let Ok(css) = SyntaxDefinition::load_from_str(CSS_SYNTAX, true, Some("CSS")) {
-            builder.add(css);
+        if needs_css {
+            if let Ok(css) = SyntaxDefinition::load_from_str(CSS_SYNTAX, true, Some("CSS")) {
+                builder.add(css);
+            }
+        }
+        // Explicit grammars keep modern JS tokens visible in incomplete
+        // streamed source, independently of the bundled syntax pack.
+        if let Ok(js) = SyntaxDefinition::load_from_str(JS_SYNTAX, true, Some("Agenthera JavaScript")) {
+            builder.add(js);
+            if let Ok(html) = SyntaxDefinition::load_from_str(HTML_JS_SYNTAX, true, Some("Agenthera HTML")) {
+                builder.add(html);
+            }
         }
         builder.build()
     })
@@ -1677,11 +1685,111 @@ contexts:
           pop: true
 "#;
 
+// Lexical highlighting, not JavaScript validation. Scopes follow the standard
+// theme conventions; contexts survive line boundaries and incomplete chunks.
+const JS_SYNTAX: &str = r#"%YAML 1.2
+---
+name: Agenthera JavaScript
+file_extensions: [agenthera-js]
+scope: source.agenthera-js
+contexts:
+  main:
+    - include: tokens
+  tokens:
+    - match: '//'
+      scope: punctuation.definition.comment.js
+      push:
+        - meta_scope: comment.line.double-slash.js
+        - match: '$'
+          pop: true
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.js
+      push:
+        - meta_scope: comment.block.js
+        - match: '\*/'
+          pop: true
+    - match: '"'
+      push:
+        - meta_scope: string.quoted.double.js
+        - match: '\\.'
+          scope: constant.character.escape.js
+        - match: '"|$'
+          pop: true
+    - match: "'"
+      push:
+        - meta_scope: string.quoted.single.js
+        - match: '\\.'
+          scope: constant.character.escape.js
+        - match: "'|$"
+          pop: true
+    - match: '\x60'
+      push: template
+    - match: '\b(?:const|let|var|function|class|extends|static|async|await|yield|new|delete|typeof|instanceof|void|of|in|export|import|from|as|default|interface|type|enum|implements|public|private|protected|readonly|declare|namespace|abstract|satisfies)\b'
+      scope: storage.type.js
+    - match: '\b(?:if|else|for|while|do|switch|case|break|continue|return|throw|try|catch|finally|with|debugger)\b'
+      scope: keyword.control.js
+    - match: '\b(?:true|false|null|undefined|NaN|Infinity)\b'
+      scope: constant.language.js
+    - match: '\b(?:this|super)\b'
+      scope: variable.language.js
+    - match: '\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9_]+)?)(?:n)?\b'
+      scope: constant.numeric.js
+    - match: '\b(?:document|window|globalThis|console|navigator|localStorage|sessionStorage|process|module|exports|JSON|Math|Date|Promise|Array|Object|String|Number|Boolean|Map|Set|RegExp|Error|Symbol|BigInt|URL|fetch|setTimeout|setInterval|require)\b'
+      scope: support.type.js
+    - match: '[A-Za-z_$][\w$]*(?=\s*\()'
+      scope: entity.name.function.js
+    - match: '[A-Za-z_$][\w$]*(?=\s*:(?!:))'
+      scope: variable.other.property.js
+    - match: '=>|\?\?=?|\?\.|===|!==|==|!=|&&=?|\|\|=?|\*\*=?|[-+*/%&|^!=<>~?:]=?'
+      scope: keyword.operator.js
+    - match: '[{}\[\](),.;]'
+      scope: punctuation.separator.js
+  template:
+    - meta_scope: string.quoted.other.template.js
+    - match: '\\.'
+      scope: constant.character.escape.js
+    - match: '\x60'
+      pop: true
+    - match: '\$\{'
+      scope: punctuation.section.interpolation.begin.js
+      push: interpolation
+  interpolation:
+    - meta_scope: meta.interpolation.js
+    - clear_scopes: 1
+    - match: '\}'
+      scope: punctuation.section.interpolation.end.js
+      pop: true
+    - match: '\{'
+      push: interpolation
+    - include: tokens
+"#;
+
+const HTML_JS_SYNTAX: &str = r#"%YAML 1.2
+---
+name: Agenthera HTML
+file_extensions: [agenthera-html]
+scope: text.agenthera-html
+contexts:
+  main:
+    - match: '(?i)<script\b[^>]*>'
+      scope: entity.name.tag.html
+      push: scope:source.agenthera-js
+      with_prototype:
+        - match: '(?i)(?=</script\s*>)'
+          pop: true
+    - include: scope:text.html.basic
+"#;
+
 fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, text: &str) -> &'a syntect::parsing::SyntaxReference {
     // File names (Makefile, Dockerfile, etc.) matter as well as extensions.
     let filename = language.rsplit(['/', '\\']).next().unwrap_or(language);
     let token = Path::new(filename).extension().and_then(|e| e.to_str()).unwrap_or(filename).to_ascii_lowercase();
-    syntaxes.find_syntax_by_extension(filename)
+    let preferred = match token.as_str() {
+        "js" | "mjs" | "cjs" | "javascript" => syntaxes.find_syntax_by_name("Agenthera JavaScript"),
+        "html" | "htm" => syntaxes.find_syntax_by_name("Agenthera HTML"),
+        _ => None,
+    };
+    preferred.or_else(|| syntaxes.find_syntax_by_extension(filename))
         .or_else(|| syntaxes.find_syntax_by_token(&token))
         .or_else(|| {
             let alias = match token.as_str() {
@@ -1693,7 +1801,11 @@ fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, 
                 "psm1" | "psd1" => "ps1",
                 _ => return None,
             };
-            syntaxes.find_syntax_by_token(alias)
+            if alias == "js" {
+                syntaxes.find_syntax_by_name("Agenthera JavaScript").or_else(|| syntaxes.find_syntax_by_token(alias))
+            } else if alias == "html" {
+                syntaxes.find_syntax_by_name("Agenthera HTML").or_else(|| syntaxes.find_syntax_by_token(alias))
+            } else { syntaxes.find_syntax_by_token(alias) }
         })
         .or_else(|| text.lines().next().and_then(|line| syntaxes.find_syntax_by_first_line(line)))
         .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
@@ -2111,6 +2223,38 @@ mod activity_tests {
         assert!(colors.len() > 1, "CSS must not render as plain text");
         let numbered = highlighted_job(source, "css/site.css", true);
         assert_eq!(numbered.text, "1 │ .card {\n2 │   color: #fff;\n3 │   margin: 10px");
+    }
+
+    fn token_color(job: &egui::text::LayoutJob, token: &str) -> Color32 {
+        let start = job.text.find(token).expect("token must be present");
+        job.sections.iter().find(|s| s.byte_range.contains(&start))
+            .expect("token must have a format").format.color
+    }
+
+    #[test]
+    fn javascript_previews_color_keywords_strings_and_numbers_during_streaming() {
+        let source = "const result = async () => {\n  console.log(\"hello\", 42);\n  return result";
+        for path in ["src/app.js", "src/app.MJS", "src/app.cjs", "javascript"] {
+            let job = highlighted_job(source, path, false);
+            assert_eq!(job.text, source);
+            assert_ne!(token_color(&job, "const"), token_color(&job, "result"), "{path}");
+            assert_ne!(token_color(&job, "hello"), token_color(&job, "42"), "{path}");
+        }
+        let preview = write_preview(r#"{"path":"src/app.js","content":"const result = \"hel"#).unwrap();
+        let job = highlighted_job(preview.content.as_deref().unwrap(), preview.path.as_deref().unwrap(), false);
+        assert_eq!(job.text, "const result = \"hel");
+        assert_ne!(token_color(&job, "const"), token_color(&job, "hel"));
+    }
+
+    #[test]
+    fn inline_javascript_previews_preserve_html_and_highlight_script_body() {
+        let source = "<html>\n<script>\nconst result = 42;\nconsole.log(\"hello\");\n</script>\n<p>done</p>";
+        let job = highlighted_job(source, "index.html", false);
+        assert_eq!(job.text, source);
+        assert_ne!(token_color(&job, "const"), token_color(&job, "result"));
+        assert_ne!(token_color(&job, "hello"), token_color(&job, "42"));
+        let partial = highlighted_job("<script>\nconst value = 42", "index.html", true);
+        assert_ne!(token_color(&partial, "const"), token_color(&partial, "42"));
     }
 
     #[test]
