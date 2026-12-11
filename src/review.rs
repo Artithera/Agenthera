@@ -87,20 +87,30 @@ fn bare(program: &str) -> bool {
 // Do not automatically launch executables found through the current directory or
 // a workspace-controlled PATH entry. Run the resolved absolute path instead.
 pub(crate) fn installed_program(root: &Path, program: &str) -> Option<String> {
+    installed_program_in(root, program, std::env::split_paths(&std::env::var_os("PATH")?))
+}
+
+fn installed_program_in(root: &Path, program: &str, dirs: impl IntoIterator<Item = std::path::PathBuf>) -> Option<String> {
     if !bare(program) { return None; }
     let executable = if cfg!(windows) && !program.to_ascii_lowercase().ends_with(".exe") {
         format!("{program}.exe")
     } else { program.to_owned() };
-    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+    for dir in dirs {
         if !dir.is_absolute() || dir.starts_with(root) { continue; }
-        let Ok(path) = dir.join(&executable).canonicalize() else { continue; };
+        let Ok(dir) = dir.canonicalize() else { continue; };
+        if dir.starts_with(root) { continue; }
+        let invocation = dir.join(&executable);
+        let Ok(path) = invocation.canonicalize() else { continue; };
         if path.starts_with(root) || !path.is_file() { continue; }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if path.metadata().ok()?.permissions().mode() & 0o111 == 0 { continue; }
         }
-        if let Some(path) = path.to_str() { return Some(path.to_owned()); }
+        // Rustup proxies, BusyBox and other multicall tools dispatch by the
+        // original executable name. Validate the canonical target but invoke
+        // the original absolute filename, not the symlink's target.
+        if let Some(path) = invocation.to_str() { return Some(path.to_owned()); }
     }
     None
 }
@@ -230,6 +240,27 @@ mod tests {
             assert!(matches!(write(enabled(), Path::new(path)), Decision::Ask(_)), "{path}");
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn installed_tool_keeps_proxy_invocation_name() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = std::env::temp_dir().join(format!("agenthera-proxy-test-{}", std::process::id()));
+        let workspace = temp.join("workspace");
+        let bin = temp.join("bin");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let target = bin.join("rustup");
+        std::fs::write(&target, b"proxy target").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let alias = bin.join("cargo");
+        symlink(&target, &alias).unwrap();
+        let root = workspace.canonicalize().unwrap();
+        let installed = installed_program_in(&root, "cargo", [bin.clone()]).unwrap();
+        assert_eq!(Path::new(&installed), bin.canonicalize().unwrap().join("cargo"));
+        assert_eq!(Path::new(&installed).canonicalize().unwrap(), target.canonicalize().unwrap());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     #[test]
     fn assesses_command_risk() {
         let root = std::env::current_dir().unwrap().canonicalize().unwrap();

@@ -459,6 +459,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let cwd = existing(root, cwd_value)?;
             if !cwd.is_dir() { return Err("Command cwd must be a directory.".into()); }
             let resolved = resolve_program(root, &cwd, program)?;
+            let identity = resolved.canonicalize().map_err(|e| format!("Executable resolution changed: {e}"))?;
             let mut assessment = review::command(review_settings, root, &cwd, program, &args);
             // Bind auto approval to the same executable that will actually run.
             if assessment.auto_approved && assessment.executable.as_deref().map(Path::new) != Some(resolved.as_path()) {
@@ -505,7 +506,8 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     Commands run with your account permissions and are not sandboxed.", display_path(&cwd)))?;
             }
             check_cancel(cancel)?;
-            if existing(root, cwd_value)? != cwd || resolve_program(root, &cwd, program)? != resolved {
+            if existing(root, cwd_value)? != cwd || resolve_program(root, &cwd, program)? != resolved
+                || resolved.canonicalize().ok().as_deref() != Some(identity.as_path()) {
                 return Err("Command directory or executable changed after review; submit a new command.".into());
             }
             command(&cwd, &resolved, &args, cancel, tx, activity_id)
