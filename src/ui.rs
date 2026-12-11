@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
 use crate::agent::{self, Config, Event};
 use crate::runtime::{self, Runtime};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, Vec2};
@@ -744,7 +747,7 @@ impl Agenthera {
         egui::Window::new("Settings").open(&mut open).collapsible(false)
             .default_width(620.0).default_height(540.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for (i, name) in ["Models", "Inference", "Agent", "Workspace", "Runtime logs"].iter().enumerate() {
+                    for (i, name) in ["Models", "Inference", "Agent", "Workspace", "Runtime logs", "About"].iter().enumerate() {
                         ui.selectable_value(&mut self.settings_tab, i, *name);
                     }
                 });
@@ -899,11 +902,33 @@ impl Agenthera {
                                 if primary(ui, "Refresh workspace").clicked() { self.refresh_files(); }
                             });
                         }
-                        _ => {
+                        4 => {
                             ui.label(RichText::new(&self.runtime.status).strong());
                             for line in &self.runtime.logs {
                                 ui.add(egui::Label::new(RichText::new(line).monospace().size(11.0)).wrap());
                             }
+                        }
+                        _ => {
+                            ui.heading("Agenthera");
+                            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                            ui.separator();
+                            ui.label("Copyright (c) 2026 Artithera and Agenthera contributors.");
+                            ui.label("Originally developed as Agenthera by Artithera.");
+                            ui.label("https://github.com/Artithera/Agenthera");
+                            if ui.button("Copy original project URL").clicked() {
+                                ui.ctx().copy_text("https://github.com/Artithera/Agenthera".into());
+                            }
+                            ui.label("GNU Affero General Public License, version 3 only, with Section 7 additional terms.");
+                            ui.label("This program comes with no warranty. You may redistribute and modify it under the applicable license terms.");
+                            ui.collapsing("Copyright and attribution", |ui| {
+                                ui.label(include_str!("../NOTICE.md"));
+                            });
+                            ui.collapsing("Additional license terms", |ui| {
+                                ui.label(include_str!("../LICENSE-TERMS.md"));
+                            });
+                            ui.collapsing("GNU AGPL v3 license", |ui| {
+                                ui.label(include_str!("../LICENSE"));
+                            });
                         }
                     }
                 });

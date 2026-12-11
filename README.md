@@ -228,7 +228,7 @@ Each review subagent has a separate centered activity card showing its assigned 
 
 ## Configuration
 
-All settings are accessible through five tabs.
+Settings are accessible through six tabs.
 
 | Tab | Configuration |
 | --- | --- |
@@ -237,6 +237,7 @@ All settings are accessible through five tabs.
 | Agent | Round limit, request timeout, additional system instructions and approval settings |
 | Workspace | Project directory and workspace refresh |
 | Runtime logs | Managed llama.cpp process status and diagnostic output |
+| About | Copyright, origin attribution, license and additional terms |
 
 ### Default parameters
 
@@ -397,7 +398,13 @@ Contributions, bug reports and focused feature proposals are welcome. Read the [
 
 ## License
 
-Agenthera is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only). See [LICENSE](LICENSE) for the complete terms. Separate third party components retain their own licenses.
+Copyright (c) 2026 Artithera and Agenthera contributors.
+
+Agenthera is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only), with [additional terms under Section 7](LICENSE-TERMS.md). Commercial use, modifications, forks and redistribution are permitted subject to the license, including its corresponding source requirements.
+
+Preserve the copyright and origin attribution in [NOTICE.md](NOTICE.md). Clearly identify modified versions and distinguish independent branding from official Agenthera releases. See the [branding policy](BRANDING.md).
+
+The [LICENSE](LICENSE) file contains the unmodified AGPL v3 text. Separate third party components retain their own licenses.
 
 ## Third party components
 

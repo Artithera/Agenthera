@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
 //! Isolated, tool-free LLM reviewer for proposed CLI actions.
 use crate::{agent::{Config, Event}, review::{Assessment, Risk}, stream};
 use serde::{Deserialize, Serialize};

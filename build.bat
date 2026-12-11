@@ -1,4 +1,6 @@
 @echo off
+rem Copyright (c) 2026 Artithera and Agenthera contributors.
+rem Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
 setlocal EnableExtensions DisableDelayedExpansion
 title Agenthera - Update and Build
 set "RESULT=1"

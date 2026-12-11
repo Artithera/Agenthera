@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
 //! Local policy review. Model output cannot change the user's approval settings.
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};

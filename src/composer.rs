@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
 //! Source preserving Markdown formatting in the native text editor.
 use eframe::egui::{self, Color32, FontFamily, FontId, Stroke, text::{LayoutJob, TextFormat}};
 use pulldown_cmark::{Event, Options, Parser, Tag};

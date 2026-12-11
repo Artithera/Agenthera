@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
 use serde_json::{json, Value};
 use crate::review::{self, Decision};
 use crate::{stream, review_agent};

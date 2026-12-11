@@ -1,8 +1,12 @@
+# Copyright (c) 2026 Artithera and Agenthera contributors.
+# Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
 [package]
 name = "agenthera"
 version = "0.2.0"
 edition = "2021"
 description = "A native Rust workspace for agentic programming"
+# SPDX identifier of the base license. See LICENSE-TERMS.md for Section 7 terms.
 license = "AGPL-3.0-only"
 repository = "https://github.com/Artithera/Agenthera"
 

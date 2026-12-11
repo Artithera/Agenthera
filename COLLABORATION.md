@@ -90,7 +90,7 @@ AI assisted contributions are welcome, but contributors remain responsible for u
 
 ## Licensing
 
-Agenthera is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only). By submitting a contribution for inclusion, you agree to license it under the same terms, and confirm that you have the right to do so.
+Agenthera is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only), with the [Section 7 additional terms](LICENSE-TERMS.md). By submitting a contribution for inclusion, you agree to license that contribution under the same terms, and confirm that you have the right to do so. Preserve the [copyright and origin attribution](NOTICE.md) and identify independent derivatives consistently with the [branding policy](BRANDING.md).
 
 Do not incorporate code or assets with incompatible or unclear redistribution terms. Preserve applicable copyright and license notices for third party components. Model weights and external runtime binaries have separate licensing requirements.
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
 //! Lazy workspace explorer. Never follows directory symlinks or junctions.
 use eframe::egui;
 use std::{collections::HashMap, fs, path::{Path, PathBuf}};
