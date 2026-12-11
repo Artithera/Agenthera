@@ -94,7 +94,9 @@ impl WorkspaceTree {
     pub fn tool_changed(&mut self, path: Option<&Path>) {
         let Some(root) = self.root.clone() else { return; };
         if let Some(path) = path.filter(|p| p.starts_with(&root)) {
-            if let Some(parent) = path.parent() { self.children.remove(parent); }
+            for ancestor in path.ancestors().skip(1).take_while(|p| p.starts_with(&root)) {
+                self.children.remove(ancestor);
+            }
             self.expand_created(&root, path);
         } else if self.watcher.is_none() || self.watch_error.is_some() {
             self.children.clear();

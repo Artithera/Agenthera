@@ -170,7 +170,7 @@ This cycle continues until the model produces its final response, the task is st
 | write_file | Create or replace a text file inside the workspace |
 | run_command | Execute a program with separate arguments and optional workspace relative cwd |
 
-File operations resolve relative paths against the workspace root, not a previous command's directory. Absolute paths are also accepted if canonical containment checks confirm that they are inside the workspace; absolute writes require confirmation. Parent directories must already exist.
+File operations resolve relative paths against the workspace root, not a previous command's directory. Absolute paths are also accepted if canonical containment checks confirm that they are inside the workspace; absolute writes require confirmation. write_file creates missing parent directories inside the workspace after the applicable approval, without requiring a separate command. Invalid or external paths remain rejected.
 
 ### Command paths
 
