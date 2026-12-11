@@ -13,3 +13,7 @@
 **/.agenthera/semantic-state.json
 **/.agenthera/semantic.lock
 **/.agenthera-write-*.tmp
+
+# Agent task checkpoints are local and can contain private objectives.
+**/.agenthera/agent-memory.json
+**/.agenthera/agent-memory.lock

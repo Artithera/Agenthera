@@ -153,7 +153,7 @@ pub fn models(dir: &str) -> Result<Vec<String>, String> {
 }
 
 #[derive(Clone)]
-pub struct Connection { pub endpoint: String, pub model: String, pub key: String }
+pub struct Connection { pub endpoint: String, pub model: String, pub key: String, pub context: u32 }
 enum Event { Ready(Connection), Finished(Result<(), String>) }
 
 pub struct Runtime {
@@ -326,7 +326,7 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
                         let body: serde_json::Value = serde_json::from_reader(response.into_reader().take(1024 * 1024))
                             .map_err(|e| format!("Model list: {e}"))?;
                         if body["data"][0]["id"].as_str() == Some("agenthera-local") {
-                            events.send(Event::Ready(Connection { endpoint: format!("{base}/v1"), model: "agenthera-local".into(), key: key.clone() }))
+                            events.send(Event::Ready(Connection { endpoint: format!("{base}/v1"), model: "agenthera-local".into(), key: key.clone(), context: settings.context }))
                                 .map_err(|_| "UI disconnected")?;
                             ready = true;
                         }

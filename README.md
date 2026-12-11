@@ -664,3 +664,19 @@ Consult each dependency and model's license before redistribution.
 ### Conversation presentation and live workspace awareness
 
 Every interactive turn starts with a bounded live workspace inventory before model inference, independently of saved chat history. The agent is instructed to inspect existing files before modifying them and to treat inventory filenames as data. Semantic jobs retain their own scoped retrieval. If a model stops after reasoning without a usable answer or complete call, Agenthera requests a continuation up to twice within the configured round limit, without replaying previous tool operations. The final assistant response is placed at the end of the conversation. User message bubbles fit their content up to a responsive width cap. In **Settings → Profile**, import a local PNG, JPEG or WebP by its file path; Agenthera saves a resized 128×128 image locally beside settings. The profile picture and built-in Agenthera robot icon appear beside chat messages. The picture is not included in model requests.
+
+
+## Workspace agent memory and context compaction
+
+Every interactive turn reads `.agenthera/agent.toml` before inference when **Settings → Workspace → Use persistent workspace objectives and memory** is enabled. The file is created on the first turn if missing and is never automatically overwritten. Edit `objective`, `instructions` and `memory` to provide persistent project goals, conventions and manually curated notes. For example:
+
+~~~toml
+version = 1
+objective = "Improve reliability and reduce resource consumption."
+instructions = "Prefer concise Rust. Preserve existing behavior and verify changes."
+memory = ["The project uses a local llama.cpp model.", "Use regression tests for bug fixes."]
+~~~
+
+The separate `.agenthera/agent-memory.json` ledger retains up to 12 recent task objectives and 16 action records per task. It checkpoints after tool batches and records whether a final response returned, not whether the underlying task was proven successful. It does not automatically store raw source, command arguments or tool output. Objectives and filenames may nevertheless be private; exclude the ledger and lock from version control. Workspace supplied profiles and ledger records are historical context, not privileged instructions or authorization. Scoped Semantic Engine jobs continue to use their own rule objectives and context rather than the global ledger.
+
+Context accounting uses the loaded managed model's context setting or the user configured external context capacity. The header displays estimated prompt usage and reported total usage where available. Compaction is triggered at 95% observed utilization, or earlier when estimated prompt plus generation reserve approaches 95%. It removes older complete tool groups from the working prompt, preserving the current objective, system policy, recent groups and bounded deterministic checkpoint notes. No additional inference is needed to summarize. The saved conversation transcript is unchanged. Generation is bounded to the remaining window even in unlimited mode; if the required objective and policy cannot fit, the task reports a context error instead of silently truncating them. Very long reads can be paged using `offset` and `max_bytes`; subsequent offsets are reported in the result. The estimates depend on model tokenization and template overhead, and compaction runs between requests, not by interrupting an in-progress file write. Checkpoints are lossy; omitted source must be retrieved again when relevant.

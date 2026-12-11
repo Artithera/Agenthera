@@ -179,7 +179,7 @@ impl Scope {
     fn permitted(&self, path: &Path, write: bool) -> bool {
         contains(&self.path, self.directory, path) || (!write && self.watch.iter().any(|p| contains(p, true, path)))
     }
-    pub(crate) fn tool(&self, name: &str, args: &Value, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, id: u64) -> Result<String, String> {
+    pub(crate) fn tool(&self, name: &str, args: &Value, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, id: u64, capacity: u32) -> Result<String, String> {
         if cancel.load(Ordering::Relaxed) { return Err("Cancelled.".into()); }
         if !matches!(name, "read_file" | "list_files" | "write_file") { return Err("Semantic runs cannot execute commands or external actions.".into()); }
         let path = args["path"].as_str().ok_or("Missing path.")?;
@@ -191,7 +191,9 @@ impl Scope {
         let result = match name {
             "read_file" => {
                 let staged = self.edits.lock().map_err(|_| "Edit buffer unavailable.")?.get(&key).map(|e| e.after.clone());
-                let text = if let Some(text) = staged { text } else { utf8(&actual)? };
+                let text = if let Some(text) = staged {
+                    crate::context::page_text(&text, args, capacity, MAX_FILE)?
+                } else { crate::context::read_page(&actual, args, capacity, MAX_FILE)? };
                 self.read_bytes.fetch_add(text.len() as u64, Ordering::Relaxed);
                 text
             }
@@ -615,6 +617,9 @@ fn worker(root: PathBuf, gate: Arc<AtomicBool>, rx: mpsc::Receiver<Command>, vie
                     Ok(Event::ToolFinished { detail, .. }) => tail_log(&mut run.log, &format!("\n{detail}\n")),
                     Ok(Event::Tokens(n)) => run.tokens = run.tokens.saturating_add(n),
                     Ok(Event::CompletionTokens(n)) => { run.exact = run.exact.saturating_add(n); run.reported = true; }
+                    Ok(Event::Context { used, capacity, estimated, compactions }) => {
+                        tail_log(&mut run.log, &format!("\nContext: {}{used}/{capacity} tokens; {compactions} compactions\n", if estimated { "~" } else { "" }));
+                    }
                     Ok(Event::Approval { reply, .. }) => { let _ = reply.send(false); }
                     Ok(Event::Done(result)) => { done = Some(result); break; }
                     Ok(_) => {}

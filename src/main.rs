@@ -15,6 +15,8 @@ mod semantic;
 mod history;
 mod sandbox;
 mod profile;
+mod context;
+mod agent_memory;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
