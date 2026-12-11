@@ -78,6 +78,10 @@ struct Message {
 struct ToolCard {
     id: u64, title: String, name: String, draft: bool, live_output: String,
     output: Option<String>, success: bool, review: Option<String>, output_meter: StreamMeter,
+    // Preserve structured streamed arguments when the card replaces them with
+    // a short display description. Large source previews already retain content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arguments: Option<String>,
     #[serde(skip)]
     screenshot: Option<egui::TextureHandle>,
 }
@@ -128,6 +132,26 @@ pub(crate) struct Session {
     created: u64, updated: u64, draft: String, run: RunHistory,
 }
 impl Session {
+    fn debug_export(&self) -> Result<String, serde_json::Error> {
+        #[derive(Serialize)]
+        struct Export<'a> {
+            format: &'static str,
+            version: u32,
+            application_version: &'static str,
+            os: &'static str,
+            architecture: &'static str,
+            conversation: &'a Session,
+        }
+        serde_json::to_string_pretty(&Export {
+            format: "agenthera-chat-debug",
+            version: 1,
+            application_version: env!("CARGO_PKG_VERSION"),
+            os: std::env::consts::OS,
+            architecture: std::env::consts::ARCH,
+            conversation: self,
+        })
+    }
+
     // Persisted activities have process-local IDs. Never resume or match an
     // old incomplete call after restart; only its display state is restored.
     fn recover(&mut self) -> bool {
@@ -174,7 +198,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter,
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
-                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), screenshot: None }),
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot: None }),
             });
         }
     }
@@ -193,6 +217,10 @@ impl Session {
                 && serde_json::from_str::<serde_json::Value>(&message.text).ok()
                     .zip(serde_json::from_str::<serde_json::Value>(&detail).ok())
                     .is_some_and(|(streamed, validated)| streamed == validated);
+            if tool.draft && !keep_preview && tool.name != "write_file" && message.text != detail
+                && !message.text.is_empty() {
+                tool.arguments = Some(std::mem::take(&mut message.text));
+            }
             tool.draft = false;
             tool.title = title;
             if !keep_preview { message.text = detail; }
@@ -201,7 +229,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
-                    output: None, success: false, review: None, output_meter: StreamMeter::default(), screenshot: None }),
+                    output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot: None }),
             });
         }
     }
@@ -422,6 +450,16 @@ impl Agenthera {
         chat.run = RunHistory { activities: self.activities.clone(), elapsed, tokens: self.tokens,
             status: self.status.clone(), failed: self.failed, running, partial_answer: self.live_answer,
             context_used: self.context_used, context_capacity: self.context_capacity, context_estimated: self.context_estimated, compactions: self.compactions };
+    }
+
+    fn copy_full_chat(&mut self, ctx: &egui::Context, index: usize) {
+        if index == self.selected { self.capture_current(); }
+        if let Some(chat) = self.sessions.get(index) {
+            match chat.debug_export() {
+                Ok(export) => ctx.copy_text(export),
+                Err(error) => self.history_notice = format!("Chat export failed: {error}"),
+            }
+        }
     }
 
     fn restore_current(&mut self) {
@@ -776,9 +814,14 @@ impl Agenthera {
                 if ui.button("Change workspace").clicked() { self.settings_tab = 3; self.settings = true; }
                 section(ui, "CONVERSATIONS");
                 ui.add(egui::TextEdit::singleline(&mut self.history_search).hint_text("Search conversations…").desired_width(f32::INFINITY));
+                if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("Copy full chat"))
+                    .on_hover_text("Copy all recorded messages, reasoning, tool arguments and results, reviews and run diagnostics as JSON. Review for sensitive content before sharing. Screenshot images are not included.").clicked() {
+                    self.copy_full_chat(ui.ctx(), self.selected);
+                }
                 if !self.history_notice.is_empty() { ui.label(RichText::new(&self.history_notice).color(RED).size(11.0)); }
                 egui::ScrollArea::vertical().id_salt("sessions").max_height((ui.ctx().content_rect().height() * 0.46).clamp(180.0, 520.0)).show(ui, |ui| {
                     let mut action = None;
+                    let mut copy_chat = None;
                     let locked = self.busy() || self.rename.is_some() || self.delete.is_some();
                     let mut order: Vec<usize> = (0..self.sessions.len()).rev().collect();
                     order.sort_by_key(|&i| (!self.sessions[i].pinned, std::cmp::Reverse(self.sessions[i].updated)));
@@ -802,11 +845,8 @@ impl Agenthera {
                                     if ui.button("Duplicate").clicked() {
                                         action = Some(ConversationAction::Duplicate(i)); ui.close();
                                     }
-                                    if ui.button("Copy transcript").clicked() {
-                                        let transcript = session.messages.iter().map(|m| format!("{}: {}",
-                                            match m.role.as_str() { "user" => "You", "assistant" | "progress" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", "subagent" => "Subagent", _ => "Error" },
-                                            m.text)).collect::<Vec<_>>().join("\n\n");
-                                        ui.ctx().copy_text(transcript);
+                                    if ui.button("Copy full chat").on_hover_text("Complete recorded debugging data as JSON; review sensitive content before sharing.").clicked() {
+                                        copy_chat = Some(i);
                                         ui.close();
                                     }
                                     ui.separator();
@@ -817,6 +857,7 @@ impl Agenthera {
                             });
                         });
                     }
+                    if let Some(index) = copy_chat { self.copy_full_chat(ui.ctx(), index); }
                     if let Some(action) = action { self.conversation_action(action); }
                 });
                 section(ui, "AGENT TOOLS");
@@ -2026,6 +2067,48 @@ mod activity_tests {
         assert_eq!(loaded.messages[2].text, "a.rs\n\nfn main() {}");
         assert_eq!(loaded.messages[2].meter.label(false), chat.messages[2].meter.label(false));
         assert_eq!(loaded.messages[2].tool.as_ref().unwrap().output.as_deref(), Some("Wrote file"));
+    }
+
+    #[test]
+    fn complete_debug_export_contains_hidden_activities_and_run_state() {
+        let mut chat = session();
+        chat.messages.push(Message::new("user", "Debug the project".into()));
+        chat.messages.push(Message::new("reasoning", "Inspect relevant source".into()));
+        chat.tool_draft(1, "read_file", r#"{"path":"src/a.rs","start_line":3,"end_line":8}"#, Instant::now());
+        chat.start_tool(1, "Read src/a.rs".into(), "src/a.rs".into());
+        let tool = chat.active_tool(1).unwrap();
+        tool.review = Some("Approved read".into());
+        tool.live_output = "partial output".into();
+        tool.output = Some("source revision and anchors".into());
+        tool.success = false;
+        chat.start_subagent(2, "Review".into(), "Assess command".into());
+        chat.subagent_delta(2, true, "Review reasoning", Instant::now());
+        chat.subagent_delta(2, false, "Review response", Instant::now());
+        chat.finish_subagent(2, SubagentResult {
+            detail: "Denied".into(), success: false, elapsed: Duration::from_secs(1),
+            tokens: Some(123), completion_tokens: Some(45),
+        });
+        chat.messages.push(Message::new("error", "Task failed".into()));
+        chat.run.tokens = 456;
+        chat.run.compactions = 2;
+        chat.run.activities.push("Runtime diagnostic".into());
+        let export: serde_json::Value = serde_json::from_str(&chat.debug_export().unwrap()).unwrap();
+        let messages = export["conversation"]["messages"].as_array().unwrap();
+        assert_eq!(export["format"], "agenthera-chat-debug");
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[1]["text"], "Inspect relevant source");
+        assert!(messages[2]["tool"]["arguments"].as_str().unwrap().contains("\"start_line\":3"));
+        assert_eq!(messages[2]["tool"]["review"], "Approved read");
+        assert_eq!(messages[2]["tool"]["live_output"], "partial output");
+        assert_eq!(messages[2]["tool"]["output"], "source revision and anchors");
+        assert!(messages[2]["tool"].get("screenshot").is_none());
+        assert_eq!(messages[3]["subagent"]["reasoning"], "Review reasoning");
+        assert_eq!(messages[3]["subagent"]["response"], "Review response");
+        assert_eq!(messages[3]["subagent"]["result"]["tokens"], 123);
+        assert_eq!(messages[4]["text"], "Task failed");
+        assert_eq!(export["conversation"]["run"]["tokens"], 456);
+        assert_eq!(export["conversation"]["run"]["compactions"], 2);
+        assert_eq!(export["conversation"]["run"]["activities"][0], "Runtime diagnostic");
     }
 
     #[test]

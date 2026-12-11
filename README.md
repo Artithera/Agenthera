@@ -41,7 +41,7 @@ Agenthera is in active development. The current implementation includes interact
 | Auto Review | Independent LLM subagent, local risk assessment, configurable automatic approval and manual confirmation |
 | Chat | Responsive centered layout, Markdown messages, live formatted composer, native clipboard |
 | Activities | Expandable cards with live line counts, numbered source, token counts, streaming speed and tool results |
-| Conversations | Persistent local chat history, saved drafts, title search, create, rename, pin, duplicate, copy transcript and delete |
+| Conversations | Persistent local chat history, saved drafts, title search, create, rename, pin, duplicate, copy full chat diagnostics and delete |
 | Observability | Inline activity cards, expandable workspace directory tree, run logs, runtime logs, elapsed time and reported token usage |
 | Configuration | Sampling parameters, model load settings, workspace, additional system instructions and saved preferences |
 
@@ -531,6 +531,8 @@ Use **Save settings** to retain model paths, sampling parameters, workspace and 
 The generated managed runtime key is excluded from saved preferences.
 
 ### Persistent conversation history
+
+Use **Copy full chat** in the conversation sidebar or right click a conversation and choose **Copy full chat** to copy the complete recorded session as structured JSON for debugging. This includes collapsed messages, reasoning, tool arguments and recorded outputs, errors, review details, subagent results, token metrics, context compactions and the latest recorded run activity log. The selected chat can be copied while running. The export does not include screenshot pixels or separate runtime logs, and cannot restore previously truncated or unrecorded output. Inspect it for sensitive source code, paths and conversation content before sharing.
 
 Conversations are stored locally in the application's data directory beside settings, under `conversations/`. Each conversation has its own JSON snapshot, with a versioned `index.json` recording order and selection. No model key is stored in conversation history.
 
