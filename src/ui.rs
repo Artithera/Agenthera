@@ -187,9 +187,15 @@ impl Session {
         }
         if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none())) {
             let tool = message.tool.as_mut().unwrap();
+            // Keep the streamed argument order when the validated execution
+            // arguments are equivalent; canonical JSON may sort object keys.
+            let keep_preview = matches!(tool.name.as_str(), "edit_file" | "apply_patch")
+                && serde_json::from_str::<serde_json::Value>(&message.text).ok()
+                    .zip(serde_json::from_str::<serde_json::Value>(&detail).ok())
+                    .is_some_and(|(streamed, validated)| streamed == validated);
             tool.draft = false;
             tool.title = title;
-            message.text = detail;
+            if !keep_preview { message.text = detail; }
             message.expanded = true;
         } else {
             self.push_activity(Message {
@@ -2026,6 +2032,18 @@ mod activity_tests {
         assert_eq!(preview.fragments.len(), 2);
         assert_eq!(preview.fragments[1].new.as_deref(), Some("C:\\path\\file"));
         assert!(preview.fragments[1].new_complete);
+    }
+
+    #[test]
+    fn patch_start_preserves_streamed_field_order() {
+        let mut chat = session();
+        let raw = r#"{"path":"a.rs","edits":[{"old_text":"old","new_text":"new"}]}"#;
+        chat.tool_draft(8, "apply_patch", raw, Instant::now());
+        let validated = serde_json::from_str::<serde_json::Value>(raw).unwrap().to_string();
+        chat.start_tool(8, "Patch a.rs".into(), validated);
+        assert_eq!(chat.messages[0].text, raw);
+        assert!(!chat.messages[0].tool.as_ref().unwrap().draft);
+        assert!(!partial_edit_preview(&chat.messages[0].text).unwrap().fragments[0].new_first);
     }
 
     #[test]
