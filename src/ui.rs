@@ -171,6 +171,8 @@ pub struct Agenthera {
     config: Config,
     runtime: Runtime,
     runtime_settings: runtime::Settings,
+    semantic: crate::semantic::Engine,
+    inference_gate: Arc<AtomicBool>,
     models: Vec<String>,
     settings_tab: usize,
     settings_notice: String,
@@ -256,9 +258,11 @@ impl Agenthera {
             Ok(prefs) => (prefs, String::new()),
             Err(e) => (runtime::Preferences::default(), e),
         };
+        let inference_gate = Arc::new(AtomicBool::new(false));
         let mut app = Self {
             config: prefs.agent,
             runtime_settings: prefs.runtime,
+            semantic: crate::semantic::Engine::new(inference_gate.clone()), inference_gate,
             runtime: Runtime::default(),
             models: Vec::new(), settings_tab: 0, settings_notice: notice,
             sessions: vec![session()], selected: 0, rename: None, delete: None, draft: String::new(),
@@ -298,6 +302,7 @@ impl Agenthera {
 
     fn refresh_files(&mut self) {
         self.files.refresh(Path::new(&self.config.workspace));
+        self.semantic.open(Path::new(&self.config.workspace));
     }
 
     fn start(&mut self) {
@@ -313,6 +318,10 @@ impl Agenthera {
             config.endpoint = connection.endpoint.clone();
             config.model = connection.model.clone();
             config.api_key = Some(connection.key.clone());
+        }
+        if self.inference_gate.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            self.status = "Semantic Engine is using the model; stop its task or retry when idle.".into();
+            return;
         }
         let text = std::mem::take(&mut self.draft);
         let session = &mut self.sessions[self.selected];
@@ -341,6 +350,7 @@ impl Agenthera {
     fn finish(&mut self, result: Result<String, String>) {
         self.elapsed = self.started.take().map(|t| t.elapsed()).unwrap_or_default();
         self.rx = None;
+        self.inference_gate.store(false, Ordering::Release);
         self.approval = None;
         let chat = &mut self.sessions[self.selected];
         match result {
@@ -382,6 +392,7 @@ impl Agenthera {
                 }
                 Event::WorkspaceChanged(path) => self.files.tool_changed(path.as_deref()),
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
+                Event::CompletionTokens(_) => {},
                 Event::RoundStarted => {
                     self.live_answer = None;
                     self.live_reasoning = None;
@@ -647,6 +658,7 @@ impl Agenthera {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.right_tab, 0, "Files");
                     ui.selectable_value(&mut self.right_tab, 1, "Logs");
+                    ui.selectable_value(&mut self.right_tab, 2, "Semantic");
                 });
                 ui.separator();
                 if self.right_tab == 0 {
@@ -654,8 +666,13 @@ impl Agenthera {
                     egui::ScrollArea::both().id_salt("workspace_tree").auto_shrink([false, false]).show(ui, |ui| {
                         self.files.show(ui);
                     });
+                    if let Some((path, directory)) = self.files.take_semantic_selection() {
+                        self.semantic.edit_scope(&path, directory);
+                        self.right_tab = 2;
+                    }
                     return;
                 }
+                if self.right_tab == 2 { self.semantic.show(ui); return; }
                 let elapsed = self.started.map(|t| t.elapsed()).unwrap_or(self.elapsed).as_secs();
                 card().show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -874,7 +891,7 @@ impl Agenthera {
 
     fn settings(&mut self, ctx: &egui::Context) {
         let mut open = self.settings;
-        let busy = self.busy();
+        let busy = self.busy() || self.inference_gate.load(Ordering::Acquire);
         let active = self.runtime.active();
         egui::Window::new("Settings").open(&mut open).collapsible(false)
             .default_width(620.0).default_height(540.0).show(ctx, |ui| {
@@ -1426,7 +1443,14 @@ impl eframe::App for Agenthera {
         self.drain();
         self.runtime.poll();
         self.files.poll();
-        let interval = if self.busy() { 33 } else if self.runtime.active() && self.runtime.connection.is_none() { 100 } else { 250 };
+        let mut connection = self.config.clone();
+        let ready = if connection.managed {
+            if let Some(c) = &self.runtime.connection {
+                connection.endpoint = c.endpoint.clone(); connection.model = c.model.clone(); connection.api_key = Some(c.key.clone()); true
+            } else { false }
+        } else { !connection.endpoint.is_empty() && !connection.model.is_empty() };
+        self.semantic.poll(ready.then_some(connection));
+        let interval = if self.busy() || self.semantic.active() { 33 } else if self.runtime.active() && self.runtime.connection.is_none() { 100 } else { 250 };
         ctx.request_repaint_after(Duration::from_millis(interval));
     }
 
@@ -1439,6 +1463,7 @@ impl eframe::App for Agenthera {
         if self.settings { self.settings(&ctx); }
         self.approval(&ctx);
         self.conversation_dialogs(&ctx);
+        self.semantic.editor(&ctx);
     }
 }
 

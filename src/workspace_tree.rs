@@ -20,6 +20,7 @@ pub struct WorkspaceTree {
     changes: Option<mpsc::Receiver<notify::Result<notify::Event>>>,
     overflow: Arc<AtomicBool>,
     watch_error: Option<String>,
+    semantic_selection: Option<(PathBuf, bool)>,
 }
 
 fn entries(path: &Path) -> Result<Arc<Vec<Entry>>, String> {
@@ -53,6 +54,7 @@ impl WorkspaceTree {
         self.watcher = None;
         self.changes = None;
         self.expand.clear();
+        self.semantic_selection = None;
         self.watch_error = None;
         self.root = next;
         let Some(root) = &self.root else { return; };
@@ -123,6 +125,8 @@ impl WorkspaceTree {
         }
     }
 
+    pub fn take_semantic_selection(&mut self) -> Option<(PathBuf, bool)> { self.semantic_selection.take() }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let Some(root) = self.root.clone() else {
             ui.label(self.error.as_deref().unwrap_or("No workspace selected."));
@@ -135,7 +139,7 @@ impl WorkspaceTree {
 
     fn directory(&mut self, ui: &mut egui::Ui, root: &Path, path: &Path, label: &str, open: bool) {
         let reveal = self.expand.remove(path);
-        egui::CollapsingHeader::new(label).id_salt(path).default_open(open).open(reveal.then_some(true)).show(ui, |ui| {
+        let response = egui::CollapsingHeader::new(label).id_salt(path).default_open(open).open(reveal.then_some(true)).show(ui, |ui| {
             // Load only expanded directories. Canonical validation prevents traversal
             // of a path that has been replaced by an external symlink since refresh.
             let children = self.children.entry(path.to_path_buf()).or_insert_with(|| {
@@ -155,6 +159,9 @@ impl WorkspaceTree {
                             let label = if entry.link { format!("{} [link]", entry.name) } else { entry.name.clone() };
                             let response = ui.label(label).on_hover_text(relative.display().to_string());
                             response.context_menu(|ui| {
+                                if !entry.link && ui.button("Semantic rules…").clicked() {
+                                    self.semantic_selection = Some((relative.to_path_buf(), false)); ui.close();
+                                }
                                 if ui.button("Copy relative path").clicked() {
                                     ui.ctx().copy_text(relative.to_string_lossy().into_owned()); ui.close();
                                 }
@@ -166,6 +173,13 @@ impl WorkspaceTree {
                     }
                 }
                 Err(e) => { ui.weak(e); }
+            }
+        });
+        response.header_response.context_menu(|ui| {
+            if ui.button("Semantic rules…").clicked() {
+                let relative = path.strip_prefix(root).unwrap_or(path);
+                self.semantic_selection = Some((if relative.as_os_str().is_empty() { PathBuf::from(".") } else { relative.to_path_buf() }, true));
+                ui.close();
             }
         });
     }

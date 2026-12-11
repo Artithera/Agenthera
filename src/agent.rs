@@ -40,6 +40,8 @@ pub struct Config {
     pub command_timeout_secs: u64,
     pub instructions: String,
     pub review: review::Settings,
+    #[serde(skip)]
+    pub(crate) semantic: Option<Arc<crate::semantic::Scope>>,
 }
 
 impl Default for Config {
@@ -51,7 +53,7 @@ impl Default for Config {
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05,
             max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, timeout_secs: 300, command_timeout_secs: 300,
-            instructions: String::new(), review: review::Settings::default(),
+            instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
 }
@@ -70,6 +72,7 @@ pub enum Event {
     SubagentDelta { id: u64, reasoning: bool, text: String, at: Instant },
     SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64>, completion_tokens: Option<u64> },
     Tokens(u64),
+    CompletionTokens(u64),
     WorkspaceChanged(Option<PathBuf>),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
     Done(Result<String, String>),
@@ -168,7 +171,14 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
     let objective = history.iter().rev().find(|m| m["role"] == "user")
         .and_then(|m| m["content"].as_str()).unwrap_or("").to_owned();
     messages.extend(history);
-    let definitions = tools();
+    let mut definitions = tools();
+    if let Some(scope) = &config.semantic {
+        definitions.retain(|t| match t["function"]["name"].as_str() {
+            Some("read_file" | "list_files") => true,
+            Some("write_file") => scope.can_propose(),
+            _ => false,
+        });
+    }
 
     let max_rounds = config.max_rounds.clamp(1, 128);
     let configured_budget = output_budget(config.max_tokens);
@@ -207,6 +217,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cance
         })?;
         check_cancel(cancel)?;
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
+        if let Some(n) = completion.completion_tokens { let _ = tx.send(Event::CompletionTokens(n)); }
         if completion.length_limited {
             let _ = tx.send(Event::RoundTools);
             for id in tool_ids.into_iter().filter(|id| *id != 0) {
@@ -575,6 +586,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
     -> Result<String, String>
 {
     check_cancel(cancel)?;
+    if let Some(scope) = &config.semantic { return scope.tool(name, args, tx, cancel, activity_id); }
     let review_settings = config.review;
     match name {
         "list_files" => {
@@ -731,7 +743,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
 
 // Stage a complete replacement in the same directory. A failed write must not
 // truncate the existing source file; replacing also avoids modifying hard links.
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target.parent().ok_or("Missing target parent")?;
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;

@@ -11,6 +11,7 @@ mod stream;
 mod ui;
 mod composer;
 mod workspace_tree;
+mod semantic;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
