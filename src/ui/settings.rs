@@ -4,27 +4,104 @@
 use super::*;
 use egui::{pos2, vec2, Rect, Ui, UiBuilder};
 
-const PAGES: [(&str, &str); 7] = [
-    ("Models", "Choose a provider and configure your model."),
-    ("Inference", "Configure hardware, context and sampling."),
-    ("Agent", "Manage tool use, instructions and permissions."),
-    (
-        "Workspace",
-        "Choose where Agenthera works and stores project memory.",
-    ),
-    (
-        "Runtime logs",
-        "Inspect output from the local model server.",
-    ),
-    ("Profile", "Personalize your conversations."),
-    ("About", "Version, attribution and licensing."),
+const PAGES: [(&str, &str, &str); 8] = [
+    ("Models", "Choose a provider and manage your model library.", "gguf vision projector server endpoint api key llama executable scan"),
+    ("Inference", "Tune hardware, context and sampling.", "temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens"),
+    ("Agent", "Set tool limits, instructions and permissions.", "approval auto review command isolation sandbox trust timeout parallel rounds batch"),
+    ("Workspace", "Choose a project folder and manage persistent memory.", "directory files refresh objectives"),
+    ("Runtime logs", "Inspect output from the local model server.", "diagnostics errors console filter"),
+    ("Profile", "Manage your local profile picture.", "avatar image import"),
+    ("About", "Version, attribution and licensing.", "copyright source github agpl"),
+    ("Appearance", "Personalize the conversation and composer.", "chat width font size spacing avatars scroll follow enter shortcut keyboard send"),
 ];
 
+fn page_matches(index: usize, query: &str) -> bool {
+    let (name, description, keywords) = PAGES[index];
+    query.split_whitespace().all(|word| {
+        keywords.contains(word) || name.to_lowercase().contains(word) || description.to_lowercase().contains(word)
+    })
+}
+
+fn navigation(nav: &mut Ui, tab: &mut usize, search: &mut String) {
+    nav.horizontal(|ui| {
+        ui.add_space(4.);
+        crate::profile::bot(ui, 30.);
+        ui.label(title("Settings", 21.));
+    });
+    nav.add_space(7.);
+    nav.horizontal(|ui| {
+        let width = ui.available_width() - if search.is_empty() { 0. } else { 36. };
+        ui.add(
+            egui::TextEdit::singleline(search)
+                .desired_width(width - 20.)
+                .margin(egui::Margin::symmetric(9, 8))
+                .hint_text("Find settings…"),
+        );
+        if !search.is_empty() && ui.button("×").on_hover_text("Clear search").clicked() {
+            search.clear();
+        }
+    });
+    let query = search.trim().to_lowercase();
+    nav.spacing_mut().item_spacing.y = 4.;
+    egui::ScrollArea::vertical().id_salt("settings_nav").show(nav, |nav| {
+        let mut found = false;
+        for (heading, items) in [("ENGINE", &[0, 1, 2, 3][..]), ("PERSONAL", &[7, 5][..]), ("SYSTEM", &[4, 6][..])] {
+            let mut first = true;
+            for &index in items {
+                if !page_matches(index, &query) {
+                    continue;
+                }
+                if first {
+                    nav.add_space(11.);
+                    nav.label(RichText::new(format!("   {heading}")).color(MUTED).size(10.5).strong());
+                    first = false;
+                }
+                found = true;
+                let name = PAGES[index].0;
+                let (rect, response) = nav.allocate_exact_size(vec2(nav.available_width(), 38.), egui::Sense::click());
+                if response.clicked() {
+                    *tab = index;
+                }
+                let selected = *tab == index;
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name));
+                let hover = response.hovered() || response.has_focus();
+                let tint = if selected {
+                    Color32::from_rgb(205, 191, 255)
+                } else if hover {
+                    TEXT
+                } else {
+                    Color32::from_rgb(182, 186, 201)
+                };
+                if selected || hover {
+                    nav.painter().rect_filled(rect, 8, if selected { Color32::from_rgb(54, 44, 86) } else { BORDER });
+                }
+                if selected {
+                    nav.painter().rect_filled(
+                        Rect::from_center_size(rect.left_center() + vec2(2., 0.), vec2(3., 18.)),
+                        2,
+                        PURPLE,
+                    );
+                }
+                nav_icon(nav, index, rect.left_center() + vec2(23., 0.), tint);
+                nav.painter().text(
+                    rect.left_center() + vec2(44., 0.),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    FontId::proportional(14.5),
+                    tint,
+                );
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+        }
+        if !found {
+            nav.add_space(14.);
+            muted(nav, "No matching sections");
+        }
+    });
+}
+
 fn title(s: &str, size: f32) -> RichText {
-    RichText::new(s)
-        .family(crate::composer::bold_family())
-        .size(size)
-        .color(TEXT)
+    RichText::new(s).family(crate::composer::bold_family()).size(size).color(TEXT)
 }
 
 #[derive(Clone, Copy)]
@@ -35,13 +112,7 @@ enum Picker {
     Image,
 }
 
-fn path_row(
-    ui: &mut Ui,
-    frame: &eframe::Frame,
-    label: &str,
-    path: &mut String,
-    kind: Picker,
-) -> bool {
+fn path_row(ui: &mut Ui, frame: &eframe::Frame, label: &str, path: &mut String, kind: Picker) -> bool {
     ui.label(title(label, 14.0));
     ui.horizontal(|ui| {
         let placeholder = match kind {
@@ -53,15 +124,10 @@ fn path_row(
         let width = (ui.available_width() - 100.0).max(80.0);
         ui.add_sized(
             [width, 34.0],
-            egui::TextEdit::singleline(path)
-                .margin(egui::Margin::symmetric(10, 8))
-                .hint_text(placeholder),
+            egui::TextEdit::singleline(path).margin(egui::Margin::symmetric(10, 8)).hint_text(placeholder),
         )
         .on_hover_text(path.as_str());
-        if !ui
-            .add_sized([90.0, 34.0], egui::Button::new("Browse…").fill(BORDER))
-            .clicked()
-        {
+        if !ui.add_sized([90.0, 34.0], egui::Button::new("Browse…").fill(BORDER)).clicked() {
             return false;
         }
         let mut dialog = rfd::FileDialog::new().set_parent(frame).set_title(label);
@@ -71,14 +137,10 @@ fn path_row(
         }
         let picked = match kind {
             Picker::Folder => dialog.pick_folder(),
-            Picker::Server if cfg!(windows) => {
-                dialog.add_filter("Executable", &["exe"]).pick_file()
-            }
+            Picker::Server if cfg!(windows) => dialog.add_filter("Executable", &["exe"]).pick_file(),
             Picker::Server => dialog.pick_file(),
             Picker::Gguf => dialog.add_filter("GGUF", &["gguf"]).pick_file(),
-            Picker::Image => dialog
-                .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
-                .pick_file(),
+            Picker::Image => dialog.add_filter("Image", &["png", "jpg", "jpeg", "webp"]).pick_file(),
         };
         if let Some(selected) = picked {
             *path = selected.display().to_string();
@@ -91,19 +153,14 @@ fn path_row(
 }
 
 fn group(ui: &mut Ui, heading: &str, body: impl FnOnce(&mut Ui)) {
-    Frame::default()
-        .fill(CARD)
-        .corner_radius(12)
-        .stroke(Stroke::new(1.0, BORDER))
-        .inner_margin(18)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if !heading.is_empty() {
-                ui.label(title(heading, 16.0));
-                ui.add_space(3.0);
-            }
-            body(ui);
-        });
+    Frame::default().fill(CARD).corner_radius(12).stroke(Stroke::new(1.0, BORDER)).inner_margin(18).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if !heading.is_empty() {
+            ui.label(title(heading, 16.0));
+            ui.separator();
+        }
+        body(ui);
+    });
     ui.add_space(5.0);
 }
 
@@ -114,12 +171,7 @@ fn nav_icon(ui: &Ui, i: usize, center: egui::Pos2, color: Color32) {
         p.line_segment([center + vec2(a, b), center + vec2(c, d)], stroke);
     };
     let rect = |w, h| {
-        p.rect_stroke(
-            Rect::from_center_size(center, vec2(w, h)),
-            3,
-            stroke,
-            egui::StrokeKind::Middle,
-        );
+        p.rect_stroke(Rect::from_center_size(center, vec2(w, h)), 3, stroke, egui::StrokeKind::Middle);
     };
     match i {
         0 => {
@@ -163,6 +215,11 @@ fn nav_icon(ui: &Ui, i: usize, center: egui::Pos2, color: Color32) {
             line(0., 2., 6., 4.);
             line(6., 4., 7., 8.);
         }
+        7 => {
+            rect(18., 13.);
+            line(0., 7., 0., 10.);
+            line(-4., 10., 4., 10.);
+        }
         _ => {
             p.circle_stroke(center, 8., stroke);
             line(0., -1., 0., 4.);
@@ -171,18 +228,99 @@ fn nav_icon(ui: &Ui, i: usize, center: egui::Pos2, color: Color32) {
     }
 }
 
+fn appearance(ui: &mut Ui, chat: &mut runtime::ChatSettings, profile: &crate::profile::Profile) {
+    group(ui, "Live preview", |ui| {
+        Frame::default().fill(BG).inner_margin(14).corner_radius(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let size = f32::from(chat.text_size);
+            ui.set_min_height(137.);
+            let width = ui.available_width() * f32::from(chat.width) / 1440.;
+            centered(ui, width.max(260.), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if chat.avatars {
+                        profile.show(ui, 28.);
+                    }
+                    Frame::default().fill(Color32::from_rgb(53, 43, 84)).inner_margin(10).corner_radius(10).show(
+                        ui,
+                        |ui| {
+                            ui.label(RichText::new("Where do I start?").size(size));
+                        },
+                    );
+                });
+                ui.add_space(f32::from(chat.spacing));
+                ui.horizontal_top(|ui| {
+                    if chat.avatars {
+                        crate::profile::bot(ui, 28.);
+                    }
+                    card().inner_margin(10).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Agenthera").color(PURPLE).strong());
+                            ui.label(RichText::new("Start in src/main.rs.").size(size));
+                        });
+                    });
+                });
+            });
+        });
+    });
+    group(ui, "Conversation", |ui| {
+        egui::Grid::new("chat_layout").spacing(vec2(18., 8.)).show(ui, |ui| {
+            ui.label("Text size");
+            ui.add(egui::Slider::new(&mut chat.text_size, 12..=22).suffix(" pt"));
+            ui.end_row();
+            ui.label("Maximum width");
+            ui.add(egui::Slider::new(&mut chat.width, 560..=1440).suffix(" pt"));
+            ui.end_row();
+            ui.label("Message spacing");
+            ui.add(egui::Slider::new(&mut chat.spacing, 2..=24).suffix(" pt"));
+            ui.end_row();
+        });
+        ui.checkbox(&mut chat.avatars, "Show profile pictures");
+        ui.checkbox(&mut chat.follow, "Follow new messages while at the bottom");
+    });
+    group(ui, "Composer", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Send with");
+            ui.selectable_value(&mut chat.ctrl_enter, false, "Enter");
+            ui.selectable_value(&mut chat.ctrl_enter, true, "Ctrl + Enter");
+        });
+        muted(
+            ui,
+            if chat.ctrl_enter {
+                "Press Enter to start a new line."
+            } else {
+                "Press Shift + Enter to start a new line."
+            },
+        );
+    });
+    if ui.button("Restore appearance and composer defaults").clicked() {
+        *chat = runtime::ChatSettings::default();
+    }
+}
+
+fn sampling_presets(ui: &mut Ui, config: &mut Config) {
+    ui.horizontal_wrapped(|ui| {
+        for (name, temperature, top_p) in [("Focused", 0.1, 0.9), ("Balanced", 0.2, 0.95), ("Creative", 0.8, 1.0)] {
+            let selected = config.temperature == temperature && config.top_p == top_p;
+            if ui
+                .selectable_label(selected, name)
+                .on_hover_text(format!("Temperature {temperature} · Top P {top_p}"))
+                .clicked()
+            {
+                config.temperature = temperature;
+                config.top_p = top_p;
+            }
+        }
+    });
+    muted(ui, "Presets adjust temperature and Top P only.");
+}
+
 impl Agenthera {
     pub(super) fn settings(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let busy = self.busy() || self.inference_gate.load(Ordering::Acquire);
-        let size = (ctx.content_rect().size() - vec2(56., 48.)).min(vec2(1010., 754.));
+        let size = (ctx.content_rect().size() - vec2(56., 48.)).min(vec2(1060., 790.));
         let modal = egui::Modal::new(egui::Id::unique("settings_page"))
             .backdrop_color(Color32::from_black_alpha(170))
-            .frame(
-                Frame::default()
-                    .fill(SIDE)
-                    .corner_radius(18)
-                    .stroke(Stroke::new(1., BORDER)),
-            )
+            .frame(Frame::default().fill(SIDE).corner_radius(18).stroke(Stroke::new(1., BORDER)))
             .show(ctx, |ui| {
                 ui.set_min_size(size);
                 ui.set_max_size(size);
@@ -191,77 +329,26 @@ impl Agenthera {
                 ui.spacing_mut().slider_width = 220.;
                 ui.visuals_mut().extreme_bg_color = BG;
                 ui.visuals_mut().widgets.inactive.corner_radius = 7.into();
+                ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(65, 67, 82);
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_rgb(40, 42, 52);
+                ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 54, 70);
+                ui.visuals_mut().slider_trailing_fill = true;
+                ui.spacing_mut().slider_rail_height = 5.;
+                ui.visuals_mut().selection.bg_fill = Color32::from_rgb(105, 79, 197);
                 let area = Rect::from_min_size(ui.min_rect().min, size);
-                let split = area.left() + 206.;
+                let split = area.left() + if size.x < 900. { 190. } else { 218. };
                 let side = Rect::from_min_max(area.min, pos2(split, area.bottom()));
                 ui.painter().rect_filled(
                     side,
-                    egui::CornerRadius {
-                        nw: 18,
-                        sw: 18,
-                        ne: 0,
-                        se: 0,
-                    },
+                    egui::CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 },
                     Color32::from_rgb(24, 25, 32),
                 );
-                ui.painter()
-                    .vline(split, area.y_range(), Stroke::new(1., BORDER));
-                let mut nav = ui.new_child(UiBuilder::new().max_rect(side.shrink2(vec2(14., 24.))));
-                nav.horizontal(|ui| {
-                    ui.add_space(6.);
-                    ui.label(title("Settings", 23.));
-                });
-                nav.add_space(14.);
-                for (i, (name, _)) in PAGES.iter().enumerate() {
-                    if i == 4 {
-                        nav.add_space(4.);
-                        nav.separator();
-                        nav.add_space(4.);
-                    }
-                    let (rect, resp) = nav.allocate_exact_size(
-                        vec2(nav.available_width(), 40.),
-                        egui::Sense::click(),
-                    );
-                    if resp.clicked() {
-                        self.settings_tab = i;
-                    }
-                    let selected = self.settings_tab == i;
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::Role::Tab,
-                            true,
-                            selected,
-                            *name,
-                        )
-                    });
-                    if selected || resp.hovered() {
-                        nav.painter().rect_filled(
-                            rect,
-                            8,
-                            if selected {
-                                Color32::from_rgb(56, 45, 89)
-                            } else {
-                                BORDER
-                            },
-                        );
-                    }
-                    let color = if selected {
-                        Color32::from_rgb(202, 186, 255)
-                    } else if resp.hovered() {
-                        TEXT
-                    } else {
-                        Color32::from_rgb(178, 182, 199)
-                    };
-                    nav_icon(&nav, i, rect.left_center() + vec2(22., 0.), color);
-                    nav.painter().text(
-                        rect.left_center() + vec2(44., 0.),
-                        egui::Align2::LEFT_CENTER,
-                        *name,
-                        FontId::proportional(15.),
-                        color,
-                    );
-                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                }
+                ui.painter().vline(split, area.y_range(), Stroke::new(1., BORDER));
+                let nav_rect = side.shrink2(vec2(14., 20.));
+                let mut nav = ui.new_child(
+                    UiBuilder::new().max_rect(Rect::from_min_max(nav_rect.min, nav_rect.max - vec2(0., 28.))),
+                );
+                navigation(&mut nav, &mut self.settings_tab, &mut self.settings_search);
                 nav.painter().text(
                     side.left_bottom() + vec2(24., -26.),
                     egui::Align2::LEFT_CENTER,
@@ -271,13 +358,16 @@ impl Agenthera {
                 );
                 let left = split + 28.;
                 let right = area.right() - 28.;
-                let (name, description) = PAGES[self.settings_tab];
-                let mut head = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
-                    pos2(left, area.top() + 22.),
-                    pos2(right, area.top() + 86.),
-                )));
+                let (name, description, _) = PAGES[self.settings_tab];
+                let mut head = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(Rect::from_min_max(pos2(left, area.top() + 22.), pos2(right, area.top() + 86.))),
+                );
                 head.horizontal(|ui| {
-                    ui.label(title(name, 24.));
+                    let (icon, _) = ui.allocate_exact_size(vec2(32., 32.), egui::Sense::hover());
+                    ui.painter().rect_filled(icon, 9, Color32::from_rgb(53, 43, 84));
+                    nav_icon(ui, self.settings_tab, icon.center(), Color32::from_rgb(196, 176, 255));
+                    ui.label(title(name, 23.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add_sized([32., 32.], egui::Button::new(RichText::new("×").size(22.)))
@@ -290,10 +380,10 @@ impl Agenthera {
                 });
                 muted(&mut head, description);
                 let bottom = area.bottom() - 70.;
-                let mut content = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
-                    pos2(left, area.top() + 100.),
-                    pos2(right, bottom - 12.),
-                )));
+                let mut content = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(Rect::from_min_max(pos2(left, area.top() + 100.), pos2(right, bottom - 12.))),
+                );
                 egui::ScrollArea::vertical()
                     .id_salt(("settings_content", self.settings_tab))
                     .auto_shrink([false, false])
@@ -301,27 +391,26 @@ impl Agenthera {
                         ui.set_width(ui.available_width() - 12.);
                         self.settings_content(ui, frame, busy);
                     });
-                ui.painter()
-                    .hline(split..=area.right(), bottom, Stroke::new(1., BORDER));
+                ui.painter().hline(split..=area.right(), bottom, Stroke::new(1., BORDER));
                 let mut foot = ui.new_child(
                     UiBuilder::new()
-                        .max_rect(Rect::from_min_max(
-                            pos2(left, bottom),
-                            pos2(right, area.bottom()),
-                        ))
+                        .max_rect(Rect::from_min_max(pos2(left, bottom), pos2(right, area.bottom())))
                         .layout(Layout::right_to_left(Align::Center)),
                 );
+                if self.settings_notice == "Settings saved."
+                    && ctx.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty())
+                {
+                    self.settings_notice.clear();
+                }
                 if foot
                     .add_enabled(
                         !busy,
-                        egui::Button::new(title("Save settings", 14.))
-                            .fill(BUTTON)
-                            .min_size(vec2(132., 36.)),
+                        egui::Button::new(title("Save settings", 14.)).fill(BUTTON).min_size(vec2(132., 36.)),
                     )
                     .clicked()
                 {
                     self.settings_notice =
-                        match runtime::save_preferences(&self.config, &self.runtime_settings) {
+                        match runtime::save_preferences(&self.config, &self.runtime_settings, self.chat_settings) {
                             Ok(()) => {
                                 self.refresh_files();
                                 "Settings saved.".into()
@@ -336,11 +425,21 @@ impl Agenthera {
                 } else {
                     &self.settings_notice
                 };
-                foot.add(egui::Label::new(RichText::new(notice).color(MUTED).size(12.)).truncate())
+                let color = if notice.starts_with("Unable to save") {
+                    RED
+                } else if notice == "Settings saved." {
+                    GREEN
+                } else {
+                    MUTED
+                };
+                foot.add(egui::Label::new(RichText::new(notice).color(color).size(12.)).truncate())
                     .on_hover_text(notice);
             });
         if modal.should_close() {
             self.settings = false;
+        }
+        if !self.settings {
+            self.settings_search.clear();
         }
     }
 
@@ -351,19 +450,51 @@ impl Agenthera {
                 ui.add_enabled_ui(!active && !busy, |ui| {
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - 8.) * 0.5;
-                        for (managed, label) in
-                            [(true, "Local   ·   llama.cpp"), (false, "External server")]
-                        {
+                        for (managed, label) in [(true, "Local   ·   llama.cpp"), (false, "External server")] {
                             let selected = self.config.managed == managed;
-                            let button = egui::Button::new(title(label, 14.))
-                                .fill(if selected {
-                                    Color32::from_rgb(52, 43, 82)
-                                } else {
-                                    CARD
-                                })
-                                .stroke(Stroke::new(1., if selected { PURPLE } else { BORDER }))
-                                .corner_radius(9);
-                            if ui.add_sized([width, 40.], button).clicked() {
+                            let (rect, response) = ui.allocate_exact_size(vec2(width, 64.), egui::Sense::click());
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, label)
+                            });
+                            let fill = if selected {
+                                Color32::from_rgb(47, 39, 73)
+                            } else if response.hovered() {
+                                BORDER
+                            } else {
+                                CARD
+                            };
+                            ui.painter().rect(
+                                rect,
+                                11,
+                                fill,
+                                Stroke::new(1., if selected { PURPLE } else { BORDER }),
+                                egui::StrokeKind::Inside,
+                            );
+                            let dot = rect.left_center() + vec2(21., 0.);
+                            ui.painter().circle_stroke(
+                                dot,
+                                7.,
+                                Stroke::new(1.5, if selected { PURPLE } else { MUTED }),
+                            );
+                            if selected {
+                                ui.painter().circle_filled(dot, 4., PURPLE);
+                            }
+                            ui.painter().text(
+                                dot + vec2(18., -10.),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(15.),
+                                TEXT,
+                            );
+                            let detail = if managed { "Run a GGUF on this device" } else { "Connect via HTTP" };
+                            ui.painter().text(
+                                dot + vec2(18., 11.),
+                                egui::Align2::LEFT_CENTER,
+                                detail,
+                                FontId::proportional(12.),
+                                Color32::from_rgb(181, 179, 202),
+                            );
+                            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 self.config.managed = managed;
                             }
                         }
@@ -373,16 +504,11 @@ impl Agenthera {
                 if self.config.managed {
                     group(ui, "", |ui| {
                         ui.horizontal(|ui| {
-                            let color = if self.runtime.connection.is_some() {
-                                GREEN
-                            } else {
-                                MUTED
-                            };
+                            let color = if self.runtime.connection.is_some() { GREEN } else { MUTED };
                             if active && self.runtime.connection.is_none() {
                                 ui.spinner();
                             } else {
-                                let (r, _) =
-                                    ui.allocate_exact_size(vec2(12., 12.), egui::Sense::hover());
+                                let (r, _) = ui.allocate_exact_size(vec2(12., 12.), egui::Sense::hover());
                                 ui.painter().circle_filled(r.center(), 4., color);
                             }
                             ui.add_sized(
@@ -392,10 +518,7 @@ impl Agenthera {
                             .on_hover_text(&self.runtime.status);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if active {
-                                    if ui
-                                        .add_enabled(!busy, egui::Button::new("Unload / cancel"))
-                                        .clicked()
-                                    {
+                                    if ui.add_enabled(!busy, egui::Button::new("Unload / cancel")).clicked() {
                                         self.runtime.unload();
                                     }
                                 } else if ui
@@ -413,104 +536,155 @@ impl Agenthera {
                             muted(ui, &c.endpoint);
                         }
                         if active {
-                            muted(
-                                ui,
-                                "Unload the model to change providers, files or hardware settings.",
-                            );
+                            muted(ui, "Unload the model to change providers, files or hardware settings.");
                         }
                     });
-                    ui.add_enabled_ui(!busy && !active,|ui|{
-                        group(ui,"Model files",|ui|{
-                            path_row(ui,frame,"GGUF model",&mut self.runtime_settings.model_path,Picker::Gguf);
-                            if !self.models.is_empty(){
-                                egui::ComboBox::from_id_salt("model_library").width(ui.available_width()).truncate()
-                                    .selected_text(format!("Select from library  ·  {} available",self.models.len())).show_ui(ui,|ui|{
+                    ui.add_enabled_ui(!busy && !active, |ui| {
+                        group(ui, "Model files", |ui| {
+                            path_row(ui, frame, "GGUF model", &mut self.runtime_settings.model_path, Picker::Gguf);
+                            if !self.models.is_empty() {
+                                egui::ComboBox::from_id_salt("model_library")
+                                    .width(ui.available_width())
+                                    .truncate()
+                                    .selected_text(format!("Select from library  ·  {} available", self.models.len()))
+                                    .show_ui(ui, |ui| {
                                         for path in &self.models {
-                                            let label=Path::new(path).file_name().and_then(|n|n.to_str()).unwrap_or(path);
-                                            ui.selectable_value(&mut self.runtime_settings.model_path,path.clone(),label).on_hover_text(path);
+                                            let label =
+                                                Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+                                            ui.selectable_value(
+                                                &mut self.runtime_settings.model_path,
+                                                path.clone(),
+                                                label,
+                                            )
+                                            .on_hover_text(path);
                                         }
                                     });
                             }
-                            path_row(ui,frame,"Vision projector   ·   Optional",&mut self.runtime_settings.projector_path,Picker::Gguf);
-                            muted(ui,"Choose the matching mmproj file to let the model inspect screenshots.");
+                            path_row(
+                                ui,
+                                frame,
+                                "Vision projector   ·   Optional",
+                                &mut self.runtime_settings.projector_path,
+                                Picker::Gguf,
+                            );
+                            muted(ui, "Choose the matching mmproj file to let the model inspect screenshots.");
                         });
-                        group(ui,"Library and runtime",|ui|{
-                            let chosen=path_row(ui,frame,"Model library folder",&mut self.runtime_settings.model_dir,Picker::Folder);
-                            ui.horizontal(|ui|{
+                        group(ui, "Library and runtime", |ui| {
+                            let chosen = path_row(
+                                ui,
+                                frame,
+                                "Model library folder",
+                                &mut self.runtime_settings.model_dir,
+                                Picker::Folder,
+                            );
+                            ui.horizontal(|ui| {
                                 if ui.button("Scan library").clicked() || chosen {
                                     match runtime::models(&self.runtime_settings.model_dir) {
-                                        Ok(models)=>{self.settings_notice=format!("Found {} GGUF files.",models.len());self.models=models;}
-                                        Err(e)=>{self.models.clear();self.settings_notice=e;}
+                                        Ok(models) => {
+                                            self.settings_notice = format!("Found {} GGUF files.", models.len());
+                                            self.models = models;
+                                        }
+                                        Err(e) => {
+                                            self.models.clear();
+                                            self.settings_notice = e;
+                                        }
                                     }
                                 }
-                                ui.add(egui::Label::new(RichText::new(runtime::resolve(&self.runtime_settings.model_dir).display().to_string()).color(MUTED).size(12.)).truncate());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            runtime::resolve(&self.runtime_settings.model_dir).display().to_string(),
+                                        )
+                                        .color(MUTED)
+                                        .size(12.),
+                                    )
+                                    .truncate(),
+                                );
                             });
-                            path_row(ui,frame,"llama-server executable",&mut self.runtime_settings.executable,Picker::Server);
-                            ui.horizontal(|ui|{
-                                ui.hyperlink_to("Official llama.cpp binaries","https://github.com/ggml-org/llama.cpp/releases");
-                                if ui.button("Restore default paths").clicked(){
-                                    self.runtime_settings.executable=runtime::default_executable();
-                                    self.runtime_settings.model_dir="models".into();
+                            path_row(
+                                ui,
+                                frame,
+                                "llama-server executable",
+                                &mut self.runtime_settings.executable,
+                                Picker::Server,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.hyperlink_to(
+                                    "Official llama.cpp binaries",
+                                    "https://github.com/ggml-org/llama.cpp/releases",
+                                );
+                                if ui.button("Restore default paths").clicked() {
+                                    self.runtime_settings.executable = runtime::default_executable();
+                                    self.runtime_settings.model_dir = "models".into();
                                     self.runtime_settings.model_path.clear();
                                     self.runtime_settings.projector_path.clear();
-                                    self.models=runtime::models("models").unwrap_or_default();
+                                    self.models = runtime::models("models").unwrap_or_default();
                                 }
                             });
-                            muted(ui,format!("Application root   {}",runtime::app_root().display()));
+                            muted(ui, format!("Application root   {}", runtime::app_root().display()));
                         });
                     });
                 } else {
                     ui.add_enabled_ui(!busy, |ui| {
-                                    group(ui,"Connection",|ui|{
- ui.label("OpenAI compatible HTTP base URL");
-                                    ui.add(egui::TextEdit::singleline(&mut self.config.endpoint).desired_width(f32::INFINITY));
-                                    ui.label("Model ID");
-                                    ui.add(egui::TextEdit::singleline(&mut self.config.model).desired_width(f32::INFINITY));
-                                    ui.checkbox(&mut self.config.vision, "Send screenshot images to this vision model");
-                                    ui.horizontal_wrapped(|ui| { ui.label("Model context capacity"); ui.add(egui::DragValue::new(&mut self.config.context_capacity).range(512..=262144).speed(256)); });
-                                    muted(ui, "Match the external server context window. Managed models use the loaded runtime capacity automatically.");
-                                    muted(ui, "Optional API key from AGENTHERA_API_KEY"); });
+                        group(ui, "Connection", |ui| {
+                            ui.label("OpenAI compatible HTTP base URL");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.endpoint).desired_width(f32::INFINITY));
+                            ui.label("Model ID");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.model).desired_width(f32::INFINITY));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Model context capacity");
+                                ui.add(egui::DragValue::new(&mut self.config.context_capacity).range(512..=262144).speed(256));
+                            });
+                            muted(ui, "Match the context window configured on the server.");
+                        });
+                        group(ui, "Data sharing", |ui| {
+                            ui.checkbox(&mut self.config.vision, "Send screenshot images to this vision model");
+                            muted(ui, "Use a trusted local HTTP server. It receives messages, tool results and review requests. Set AGENTHERA_API_KEY before launch if required.");
+                        });
                                 });
                 }
             }
             1 => {
                 if self.config.managed {
+                    if active {
+                        muted(ui, "Unload the local model in Models before changing hardware or context.");
+                    }
                     ui.add_enabled_ui(!busy && !active, |ui| {
                         group(ui, "Hardware and context", |ui| {
-                            ui.horizontal_wrapped(|ui| {
+                            egui::Grid::new("hardware").spacing(vec2(18., 8.)).show(ui, |ui| {
                                 ui.label("Context tokens");
                                 ui.add(egui::DragValue::new(&mut self.runtime_settings.context).range(512..=262144).speed(256));
-                            });
-                            ui.horizontal_wrapped(|ui| {
+                                ui.horizontal(|ui| {
+                                    for tokens in [4096, 8192, 16384, 32768] {
+                                        ui.selectable_value(&mut self.runtime_settings.context, tokens, format!("{}K", tokens / 1024));
+                                    }
+                                });
+                                ui.end_row();
                                 ui.label("GPU layers");
                                 ui.add(egui::DragValue::new(&mut self.runtime_settings.gpu_layers).range(0..=999));
-                                muted(ui, "0 = CPU, 99 = most/all layers");
-                            });
-                            ui.horizontal_wrapped(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut self.runtime_settings.gpu_layers, 0, "CPU only");
+                                    ui.selectable_value(&mut self.runtime_settings.gpu_layers, 99, "99 layers");
+                                });
+                                ui.end_row();
                                 ui.label("CPU threads");
                                 ui.add(egui::DragValue::new(&mut self.runtime_settings.threads).range(1..=256));
-                                ui.label("Batch");
+                                ui.end_row();
+                                ui.label("Batch size");
                                 ui.add(egui::DragValue::new(&mut self.runtime_settings.batch).range(32..=4096).speed(32));
+                                ui.end_row();
+                                for (label, cache) in [("K cache", &mut self.runtime_settings.cache_type_k), ("V cache", &mut self.runtime_settings.cache_type_v)] {
+                                    ui.label(label);
+                                    egui::ComboBox::from_id_salt(label).width(92.).selected_text(cache.as_str())
+                                        .show_ui(ui, |ui| {
+                                            for kind in runtime::CacheType::ALL {
+                                                ui.selectable_value(cache, kind, kind.as_str());
+                                            }
+                                        });
+                                    ui.end_row();
+                                }
                             });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("K cache");
-                                egui::ComboBox::from_id_salt("cache_type_k")
-                                    .selected_text(self.runtime_settings.cache_type_k.as_str())
-                                    .show_ui(ui, |ui| {
-                                        for kind in runtime::CacheType::ALL {
-                                            ui.selectable_value(&mut self.runtime_settings.cache_type_k, kind, kind.as_str());
-                                        }
-                                    });
-                                ui.label("V cache");
-                                egui::ComboBox::from_id_salt("cache_type_v")
-                                    .selected_text(self.runtime_settings.cache_type_v.as_str())
-                                    .show_ui(ui, |ui| {
-                                        for kind in runtime::CacheType::ALL {
-                                            ui.selectable_value(&mut self.runtime_settings.cache_type_v, kind, kind.as_str());
-                                        }
-                                    });
-                            });
-                            muted(ui, "KV cache precision controls context memory independently of model weight quantization. Lower precision can reduce memory use at a cost to quality. Supported types depend on your runtime, model and GPU.");
+                            muted(ui, "Longer contexts use more memory. Lower cache precision can save memory at a cost to quality.");
                             let required_flash = self.runtime_settings.cache_type_v.requires_flash();
                             if required_flash {
                                 let mut enabled = true;
@@ -526,96 +700,99 @@ impl Agenthera {
                 }
                 group(ui, "Sampling", |ui| {
                     ui.add_enabled_ui(!busy, |ui| {
-                                ui.add(egui::Slider::new(&mut self.config.temperature, 0.0..=2.0).text("Temperature"));
-                                ui.add(egui::Slider::new(&mut self.config.top_p, 0.0..=1.0).text("Top P"));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Seed");
-                                    let mut fixed = self.config.seed.is_some();
-                                    if ui.checkbox(&mut fixed, "Fixed seed").changed() {
-                                        self.config.seed = if fixed { Some(42) } else { None };
-                                    }
-                                    if let Some(seed) = self.config.seed.as_mut() {
-                                        ui.add(egui::DragValue::new(seed).range(0..=i32::MAX as u32));
-                                    } else {
-                                        ui.label("Random every generation");
-                                    }
-                                });
-                                muted(ui, "Random generates a fresh seed for every model request, including tool continuations and retries. Fixed reuses the selected value. External servers may ignore or reject seed parameters.");
-                                ui.add_enabled_ui(self.config.managed, |ui| {
-                                    ui.add(egui::Slider::new(&mut self.config.top_k, 0..=200).text("Top K"));
-                                    ui.add(egui::Slider::new(&mut self.config.min_p, 0.0..=1.0).text("Min P"));
-                                    ui.add(egui::Slider::new(&mut self.config.repeat_penalty, 0.8..=2.0).text("Repeat penalty"));
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Maximum output tokens");
-                                    let unlimited = self.config.max_tokens == -1;
-                                    if unlimited {
-                                        ui.label("-1 (Unlimited)");
-                                        if ui.button("Set limit").clicked() { self.config.max_tokens = Config::default().max_tokens; }
-                                    } else {
-                                        ui.add(egui::DragValue::new(&mut self.config.max_tokens).range(1..=32768).speed(128));
-                                        if ui.button("Unlimited (-1)").clicked() { self.config.max_tokens = -1; }
-                                    }
-                                });
-                                muted(ui, "Unlimited removes the configured output cap; each request is still bounded by remaining context. Context compacts at 95% or earlier to reserve output space.");
-                                if ui.button("Reset sampling").clicked() {
-                                    let defaults = Config::default();
-                                    self.config.temperature = defaults.temperature; self.config.top_p = defaults.top_p;
-                                    self.config.seed = defaults.seed;
-                                    self.config.top_k = defaults.top_k; self.config.min_p = defaults.min_p;
-                                    self.config.repeat_penalty = defaults.repeat_penalty; self.config.max_tokens = defaults.max_tokens;
-                                }
-                            });
+                        sampling_presets(ui, &mut self.config);
+                        ui.add(egui::Slider::new(&mut self.config.temperature, 0.0..=2.0).text("Temperature"));
+                        ui.add(egui::Slider::new(&mut self.config.top_p, 0.0..=1.0).text("Top P"));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Seed");
+                            let mut fixed = self.config.seed.is_some();
+                            if ui.checkbox(&mut fixed, "Fixed seed").changed() {
+                                self.config.seed = if fixed { Some(42) } else { None };
+                            }
+                            if let Some(seed) = self.config.seed.as_mut() {
+                                ui.add(egui::DragValue::new(seed).range(0..=i32::MAX as u32));
+                            } else {
+                                ui.label("Random every generation");
+                            }
+                        });
+                        muted(ui, "A fixed seed helps compare prompts. External servers may ignore this value.");
+                        ui.add_enabled_ui(self.config.managed, |ui| {
+                            ui.add(egui::Slider::new(&mut self.config.top_k, 0..=200).text("Top K"));
+                            ui.add(egui::Slider::new(&mut self.config.min_p, 0.0..=1.0).text("Min P"));
+                            ui.add(egui::Slider::new(&mut self.config.repeat_penalty, 0.8..=2.0).text("Repeat penalty"));
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Maximum output tokens");
+                            let unlimited = self.config.max_tokens == -1;
+                            if unlimited {
+                                ui.label("-1 (Unlimited)");
+                                if ui.button("Set limit").clicked() { self.config.max_tokens = Config::default().max_tokens; }
+                            } else {
+                                ui.add(egui::DragValue::new(&mut self.config.max_tokens).range(1..=32768).speed(128));
+                                if ui.button("Unlimited (-1)").clicked() { self.config.max_tokens = -1; }
+                            }
+                        });
+                        muted(ui, "Unlimited removes the configured output cap; each request is still bounded by remaining context. Context compacts at 95% or earlier to reserve output space.");
+                        if ui.button("Reset sampling").clicked() {
+                            let defaults = Config::default();
+                            self.config.temperature = defaults.temperature; self.config.top_p = defaults.top_p;
+                            self.config.seed = defaults.seed;
+                            self.config.top_k = defaults.top_k; self.config.min_p = defaults.min_p;
+                            self.config.repeat_penalty = defaults.repeat_penalty; self.config.max_tokens = defaults.max_tokens;
+                        }
+                    });
                 });
             }
             2 => {
                 ui.add_enabled_ui(!busy, |ui| {
                     group(ui, "Tool execution", |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Maximum tool rounds");
-                                    ui.add(egui::DragValue::new(&mut self.config.max_rounds).range(1..=128));
-                                    ui.label("Parallel file tools");
-                                    ui.add(egui::DragValue::new(&mut self.config.max_parallel_tools).range(1..=8));
-                                });
-                                ui.checkbox(&mut self.config.batch_tool_calls, "Batch multiple tool calls per model response");
-                                muted(ui, "Off: finish each write before generating the next. On: independent tools may be generated together and executed concurrently.");
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Model inactivity timeout (seconds)");
-                                    ui.add(egui::DragValue::new(&mut self.config.timeout_secs).range(30..=3600));
-                                    ui.label("Command timeout (seconds)");
-                                    ui.add(egui::DragValue::new(&mut self.config.command_timeout_secs).range(10..=3600));
-                                });
-                                muted(ui, "The model timeout applies to idle network reads/writes, not total generation time. CLI review requests retain a separate bounded request deadline.");
-                                ui.label("Additional system instructions");
-                                ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
-                                });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Maximum tool rounds");
+                            ui.add(egui::DragValue::new(&mut self.config.max_rounds).range(1..=128));
+                            ui.label("Parallel file tools");
+                            ui.add(egui::DragValue::new(&mut self.config.max_parallel_tools).range(1..=8));
+                        });
+                        ui.checkbox(&mut self.config.batch_tool_calls, "Batch multiple tool calls per model response");
+                        muted(ui, "Batching lets independent tools run together. Leave it off to generate one call at a time.");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Model inactivity timeout (seconds)");
+                            ui.add(egui::DragValue::new(&mut self.config.timeout_secs).range(30..=3600));
+                            ui.label("Command timeout (seconds)");
+                            ui.add(egui::DragValue::new(&mut self.config.command_timeout_secs).range(10..=3600));
+                        });
+                        muted(ui, "The model timeout applies to network inactivity. A healthy stream can run longer.");
+                    });
+                    group(ui, "Additional system instructions", |ui| {
+                        muted(ui, "Applied to future tasks. Keep project specific notes in workspace memory.");
+                        ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(6).desired_width(f32::INFINITY));
+                    });
                     group(ui, "Command isolation", |ui| {
                         ui.label(crate::sandbox::backend_label());
                         ui.checkbox(
                             &mut self.config.sandbox_workspace_writes,
                             "Allow commands to modify the selected workspace",
                         );
-                        muted(ui, "OS isolation is mandatory. Network and host home access are disabled. Missing or failed sandbox backends never run commands directly on the host. Windows requires Windows Sandbox and its CLI; install portable tools inside the workspace or use guest system tools.");
+                        muted(ui, "Commands always run in a sandbox without network or host home access. If the sandbox is unavailable, commands cannot run.");
                     });
                     group(ui, "Tool approval", |ui| {
                         ui.checkbox(
                             &mut self.config.auto_approve_workspace,
                             "Automatically approve workspace tools",
                         );
-                        muted(ui, "Trust the selected project for file operations and isolated commands without a separate reviewer. Commands may modify or delete workspace contents when workspace writes are enabled. Sensitive direct file access and semantic proposal approval remain protected.");
+                        muted(ui, "Trusted tools can change or delete project files. Turn this off to review commands and writes. Sensitive file access and semantic proposals still require approval.");
                         ui.add_enabled_ui(!self.config.auto_approve_workspace, |ui| {
-                                ui.checkbox(&mut self.config.review.enabled, "Auto Review");
-                                muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Only deterministically eligible commands can be automatically approved. Unknown, high and critical risk commands require confirmation.");
-                                ui.add_enabled_ui(self.config.review.enabled, |ui| {
-                                    ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
-                                    ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept low risk CLI reviewer verdicts");
-                                    ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve trusted Rust project commands");
-                                    muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code inside the sandbox and may modify the selected workspace.");
-                                });
-                                if !self.config.review.enabled {
-                                    muted(ui, "Manual mode: all file writes and terminal commands require approval.");
-                                }
-                                });
+                            ui.checkbox(&mut self.config.review.enabled, "Auto Review");
+                            muted(ui, "The reviewer uses your loaded model. Commands need both local policy and reviewer approval to run automatically.");
+                            ui.add_enabled_ui(self.config.review.enabled, |ui| {
+                                ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
+                                ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept low risk CLI reviewer verdicts");
+                                ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve trusted Rust project commands");
+                                muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code inside the sandbox and may modify the selected workspace.");
+                            });
+                            if !self.config.review.enabled {
+                                muted(ui, "Manual mode: all file writes and terminal commands require approval.");
+                            }
+                        });
                     });
                 });
             }
@@ -640,37 +817,67 @@ impl Agenthera {
                             &mut self.config.workspace_memory,
                             "Use persistent workspace objectives and memory",
                         );
-                        muted(ui, "Created on the first chat turn: .agenthera/agent.toml (editable objective, instructions and notes) and agent-memory.json (local task checkpoints). Memory is not shared with scoped semantic jobs. The ledger stores short task objectives and action records, not raw tool output.");
+                        muted(ui, "Edit .agenthera/agent.toml for project goals and conventions. Local task checkpoints live in agent-memory.json. Semantic jobs use their own rules.");
                     });
                 });
             }
             4 => {
                 group(ui, "Local server", |ui| {
                     ui.label(RichText::new(&self.runtime.status).strong());
-                    for line in &self.runtime.logs {
-                        ui.add(egui::Label::new(RichText::new(line).monospace().size(11.0)).wrap());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.log_filter)
+                                .hint_text("Filter log entries…")
+                                .desired_width((ui.available_width() - 100.).max(80.)),
+                        );
+                        if ui.button("Clear filter").clicked() {
+                            self.log_filter.clear();
+                        }
+                    });
+                    let query = self.log_filter.trim().to_lowercase();
+                    let visible: Vec<_> = self
+                        .runtime
+                        .logs
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|line| query.is_empty() || line.to_lowercase().contains(&query))
+                        .collect();
+                    ui.horizontal(|ui| {
+                        muted(ui, format!("{} of {} entries", visible.len(), self.runtime.logs.len()));
+                        if ui.add_enabled(!visible.is_empty(), egui::Button::new("Copy visible")).clicked() {
+                            ui.ctx().copy_text(visible.join("\n"));
+                            self.settings_notice = "Visible log entries copied.".into();
+                        }
+                    });
+                    if visible.is_empty() {
+                        muted(
+                            ui,
+                            if self.runtime.logs.is_empty() {
+                                "Load a local model to see server output."
+                            } else {
+                                "No matching entries."
+                            },
+                        );
+                    } else {
+                        Frame::default().fill(BG).corner_radius(8).inner_margin(12).show(ui, |ui| {
+                            for line in visible {
+                                ui.add(egui::Label::new(RichText::new(line).monospace().size(12.0)).wrap());
+                            }
+                        });
                     }
                 });
             }
             5 => {
                 group(ui, "Your picture", |ui| {
                     self.profile.show(ui, 64.0);
-                    path_row(
-                        ui,
-                        frame,
-                        "Profile image",
-                        &mut self.profile_path,
-                        Picker::Image,
-                    );
+                    path_row(ui, frame, "Profile image", &mut self.profile_path, Picker::Image);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Import picture").clicked() {
-                            self.settings_notice = match self
-                                .profile
-                                .import(ui.ctx(), self.profile_path.trim().trim_matches('"'))
-                            {
-                                Ok(()) => "Profile picture saved locally.".into(),
-                                Err(error) => error,
-                            };
+                            self.settings_notice =
+                                match self.profile.import(ui.ctx(), self.profile_path.trim().trim_matches('"')) {
+                                    Ok(()) => "Profile picture saved locally.".into(),
+                                    Err(error) => error,
+                                };
                         }
                         if ui.button("Remove picture").clicked() {
                             self.settings_notice = match self.profile.remove() {
@@ -685,6 +892,7 @@ impl Agenthera {
                     crate::profile::bot(ui, 64.0);
                 });
             }
+            7 => appearance(ui, &mut self.chat_settings, &self.profile),
             _ => {
                 group(ui, "Agenthera", |ui| {
                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
@@ -693,8 +901,7 @@ impl Agenthera {
                     ui.label("Originally developed as Agenthera by Artithera.");
                     ui.label("https://github.com/Artithera/Agenthera");
                     if ui.button("Copy original project URL").clicked() {
-                        ui.ctx()
-                            .copy_text("https://github.com/Artithera/Agenthera".into());
+                        ui.ctx().copy_text("https://github.com/Artithera/Agenthera".into());
                     }
                     ui.label("GNU Affero General Public License, version 3 only, with Section 7 additional terms.");
                     ui.label("This program comes with no warranty. You may redistribute and modify it under the applicable license terms.");
@@ -710,5 +917,22 @@ impl Agenthera {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_matches_sections_and_related_controls() {
+        for (index, (name, _, _)) in PAGES.iter().enumerate() {
+            assert!(page_matches(index, ""));
+            assert!(page_matches(index, &name.to_lowercase()));
+        }
+        assert!(page_matches(1, "gpu cache"));
+        assert!(page_matches(2, "auto review"));
+        assert!(page_matches(7, "font size"));
+        assert!(!page_matches(0, "font size"));
     }
 }

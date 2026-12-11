@@ -110,11 +110,38 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatSettings {
+    pub text_size: u8,
+    pub width: u16,
+    pub spacing: u8,
+    pub avatars: bool,
+    pub follow: bool,
+    pub ctrl_enter: bool,
+}
+
+impl Default for ChatSettings {
+    fn default() -> Self {
+        Self { text_size: 14, width: 880, spacing: 10, avatars: true, follow: true, ctrl_enter: false }
+    }
+}
+
+impl ChatSettings {
+    pub fn bounded(mut self) -> Self {
+        self.text_size = self.text_size.clamp(12, 22);
+        self.width = self.width.clamp(560, 1440);
+        self.spacing = self.spacing.clamp(2, 24);
+        self
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub agent: Config,
     pub runtime: Settings,
+    pub chat: ChatSettings,
 }
 
 pub(crate) fn preferences_path() -> PathBuf {
@@ -139,6 +166,7 @@ pub fn load_preferences() -> Result<Preferences, String> {
                 prefs.runtime.executable = default_executable();
             }
             if prefs.runtime.model_dir.trim().is_empty() { prefs.runtime.model_dir = "models".into(); }
+            prefs.chat = prefs.chat.bounded();
             Ok(prefs)
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Preferences::default()),
@@ -146,10 +174,10 @@ pub fn load_preferences() -> Result<Preferences, String> {
     }
 }
 
-pub fn save_preferences(agent: &Config, runtime: &Settings) -> Result<(), String> {
+pub fn save_preferences(agent: &Config, runtime: &Settings, chat: ChatSettings) -> Result<(), String> {
     let path = preferences_path();
     fs::create_dir_all(path.parent().ok_or("Invalid settings path")?).map_err(|e| e.to_string())?;
-    let bytes = serde_json::to_vec_pretty(&Preferences { agent: agent.clone(), runtime: runtime.clone() })
+    let bytes = serde_json::to_vec_pretty(&Preferences { agent: agent.clone(), runtime: runtime.clone(), chat })
         .map_err(|e| e.to_string())?;
     // Keep a recoverable previous copy if replacement is interrupted.
     let temp = path.with_extension("tmp");
@@ -450,6 +478,18 @@ mod tests {
         configure_cache(&mut cmd, &Settings::default());
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(args, ["--cache-type-k", "f16", "--cache-type-v", "f16"]);
+    }
+
+    #[test]
+    fn chat_preferences_preserve_legacy_defaults_and_round_trip() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"agent":{"auto_approve_workspace":false}}"#).unwrap();
+        assert_eq!(prefs.chat, ChatSettings::default());
+        prefs.chat = ChatSettings { text_size: 18, width: 1120, spacing: 5, avatars: false, follow: false, ctrl_enter: true };
+        let saved: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(!saved.agent.auto_approve_workspace);
+        assert_eq!(saved.chat.bounded(), prefs.chat);
+        let partial: ChatSettings = serde_json::from_str(r#"{"width":0,"text_size":250}"#).unwrap();
+        assert_eq!(partial.bounded(), ChatSettings { width: 560, text_size: 22, ..Default::default() });
     }
 
     #[test]
