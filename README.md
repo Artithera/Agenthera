@@ -12,9 +12,11 @@ On Windows the release executable is target/release/agenthera.exe. Linux builds 
 
 ## Load a local model
 
-1. Download a matching CPU or GPU llama.cpp binary distribution from the [official releases](https://github.com/ggml-org/llama.cpp/releases). Extract the complete archive, including required libraries.
-2. Open Settings → Models and select the path to llama-server (llama-server.exe on Windows). Alternatively place the extracted runtime in the runtime directory beside the Agenthera executable.
-3. Enter your GGUF model path or scan a model directory. Set context size, GPU layers, threads and batch size.
+The application root contains `runtime/` and `models/`. Relative runtime and model paths always resolve against that root, independently of the working directory and Cargo's target directory. The default runtime is `runtime/llama-server.exe` on Windows or `runtime/llama-server` on other platforms.
+
+1. On Windows x64, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./setup-runtime.ps1 -Backend cuda` for the CUDA 12.4 build, or use `-Backend cpu` for the CPU build. The script downloads official llama.cpp archives, verifies their SHA256 digests, and extracts the runtime into the root directory. Use `-Force` to replace an existing installation. Alternatively extract a compatible distribution from the [official releases](https://github.com/ggml-org/llama.cpp/releases) into `runtime/` manually.
+2. Put GGUF models in `models/`. Open Settings → Models, scan the library if needed, and select a model. Existing custom absolute paths remain supported; Restore default paths resets to the root directories.
+3. Set context size, GPU layers, threads and batch size (set GPU layers to 0 for CPU inference).
 4. Click Load model. Agenthera starts and owns the local llama.cpp process, checks readiness and displays runtime logs. Click Unload to stop the process and release memory. It also stops when Agenthera closes.
 5. Set your project directory and submit a programming task.
 

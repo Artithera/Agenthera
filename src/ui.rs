@@ -101,6 +101,12 @@ impl Agenthera {
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
             elapsed: Duration::ZERO, tokens: 0, status: "Ready".into(), failed: false,
         };
+        if let Err(e) = runtime::ensure_directories() {
+            app.settings_notice = e;
+        }
+        if let Ok(models) = runtime::models(&app.runtime_settings.model_dir) {
+            app.models = models;
+        }
         app.refresh_files();
         app
     }
@@ -555,10 +561,18 @@ impl Agenthera {
                                     });
                                 });
                                 ui.add_enabled_ui(!busy && !active, |ui| {
+                                    muted(ui, format!("Application root: {}", runtime::app_root().display()));
                                     ui.label("llama-server executable");
-                                    ui.text_edit_singleline(&mut self.runtime_settings.executable);
+                                    ui.add(egui::TextEdit::singleline(&mut self.runtime_settings.executable).desired_width(f32::INFINITY));
+                                    muted(ui, format!("Resolved: {}", runtime::resolve(&self.runtime_settings.executable).display()));
                                     ui.hyperlink_to("Official llama.cpp binaries", "https://github.com/ggml-org/llama.cpp/releases");
-                                    muted(ui, "Select the executable from your CPU or CUDA runtime. Keep its DLLs beside it.");
+                                    muted(ui, "Install the runtime in the root runtime directory. Keep its libraries beside the executable.");
+                                    if ui.button("Restore default paths").clicked() {
+                                        self.runtime_settings.executable = runtime::default_executable();
+                                        self.runtime_settings.model_dir = "models".into();
+                                        self.runtime_settings.model_path.clear();
+                                        self.models = runtime::models("models").unwrap_or_default();
+                                    }
                                     ui.label("Model library directory");
                                     ui.horizontal(|ui| {
                                         ui.text_edit_singleline(&mut self.runtime_settings.model_dir);
@@ -569,9 +583,13 @@ impl Agenthera {
                                             }
                                         }
                                     });
+                                    muted(ui, format!("Resolved: {}", runtime::resolve(&self.runtime_settings.model_dir).display()));
                                     if !self.models.is_empty() {
                                         egui::ComboBox::from_id_salt("model_library")
-                                            .selected_text("Select a discovered GGUF").width(480.0).show_ui(ui, |ui| {
+                                            .selected_text(if self.runtime_settings.model_path.is_empty() { "Select a discovered GGUF" } else {
+                                                Path::new(&self.runtime_settings.model_path).file_name()
+                                                    .and_then(|p| p.to_str()).unwrap_or("Selected model")
+                                            }).width(480.0).show_ui(ui, |ui| {
                                                 for path in &self.models {
                                                     let label = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
                                                     ui.selectable_value(&mut self.runtime_settings.model_path, path.clone(), label).on_hover_text(path);

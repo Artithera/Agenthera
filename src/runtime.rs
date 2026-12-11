@@ -19,13 +19,48 @@ pub struct Settings {
     pub flash: bool,
 }
 
+const ROOT_MARKER: &str = ".agenthera-root";
+
+fn server_name() -> &'static str {
+    if cfg!(windows) { "llama-server.exe" } else { "llama-server" }
+}
+
+fn root_from(executable: &Path) -> PathBuf {
+    let dir = executable.parent().unwrap_or(Path::new("."));
+    dir.ancestors().find(|p| p.join(ROOT_MARKER).is_file())
+        .unwrap_or(dir).to_path_buf()
+}
+
+/// Locate the project root for Cargo builds and the executable directory for portable builds.
+pub fn app_root() -> PathBuf {
+    std::env::current_exe().map(|p| root_from(&p))
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn resolve_from(root: &Path, value: &str) -> PathBuf {
+    let path = Path::new(value);
+    if path.is_absolute() { path.to_path_buf() } else { root.join(path) }
+}
+
+pub fn resolve(value: &str) -> PathBuf { resolve_from(&app_root(), value) }
+
+pub fn default_executable() -> String {
+    format!("runtime/{}", server_name())
+}
+
+pub fn ensure_directories() -> Result<(), String> {
+    let root = app_root();
+    for dir in ["runtime", "models"] {
+        let path = root.join(dir);
+        fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        let name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
-        let adjacent = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("runtime").join(name)));
         Self {
-            executable: adjacent.filter(|p| p.is_file()).map(|p| p.display().to_string())
-                .unwrap_or_else(|| name.into()),
+            executable: default_executable(),
             model_dir: "models".into(), model_path: String::new(),
             context: 4096, gpu_layers: 99,
             threads: std::thread::available_parallelism().map(|n| (n.get() / 2).max(1) as u32).unwrap_or(4),
@@ -53,7 +88,18 @@ fn preferences_path() -> PathBuf {
 
 pub fn load_preferences() -> Result<Preferences, String> {
     match fs::read(preferences_path()) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Settings: {e}")),
+        Ok(bytes) => {
+            let mut prefs: Preferences = serde_json::from_slice(&bytes).map_err(|e| format!("Settings: {e}"))?;
+            let old_exe = Path::new(&prefs.runtime.executable);
+            let legacy_runtime = std::env::current_exe().ok()
+                .and_then(|p| p.parent().map(|d| d.join("runtime").join(server_name())));
+            if prefs.runtime.executable.trim().is_empty() || old_exe == Path::new(server_name())
+                || legacy_runtime.as_deref().is_some_and(|p| old_exe == p && old_exe != resolve(&default_executable())) {
+                prefs.runtime.executable = default_executable();
+            }
+            if prefs.runtime.model_dir.trim().is_empty() { prefs.runtime.model_dir = "models".into(); }
+            Ok(prefs)
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Preferences::default()),
         Err(e) => Err(e.to_string()),
     }
@@ -72,7 +118,8 @@ pub fn save_preferences(agent: &Config, runtime: &Settings) -> Result<(), String
 }
 
 pub fn models(dir: &str) -> Result<Vec<String>, String> {
-    let root = fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let root = fs::canonicalize(resolve(dir)).map_err(|e| e.to_string())?;
+    let app = fs::canonicalize(app_root()).ok();
     let mut results = Vec::new();
     let mut dirs = vec![(root, 0)];
     let mut visited = 0;
@@ -84,7 +131,8 @@ pub fn models(dir: &str) -> Result<Vec<String>, String> {
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() && depth < 3 { dirs.push((path, depth + 1)); }
             else if kind.is_file() && path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
-                results.push(path.display().to_string());
+                let stored = app.as_ref().and_then(|root| path.strip_prefix(root).ok()).unwrap_or(&path);
+                results.push(stored.display().to_string());
                 if results.len() >= 500 { break; }
             }
         }
@@ -209,7 +257,8 @@ fn stopped(rx: &mpsc::Receiver<()>) -> bool {
 }
 
 fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Event>, logs: mpsc::SyncSender<String>) -> Result<(), String> {
-    let model = fs::canonicalize(&settings.model_path).map_err(|e| format!("GGUF model: {e}"))?;
+    let model_path = resolve(&settings.model_path);
+    let model = fs::canonicalize(&model_path).map_err(|e| format!("GGUF model {}: {e}", model_path.display()))?;
     if !model.is_file() || !model.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
         return Err("Select a GGUF model file".into());
     }
@@ -219,10 +268,9 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
     let socket = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let port = socket.local_addr().map_err(|e| e.to_string())?.port();
     let base = format!("http://127.0.0.1:{port}");
-    let exe = Path::new(&settings.executable);
-    let exe = if exe.components().count() > 1 {
-        fs::canonicalize(exe).map_err(|e| format!("llama-server: {e}"))?
-    } else { exe.to_path_buf() };
+    let exe_path = resolve(&settings.executable);
+    let exe = fs::canonicalize(&exe_path).map_err(|e| format!(
+        "llama-server not found at {}: {e}. Install the runtime into the root runtime directory.", exe_path.display()))?;
     let mut cmd = Command::new(&exe);
     cmd.arg("--model").arg(&model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string(),
@@ -286,6 +334,30 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn root_resolution_and_portable_paths() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!("agenthera-path-test-{}", u64::from_le_bytes(nonce)));
+        let release = root.join("target").join("release");
+        fs::create_dir_all(&release).unwrap();
+        let exe = release.join("agenthera.exe");
+        assert_eq!(root_from(&exe), release);
+        fs::write(root.join(ROOT_MARKER), "").unwrap();
+        assert_eq!(root_from(&exe), root);
+        assert_eq!(resolve_from(&root, "models/test.gguf"), root.join("models/test.gguf"));
+        let absolute = root.join("elsewhere.gguf");
+        assert_eq!(resolve_from(&release, absolute.to_str().unwrap()), absolute);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_paths_are_relative() {
+        let settings = Settings::default();
+        assert_eq!(settings.executable, format!("runtime/{}", server_name()));
+        assert_eq!(settings.model_dir, "models");
+    }
+
     #[test]
     fn preferences_omit_runtime_secret() {
         let mut prefs = Preferences::default();

@@ -1,3 +1,10 @@
 /target/
 *.exe
 .env
+
+/runtime/*
+!/runtime/README.md
+/models/*
+!/models/README.md
+/.runtime-install-*/
+/.runtime-backup-*/
