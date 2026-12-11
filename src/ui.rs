@@ -750,8 +750,6 @@ impl Agenthera {
                 ui.separator();
                 muted(ui, "Programming workspace");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Settings").clicked() { self.settings = true; }
-                    ui.separator();
                     ui.label(RichText::new(format!("{} processed tokens", self.tokens)).color(MUTED).size(12.0))
                         .on_hover_text("Cumulative server-reported input and output tokens across this task, including repeated context and review subagent requests. This is not the current context window usage.");
                     ui.label(RichText::new(if self.busy() { "Active" } else { "Idle" })
@@ -837,10 +835,6 @@ impl Agenthera {
                     muted(ui, "Agenthera  /  0.2.0");
                     ui.separator();
                     if ui.button("Model & workspace settings").clicked() { self.settings_tab = 0; self.settings = true; }
-                    card().show(ui, |ui| {
-                        ui.label(RichText::new("Local workspace").strong().color(PURPLE));
-                        muted(ui, "Your model. Your files.");
-                    });
                 });
             });
     }
@@ -1032,7 +1026,7 @@ impl Agenthera {
         let semantic_busy = self.semantic.active() || (!busy && self.inference_gate.load(Ordering::Acquire));
         let can_send = !busy && !semantic_busy && !self.draft.trim().is_empty();
         let mut send = false;
-        Frame::default().fill(Color32::from_rgb(5, 6, 7)).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
+        Frame::default().fill(Color32::from_rgb(14, 15, 17)).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
             .inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
