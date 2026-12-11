@@ -10,6 +10,7 @@ Connect a language model to your project, delegate programming tasks, and inspec
 ![Version](https://img.shields.io/badge/version-0.2.0-7255d5)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-30343b)
 ![Runtime](https://img.shields.io/badge/inference-llama.cpp-30343b)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-7255d5)](LICENSE)
 
 [Getting started](#getting-started) · [Features](#features) · [Auto Review](#auto-review) · [Configuration](#configuration) · [Architecture](#architecture)
 
@@ -389,6 +390,14 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 | Auto Review requests approval | Inspect the risk findings and reviewer justification; confirm that the relevant permission is enabled. |
 | Build fails | Update stable Rust, check the compiler error and inspect the CI workflow. |
 | Runtime installer cannot find a binary | Use ResolveOnly or specify an upstream build tag with Release. |
+
+## Collaboration and security
+
+Contributions, bug reports and focused feature proposals are welcome. Read the [collaboration guide](COLLABORATION.md) for development conventions and pull request expectations. Report vulnerabilities privately using the [security policy](SECURITY.md).
+
+## License
+
+Agenthera is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only). See [LICENSE](LICENSE) for the complete terms. Separate third party components retain their own licenses.
 
 ## Third party components
 
