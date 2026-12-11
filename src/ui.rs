@@ -77,7 +77,7 @@ fn primary(ui: &mut egui::Ui, s: &str) -> egui::Response {
 
 impl Agenthera {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut style = (*cc.egui_ctx.style()).clone();
+        let mut style = (*cc.egui_ctx.global_style()).clone();
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = BG;
         style.visuals.window_fill = SIDE;
@@ -94,7 +94,7 @@ impl Agenthera {
         style.spacing.button_padding = Vec2::new(10.0, 6.0);
         style.text_styles.insert(egui::TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
         style.text_styles.insert(egui::TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
-        cc.egui_ctx.set_style(style);
+        cc.egui_ctx.set_global_style(style);
         let (prefs, notice) = match runtime::load_preferences() {
             Ok(prefs) => (prefs, String::new()),
             Err(e) => (runtime::Preferences::default(), e),
@@ -239,8 +239,8 @@ impl Agenthera {
         }
     }
 
-    fn header(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("header").frame(panel(SIDE)).show(ctx, |ui| {
+    fn header(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("header").resizable(false).frame(panel(SIDE)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("A").size(22.0).strong().color(PURPLE));
                 ui.label(RichText::new("Agenthera").size(19.0).strong());
@@ -265,9 +265,9 @@ impl Agenthera {
         });
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("sidebar").default_width(224.0).width_range(180.0..=300.0)
-            .frame(panel(SIDE)).show(ctx, |ui| {
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("sidebar").default_size(224.0).size_range(180.0..=300.0)
+            .frame(panel(SIDE)).show(ui, |ui| {
                 ui.add_enabled_ui(!self.busy(), |ui| {
                     if ui.add_sized([ui.available_width(), 36.0],
                         egui::Button::new(RichText::new("+   New agent task").strong()).fill(BUTTON)).clicked() {
@@ -296,24 +296,24 @@ impl Agenthera {
                             response.context_menu(|ui| {
                                 ui.add_enabled_ui(!locked, |ui| {
                                     if ui.button("Rename").clicked() {
-                                        action = Some(ConversationAction::Rename(i)); ui.close_menu();
+                                        action = Some(ConversationAction::Rename(i)); ui.close();
                                     }
                                     if ui.button(if session.pinned { "Unpin" } else { "Pin" }).clicked() {
-                                        action = Some(ConversationAction::Pin(i)); ui.close_menu();
+                                        action = Some(ConversationAction::Pin(i)); ui.close();
                                     }
                                     if ui.button("Duplicate").clicked() {
-                                        action = Some(ConversationAction::Duplicate(i)); ui.close_menu();
+                                        action = Some(ConversationAction::Duplicate(i)); ui.close();
                                     }
                                     if ui.button("Copy transcript").clicked() {
                                         let transcript = session.messages.iter().map(|m| format!("{}: {}",
                                             match m.role { "user" => "You", "assistant" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", _ => "Error" },
                                             m.text)).collect::<Vec<_>>().join("\n\n");
                                         ui.ctx().copy_text(transcript);
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     ui.separator();
                                     if ui.button(RichText::new("Delete conversation").color(RED)).clicked() {
-                                        action = Some(ConversationAction::Delete(i)); ui.close_menu();
+                                        action = Some(ConversationAction::Delete(i)); ui.close();
                                     }
                                 });
                             });
@@ -421,9 +421,9 @@ impl Agenthera {
         }
     }
 
-    fn inspector(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("inspector").default_width(310.0).width_range(245.0..=460.0)
-            .frame(panel(SIDE)).show(ctx, |ui| {
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::right("inspector").default_size(310.0).size_range(245.0..=460.0)
+            .frame(panel(SIDE)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.right_tab, 0, "Activity");
                     ui.selectable_value(&mut self.right_tab, 1, "Files");
@@ -470,8 +470,8 @@ impl Agenthera {
             });
     }
 
-    fn conversation(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().frame(panel(BG)).show(ctx, |ui| {
+    fn conversation(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().frame(panel(BG)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("</>").color(PURPLE).size(20.0).strong());
                 ui.vertical(|ui| {
@@ -480,7 +480,7 @@ impl Agenthera {
                 });
             });
             ui.separator();
-            egui::TopBottomPanel::bottom("composer").frame(Frame::default().fill(BG).inner_margin(6)).show_inside(ui, |ui| {
+            egui::Panel::bottom("composer").resizable(false).frame(Frame::default().fill(BG).inner_margin(6)).show(ui, |ui| {
                 centered(ui, 880.0, |ui| {
                     card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -832,16 +832,21 @@ fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
 }
 
 impl eframe::App for Agenthera {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
         self.runtime.poll();
-        self.header(ctx);
-        self.sidebar(ctx);
-        self.inspector(ctx);
-        self.conversation(ctx);
-        if self.settings { self.settings(ctx); }
-        self.approval(ctx);
-        self.conversation_dialogs(ctx);
+        if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(100)); }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.header(ui);
+        self.sidebar(ui);
+        self.inspector(ui);
+        self.conversation(ui);
+        if self.settings { self.settings(&ctx); }
+        self.approval(&ctx);
+        self.conversation_dialogs(&ctx);
         if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(100)); }
     }
 }
