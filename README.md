@@ -26,7 +26,7 @@ Right click a conversation to rename, pin, duplicate, copy its transcript or del
 
 ## Conversation interface
 
-The chat and composer share a centered, responsive column. User messages align right, assistant messages align left, and tool calls and model exposed reasoning appear in expandable centered cards. Tool cards include submitted arguments, actual results and completion status. The composer supports Markdown source editing and a rendered Preview tab; chat messages render CommonMark with tables, lists, headings, emphasis and code blocks. Reasoning appears only when the provider exposes it as a field or explicit think tags. Responses and reasoning currently arrive per completed model request, not token by token.
+The chat and composer share a centered, responsive column. User messages align right, assistant messages align left, and tool calls and model exposed reasoning appear in expandable centered cards. Tool cards include submitted arguments, actual results and completion status. The composer supports Markdown source editing and a rendered Preview tab; chat messages render CommonMark with tables, lists, headings, emphasis and code blocks. Reasoning appears only when the provider exposes it as a field or explicit think tags. Responses and model exposed reasoning stream incrementally over server sent events. Tool calls are assembled and validated before execution. Providers returning ordinary JSON are supported, but their responses arrive at once.
 
 ## Auto Review
 
@@ -45,7 +45,7 @@ The agent can list directories, read text, request file writes and request execu
 
 ## Current limitations
 
-This initial implementation uses session memory, not durable chat history; responses are displayed after each completed task rather than streamed token by token. The workspace browser shows its root directory. The model must support native OpenAI style tool calls. Cancellation of an in-flight HTTP request is cooperative and may wait for its timeout. File path checks are not an OS sandbox and do not eliminate filesystem race conditions. Approved commands run with the user's permissions; stopping a process does not guarantee that its descendants stop. File write approvals show the full proposed content, not a diff. The llama.cpp executable and GGUF models must be supplied separately; no external model server needs to be started manually in managed mode.
+This implementation uses session memory, not durable chat history. The workspace browser shows its root directory. The model must support native OpenAI style tool calls. Cancellation of an in-flight HTTP request is cooperative and may wait for its timeout. File path checks are not an OS sandbox and do not eliminate filesystem race conditions. Approved commands run with the user's permissions; stopping a process does not guarantee that its descendants stop. File write approvals show the full proposed content, not a diff. The llama.cpp executable and GGUF models must be supplied separately; no external model server needs to be started manually in managed mode.
 
 ## Checks
 

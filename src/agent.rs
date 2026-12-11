@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 use crate::review::{self, Decision};
+use crate::stream;
 use std::{
     fs,
     io::{Read, Write},
@@ -50,7 +51,9 @@ impl Default for Config {
 
 pub enum Event {
     Activity(String),
-    Reasoning(String),
+    RoundStarted,
+    Delta { reasoning: bool, text: String },
+    RoundTools,
     ToolStarted { title: String, detail: String },
     ToolFinished { detail: String, success: bool },
     Tokens(u64),
@@ -129,9 +132,11 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
     let max_rounds = config.max_rounds.clamp(1, 128);
     for round in 1..=max_rounds {
         check_cancel(cancel)?;
+        let _ = tx.send(Event::RoundStarted);
         status(tx, format!("Model request {round}/{max_rounds}"));
         let mut request = json!({"model":config.model,"messages":messages,
-            "tools":definitions,"tool_choice":"auto","stream":false,
+            "tools":definitions,"tool_choice":"auto","stream":true,
+            "stream_options":{"include_usage":true},
             "temperature":config.temperature,"top_p":config.top_p,"max_tokens":config.max_tokens});
         if config.managed {
             request["top_k"] = json!(config.top_k);
@@ -139,7 +144,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
             request["repeat_penalty"] = json!(config.repeat_penalty);
         }
         let mut req = http.post(&format!("{endpoint}/chat/completions"))
-            .set("Content-Type", "application/json");
+            .set("Content-Type", "application/json").set("Accept", "text/event-stream");
         let key = if config.managed { config.api_key.clone() } else { std::env::var("AGENTHERA_API_KEY").ok() };
         if let Some(key) = key.filter(|k| !k.is_empty()) {
             req = req.set("Authorization", &format!("Bearer {key}"));
@@ -147,29 +152,19 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
         let response = req.send_string(&request.to_string()).map_err(|e| {
             format!("Model request failed: {e}. Confirm the endpoint, loaded model and tool calling support.")
         })?;
-        let mut body = String::new();
-        response.into_reader().take(4 * 1024 * 1024).read_to_string(&mut body)
-            .map_err(|e| e.to_string())?;
+        let is_sse = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
+        let completion = stream::read(response.into_reader(), is_sse, cancel, |reasoning, text| {
+            let _ = tx.send(Event::Delta { reasoning, text: text.to_owned() });
+        })?;
         check_cancel(cancel)?;
-        let data: Value = serde_json::from_str(&body).map_err(|e| format!("Model response: {e}"))?;
-        if let Some(n) = data["usage"]["total_tokens"].as_u64() {
-            let _ = tx.send(Event::Tokens(n));
-        }
-        let msg = data["choices"][0]["message"].clone();
-        if !msg.is_object() { return Err("Missing assistant message in model response.".into()); }
-        let (reasoning, answer) = response_text(&msg);
-        if !reasoning.trim().is_empty() {
-            let _ = tx.send(Event::Reasoning(reasoning));
-        }
-        let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
+        let answer = completion.answer;
+        let calls = completion.calls;
         if calls.is_empty() {
             return if answer.trim().is_empty() { Err("Model returned no answer or tool calls.".into()) } else { Ok(answer) };
         }
-        if calls.len() > 16 { return Err("Model exceeded the per-request tool limit.".into()); }
-        if !answer.trim().is_empty() {
-            let _ = tx.send(Event::Reasoning(answer.clone()));
-        }
-        messages.push(json!({"role":"assistant","content":msg["content"],"tool_calls":calls}));
+        let _ = tx.send(Event::RoundTools);
+        messages.push(json!({"role":"assistant","content":if answer.is_empty() { Value::Null } else { json!(answer) },"tool_calls":calls}));
         for call in calls {
             check_cancel(cancel)?;
             let id = call["id"].as_str().ok_or("Tool call has no ID.")?;
@@ -197,20 +192,6 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
         }
     }
     Err("Maximum agent rounds reached. Start a follow-up task to continue.".into())
-}
-
-fn response_text(msg: &Value) -> (String, String) {
-    let mut reasoning = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str())
-        .unwrap_or("").to_owned();
-    let mut answer = msg["content"].as_str().unwrap_or("").to_owned();
-    // Some local models return explicit think tags rather than a separate field.
-    if let Some(rest) = answer.trim_start().strip_prefix("<think>") {
-        if let Some((thought, text)) = rest.split_once("</think>") {
-            if reasoning.is_empty() { reasoning = thought.trim().to_owned(); }
-            answer = text.trim_start().to_owned();
-        }
-    }
-    (reasoning, answer)
 }
 
 fn tool_description(name: &str, args: Option<&Value>) -> (String, String) {
@@ -425,13 +406,6 @@ fn command(root: &Path, program: &str, args: &[String], cancel: &AtomicBool)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn separates_exposed_reasoning() {
-        assert_eq!(response_text(&json!({"content":"<think>plan</think>answer"})), ("plan".into(), "answer".into()));
-        assert_eq!(response_text(&json!({"reasoning_content":"plan","content":"answer"})), ("plan".into(), "answer".into()));
-        assert_eq!(response_text(&json!({"content":"normal text"})), (String::new(), "normal text".into()));
-    }
 
     #[test]
     fn rejects_escaping_paths() {

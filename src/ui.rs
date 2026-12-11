@@ -56,6 +56,8 @@ pub struct Agenthera {
     activities: Vec<String>,
     files: Vec<String>,
     rx: Option<mpsc::Receiver<Event>>,
+    live_answer: Option<usize>,
+    live_reasoning: Option<usize>,
     cancel: Arc<AtomicBool>,
     approval: Option<Approval>,
     started: Option<Instant>,
@@ -116,6 +118,7 @@ impl Agenthera {
             sessions: vec![session()], selected: 0, rename: None, delete: None, draft: String::new(),
             markdown: CommonMarkCache::default(), preview: false,
             settings: false, right_tab: 0, activities: Vec::new(), files: Vec::new(), rx: None,
+            live_answer: None, live_reasoning: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
             elapsed: Duration::ZERO, tokens: 0, status: "Ready".into(), failed: false,
         };
@@ -188,6 +191,8 @@ impl Agenthera {
         self.cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
+        self.live_answer = None;
+        self.live_reasoning = None;
         agent::launch(config, history, tx, self.cancel.clone());
     }
 
@@ -201,11 +206,24 @@ impl Agenthera {
         self.elapsed = self.started.take().map(|t| t.elapsed()).unwrap_or_default();
         self.rx = None;
         self.approval = None;
-        let (role, text) = match result {
-            Ok(text) => { self.status = "Completed".into(); ("assistant", text) }
-            Err(error) => { self.status = "Stopped / error".into(); self.failed = true; ("error", error) }
-        };
-        self.sessions[self.selected].messages.push(Message::new(role, text));
+        let chat = &mut self.sessions[self.selected];
+        match result {
+            Ok(text) => {
+                self.status = "Completed".into();
+                if let Some(message) = self.live_answer.take().and_then(|i| chat.messages.get_mut(i)) {
+                    message.text = text;
+                } else { chat.messages.push(Message::new("assistant", text)); }
+            }
+            Err(error) => {
+                self.status = "Stopped / error".into();
+                self.failed = true;
+                if let Some(message) = self.live_answer.take().and_then(|i| chat.messages.get_mut(i)) {
+                    message.role = "progress";
+                }
+                chat.messages.push(Message::new("error", error));
+            }
+        }
+        self.live_reasoning = None;
         self.refresh_files();
     }
 
@@ -221,8 +239,29 @@ impl Agenthera {
             match event {
                 Event::Activity(s) => { self.status = s.clone(); self.activities.push(s); }
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
-                Event::Reasoning(text) => {
-                    self.sessions[self.selected].push_activity(Message::new("reasoning", text));
+                Event::RoundStarted => {
+                    self.live_answer = None;
+                    self.live_reasoning = None;
+                }
+                Event::Delta { reasoning, text } => {
+                    let chat = &mut self.sessions[self.selected];
+                    let slot = if reasoning { &mut self.live_reasoning } else { &mut self.live_answer };
+                    if let Some(index) = *slot {
+                        chat.messages[index].text.push_str(&text);
+                    } else {
+                        *slot = Some(chat.messages.len());
+                        if reasoning { chat.push_activity(Message::new("reasoning", text)); }
+                        else { chat.messages.push(Message::new("assistant", text)); }
+                    }
+                    if !self.cancel.load(Ordering::Relaxed) {
+                        self.status = if reasoning { "Reasoning".into() } else { "Generating response".into() };
+                    }
+                }
+                Event::RoundTools => {
+                    if let Some(index) = self.live_answer.take() {
+                        self.sessions[self.selected].messages[index].role = "progress";
+                    }
+                    self.live_reasoning = None;
                 }
                 Event::ToolStarted { title, detail } => {
                     self.sessions[self.selected].push_activity(Message {
@@ -316,7 +355,7 @@ impl Agenthera {
                                     }
                                     if ui.button("Copy transcript").clicked() {
                                         let transcript = session.messages.iter().map(|m| format!("{}: {}",
-                                            match m.role { "user" => "You", "assistant" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", _ => "Error" },
+                                            match m.role { "user" => "You", "assistant" | "progress" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", _ => "Error" },
                                             m.text)).collect::<Vec<_>>().join("\n\n");
                                         ui.ctx().copy_text(transcript);
                                         ui.close();
@@ -592,8 +631,8 @@ impl Agenthera {
                                     });
                                 });
                             } else {
-                                ui.label(RichText::new(if message.role == "assistant" { "Agenthera" } else { "Task error" })
-                                    .strong().color(if message.role == "assistant" { PURPLE } else { RED }));
+                                ui.label(RichText::new(if message.role == "assistant" || message.role == "progress" { "Agenthera" } else { "Task error" })
+                                    .strong().color(if message.role == "assistant" || message.role == "progress" { PURPLE } else { RED }));
                                 render_message(ui, &mut self.markdown, &message.text);
                             }
                         });
@@ -856,7 +895,7 @@ impl eframe::App for Agenthera {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
         self.runtime.poll();
-        if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(100)); }
+        if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(if self.busy() { 33 } else { 100 })); }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -868,7 +907,7 @@ impl eframe::App for Agenthera {
         if self.settings { self.settings(&ctx); }
         self.approval(&ctx);
         self.conversation_dialogs(&ctx);
-        if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(100)); }
+        if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(if self.busy() { 33 } else { 100 })); }
     }
 }
 

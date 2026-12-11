@@ -1,0 +1,247 @@
+//! Incremental OpenAI compatible chat completion decoding.
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const LIMIT: u64 = 4 * 1024 * 1024;
+const MAX_CALLS: usize = 16;
+const OPEN: &str = "<think>";
+const CLOSE: &str = "</think>";
+
+#[derive(Default)]
+struct Call { id: String, name: String, arguments: String }
+#[derive(Default)]
+enum Phase { #[default] Start, Think, Answer }
+#[derive(Default)]
+struct Text {
+    phase: Phase,
+    pending: String,
+    answer: String,
+    reasoning: String,
+    native_reasoning: bool,
+}
+impl Text {
+    fn emit(&mut self, reasoning: bool, s: &str, publish: &mut impl FnMut(bool, &str)) {
+        if s.is_empty() { return; }
+        if reasoning { self.reasoning.push_str(s); } else { self.answer.push_str(s); }
+        publish(reasoning, s);
+    }
+    fn native(&mut self, s: &str, publish: &mut impl FnMut(bool, &str)) {
+        if !s.is_empty() {
+            self.native_reasoning = true;
+            self.emit(true, s, publish);
+        }
+    }
+    fn content(&mut self, s: &str, end: bool, publish: &mut impl FnMut(bool, &str)) {
+        self.pending.push_str(s);
+        loop {
+            match self.phase {
+                Phase::Start => {
+                    let trimmed = self.pending.trim_start();
+                    if trimmed.starts_with(OPEN) {
+                        self.pending = trimmed[OPEN.len()..].to_owned();
+                        self.phase = Phase::Think;
+                    } else if !end && OPEN.starts_with(trimmed) {
+                        return;
+                    } else { self.phase = Phase::Answer; }
+                }
+                Phase::Think => {
+                    if let Some(i) = self.pending.find(CLOSE) {
+                        let thought = self.pending[..i].to_owned();
+                        self.pending.drain(..i + CLOSE.len());
+                        if !self.native_reasoning { self.emit(true, &thought, publish); }
+                        self.phase = Phase::Answer;
+                    } else {
+                        // Hold only a possible split closing tag, not the full thought.
+                        let hold = if end { 0 } else {
+                            (1..CLOSE.len()).rev().find(|&n| self.pending.ends_with(&CLOSE[..n])).unwrap_or(0)
+                        };
+                        let take = self.pending.len() - hold;
+                        let thought: String = self.pending.drain(..take).collect();
+                        if !self.native_reasoning { self.emit(true, &thought, publish); }
+                        return;
+                    }
+                }
+                Phase::Answer => {
+                    let text = std::mem::take(&mut self.pending);
+                    self.emit(false, &text, publish);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Completion {
+    pub answer: String,
+    pub calls: Vec<Value>,
+    pub usage: Option<u64>,
+}
+
+#[derive(Default)]
+struct Decoder {
+    text: Text,
+    calls: Vec<Option<Call>>,
+    usage: Option<u64>,
+    finish: Option<String>,
+    done: bool,
+    saw_choice: bool,
+}
+fn append(target: &mut String, value: &Value) {
+    if let Some(s) = value.as_str() { target.push_str(s); }
+}
+
+impl Decoder {
+    fn event(&mut self, data: &str, publish: &mut impl FnMut(bool, &str)) -> Result<(), String> {
+        if data.trim() == "[DONE]" { self.done = true; return Ok(()); }
+        let v: Value = serde_json::from_str(data).map_err(|e| format!("Invalid stream JSON: {e}"))?;
+        if let Some(error) = v.get("error") { return Err(format!("Model stream error: {error}")); }
+        if let Some(n) = v["usage"]["total_tokens"].as_u64() { self.usage = Some(n); }
+        let Some(choice) = v["choices"].as_array().and_then(|a| a.iter().find(|c| c["index"].as_u64().unwrap_or(0) == 0)) else { return Ok(()); };
+        self.saw_choice = true;
+        if let Some(reason) = choice["finish_reason"].as_str() { self.finish = Some(reason.to_owned()); }
+        let delta = &choice["delta"];
+        if let Some(s) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()) {
+            self.text.native(s, publish);
+        }
+        if let Some(s) = delta["content"].as_str() { self.text.content(s, false, publish); }
+        if let Some(calls) = delta["tool_calls"].as_array() {
+            for part in calls {
+                let index = part["index"].as_u64().ok_or("Missing streamed tool call index")?;
+                if index >= MAX_CALLS as u64 { return Err("Model exceeded the per-request tool limit.".into()); }
+                let index = index as usize;
+                self.calls.resize_with(self.calls.len().max(index + 1), || None);
+                let call = self.calls[index].get_or_insert_with(Call::default);
+                append(&mut call.id, &part["id"]);
+                append(&mut call.name, &part["function"]["name"]);
+                append(&mut call.arguments, &part["function"]["arguments"]);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, publish: &mut impl FnMut(bool, &str)) -> Result<Completion, String> {
+        if !self.saw_choice || (!self.done && self.finish.is_none()) {
+            return Err("Model stream ended before completion.".into());
+        }
+        self.text.content("", true, publish);
+        if !self.calls.is_empty() && !matches!(self.finish.as_deref(), Some("tool_calls" | "stop")) {
+            return Err("Model did not finish generating tool calls. No incomplete calls were executed.".into());
+        }
+        let calls = self.calls.into_iter().map(|c| {
+            let c = c.ok_or("Missing streamed tool call")?;
+            if c.id.is_empty() || c.name.is_empty() { return Err("Incomplete streamed tool call".into()); }
+            let args: Value = serde_json::from_str(&c.arguments).map_err(|e| format!("Incomplete tool arguments: {e}"))?;
+            if !args.is_object() { return Err("Tool arguments must be a JSON object.".into()); }
+            Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
+        }).collect::<Result<Vec<_>, String>>()?;
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage })
+    }
+}
+
+fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) { Err("Task cancelled.".into()) } else { Ok(()) }
+}
+
+pub fn read(
+    reader: impl Read, event_stream: bool, cancel: &AtomicBool,
+    mut publish: impl FnMut(bool, &str),
+) -> Result<Completion, String> {
+    let mut reader = BufReader::new(reader.take(LIMIT + 1));
+    if !event_stream {
+        let mut body = String::new();
+        reader.read_to_string(&mut body).map_err(|e| format!("Model response: {e}"))?;
+        cancelled(cancel)?;
+        if body.len() as u64 > LIMIT { return Err("Model response exceeded size limit.".into()); }
+        let v: Value = serde_json::from_str(&body).map_err(|e| format!("Model response: {e}"))?;
+        if let Some(e) = v.get("error") { return Err(format!("Model response error: {e}")); }
+        let choice = &v["choices"][0];
+        let msg = &choice["message"];
+        if !msg.is_object() { return Err("Missing assistant message.".into()); }
+        let mut text = Text::default();
+        if let Some(s) = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()) { text.native(s, &mut publish); }
+        if let Some(s) = msg["content"].as_str() { text.content(s, true, &mut publish); }
+        let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
+        if !calls.is_empty() && matches!(choice["finish_reason"].as_str(), Some("length" | "content_filter")) {
+            return Err("Incomplete tool calls were not executed.".into());
+        }
+        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64() });
+    }
+    let mut decoder = Decoder::default();
+    let mut line = String::new();
+    let mut data = String::new();
+    let mut bytes = 0u64;
+    loop {
+        cancelled(cancel)?;
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| format!("Model stream: {e}"))?;
+        cancelled(cancel)?;
+        bytes += n as u64;
+        if bytes > LIMIT { return Err("Model stream exceeded size limit.".into()); }
+        if n == 0 {
+            if !data.is_empty() { decoder.event(&data, &mut publish)?; }
+            break;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            if !data.is_empty() {
+                decoder.event(&data, &mut publish)?;
+                data.clear();
+                if decoder.done { break; }
+            }
+        } else if let Some(value) = line.strip_prefix("data:") {
+            if !data.is_empty() { data.push('\n'); }
+            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+        }
+    }
+    decoder.finish(&mut publish)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stream(events: &[Value], done: bool) -> String {
+        let mut s = events.iter().map(|e| format!("data: {e}\r\n\r\n")).collect::<String>();
+        if done { s.push_str("data: [DONE]\r\n\r\n"); }
+        s
+    }
+    fn delta(d: Value) -> Value { json!({"choices":[{"index":0,"delta":d}]}) }
+    #[test]
+    fn streams_text_and_split_think_tags() {
+        let source = stream(&[
+            delta(json!({"content":"<thi"})), delta(json!({"content":"nk>plan</th"})),
+            delta(json!({"content":"ink>Hello "})), delta(json!({"content":"world"})),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":12}}),
+        ], true);
+        let mut updates = vec![];
+        let result = read(source.as_bytes(), true, &AtomicBool::new(false), |r,s| updates.push((r,s.to_owned()))).unwrap();
+        assert_eq!(result.answer, "Hello world");
+        assert_eq!(result.usage, Some(12));
+        assert_eq!(updates, vec![(true,"plan".into()),(false,"Hello ".into()),(false,"world".into())]);
+    }
+    #[test]
+    fn assembles_fragmented_tool_calls_by_index() {
+        let source = stream(&[
+            delta(json!({"reasoning_content":"plan","tool_calls":[{"index":0,"id":"call_","function":{"name":"read_","arguments":"{\"path\":"}}]})),
+            delta(json!({"tool_calls":[{"index":0,"id":"1","function":{"name":"file","arguments":"\"main.rs\"}"}}]})),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ], true);
+        let result = read(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{}).unwrap();
+        assert_eq!(result.calls[0]["id"], "call_1");
+        assert_eq!(result.calls[0]["function"]["name"], "read_file");
+        assert_eq!(result.calls[0]["function"]["arguments"], "{\"path\":\"main.rs\"}");
+    }
+    #[test]
+    fn rejects_incomplete_or_cancelled_streams() {
+        let source = stream(&[delta(json!({"content":"partial"}))], false);
+        assert!(read(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{}).is_err());
+        assert!(read(source.as_bytes(), true, &AtomicBool::new(true), |_,_|{}).is_err());
+        let source = stream(&[
+            delta(json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"run_command","arguments":"{"}}]})),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]})
+        ], true);
+        assert!(read(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{}).is_err());
+    }
+}
