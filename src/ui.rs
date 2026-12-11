@@ -1032,7 +1032,7 @@ impl Agenthera {
         let semantic_busy = self.semantic.active() || (!busy && self.inference_gate.load(Ordering::Acquire));
         let can_send = !busy && !semantic_busy && !self.draft.trim().is_empty();
         let mut send = false;
-        Frame::default().fill(BUTTON).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
+        Frame::default().fill(Color32::from_rgb(5, 6, 7)).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
             .inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
