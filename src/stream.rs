@@ -95,6 +95,7 @@ struct Decoder {
     finish: Option<String>,
     done: bool,
     saw_choice: bool,
+    changed: [bool; MAX_CALLS],
 }
 fn append(target: &mut String, value: &Value) {
     if let Some(s) = value.as_str() { target.push_str(s); }
@@ -115,7 +116,8 @@ impl Decoder {
             self.text.native(s, publish);
         }
         if let Some(s) = delta["content"].as_str() { self.text.content(s, false, publish); }
-        if let Some(calls) = delta["tool_calls"].as_array() {
+        if !delta["tool_calls"].is_null() {
+            let calls = delta["tool_calls"].as_array().ok_or("Invalid streamed tool call list")?;
             for part in calls {
                 let index = part["index"].as_u64().ok_or("Missing streamed tool call index")?;
                 if index >= MAX_CALLS as u64 { return Err("Model exceeded the per-request tool limit.".into()); }
@@ -124,9 +126,19 @@ impl Decoder {
                 let call = self.calls[index].get_or_insert_with(Call::default);
                 append(&mut call.id, &part["id"]);
                 append(&mut call.name, &part["function"]["name"]);
-                append(&mut call.arguments, &part["function"]["arguments"]);
-                tool_delta(index, part["function"]["name"].as_str().unwrap_or(""),
-                    part["function"]["arguments"].as_str().unwrap_or(""));
+                let encoded;
+                let fragment = match &part["function"]["arguments"] {
+                    Value::Null => "",
+                    Value::String(s) => s.as_str(),
+                    args @ Value::Object(_) if call.arguments.is_empty() => {
+                        encoded = args.to_string();
+                        &encoded
+                    }
+                    _ => return Err("Invalid streamed tool arguments".into()),
+                };
+                call.arguments.push_str(fragment);
+                self.changed[index] = true;
+                tool_delta(index, part["function"]["name"].as_str().unwrap_or(""), fragment);
             }
         }
         Ok(())
@@ -188,8 +200,6 @@ impl Decoder {
         let calls = self.calls.into_iter().map(|c| {
             let c = c.ok_or("Missing streamed tool call")?;
             if c.id.is_empty() || c.name.is_empty() { return Err("Incomplete streamed tool call".into()); }
-            let args: Value = serde_json::from_str(&c.arguments).map_err(|e| format!("Incomplete tool arguments: {e}"))?;
-            if !args.is_object() { return Err("Tool arguments must be a JSON object.".into()); }
             Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
         }).collect::<Result<Vec<_>, String>>()?;
         let calls = validate_calls(calls)?;
@@ -297,10 +307,6 @@ pub fn read_agent_checked(
         cancelled(cancel)?;
         bytes += n as u64;
         if bytes > LIMIT { return Err("Model stream exceeded size limit.".into()); }
-        if n == 0 {
-            if !data.is_empty() { decoder.event(&data, &mut publish, &mut tool_delta)?; }
-            break;
-        }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             if !data.is_empty() {
@@ -315,11 +321,13 @@ pub fn read_agent_checked(
                     return Ok(decoder.deferred(&mut publish));
                 }
                 for (index, call) in decoder.calls.iter().enumerate() {
+                    if !std::mem::take(&mut decoder.changed[index]) { continue; }
                     if let Some(call) = call {
                         preflight(index, &call.name, &call.arguments)?;
                     }
                 }
             }
+            if n == 0 { break; }
         } else if let Some(value) = line.strip_prefix("data:") {
             if !data.is_empty() { data.push('\n'); }
             data.push_str(value.strip_prefix(' ').unwrap_or(value));
@@ -376,6 +384,24 @@ mod tests {
         assert_eq!(fragments[0], (0, "write_file".into(), "{\"path\":".into()));
         assert_eq!(fragments[1].2, "\"main.rs\"}");
         assert_eq!(result.calls[0]["function"]["arguments"], "{\"path\":\"main.rs\"}");
+    }
+
+    #[test]
+    fn object_arguments_reach_preflight_once_even_at_eof() {
+        let call = json!({"index":0,"id":"a","function":{"name":"read_file","arguments":{"path":"main.rs"}}});
+        let event = json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]});
+        for source in [format!("data: {event}"), stream(&[event, json!({"choices":[],"usage":{"total_tokens":10}})], true)] {
+            let mut checked = 0;
+            let result = read_agent_checked(source.as_bytes(), true, &AtomicBool::new(false), false,
+                |_,_|{}, |_,_,_|{}, |_, name, raw| {
+                    assert_eq!(name, "read_file");
+                    assert_eq!(raw, r#"{"path":"main.rs"}"#);
+                    checked += 1;
+                    Ok(())
+                }).unwrap();
+            assert_eq!(checked, 1);
+            assert_eq!(result.calls.len(), 1);
+        }
     }
 
     #[test]

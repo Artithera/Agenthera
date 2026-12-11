@@ -12,11 +12,8 @@ pub(crate) fn excerpt(text: &str, limit: usize) -> String {
     format!("{} …", &text[..end])
 }
 
-fn estimate(messages: &[Value], tools: &[Value]) -> u64 {
-    // JSON escapes and template overhead vary by model. This conservative
-    // estimate is calibrated against provider usage when available.
-    let bytes: usize = messages.iter().chain(tools).map(|v| v.to_string().len() + 12).sum();
-    (bytes as u64).div_ceil(3) + 64
+fn message_bytes(v: &Value) -> u64 {
+    v.to_string().len() as u64 + 12
 }
 fn role(v: &Value) -> &str { v["role"].as_str().unwrap_or("") }
 
@@ -74,11 +71,12 @@ impl Context {
         }
         if total >= self.capacity * 95 / 100 { self.force = true; }
     }
-    fn tokens(&self, messages: &[Value], tools: &[Value]) -> u64 {
-        estimate(messages, tools).saturating_mul(self.scale).div_ceil(1000)
+    fn tokens(&self, bytes: u64) -> u64 {
+        // Calibrate serialized bytes against provider usage.
+        (bytes.div_ceil(3) + 64).saturating_mul(self.scale).div_ceil(1000)
     }
     fn reserve(&self, requested: Option<u32>) -> u64 {
-        let preferred = (self.capacity / 4).max(64).min(2048);
+        let preferred = (self.capacity / 4).clamp(64, 2048);
         preferred.min(requested.map_or(preferred, u64::from)).max(32)
     }
     pub fn remaining_output(&self, prompt: u64) -> u32 {
@@ -105,61 +103,70 @@ impl Context {
             self.notes.remove(0);
         }
     }
-    pub fn prepare(&mut self, messages: &mut Vec<Value>, tools: &[Value], requested: Option<u32>) -> Result<u64, String> {
-        let before = self.tokens(messages, tools);
-        let threshold = self.capacity * 95 / 100;
+    pub fn prepare(&mut self, messages: &mut Vec<Value>, tools: &[Value], requested: Option<u32>, extra: u64) -> Result<u64, String> {
+        let sizes: Vec<_> = messages.iter().map(message_bytes).collect();
+        let tool_bytes = tools.iter().map(message_bytes).sum::<u64>();
+        let before = self.tokens(tool_bytes + sizes.iter().sum::<u64>());
+        // Account for transient instructions and pixels before choosing history.
+        let threshold = (self.capacity * 95 / 100).saturating_sub(extra);
         let reserve = self.reserve(requested);
         if !self.force && before + reserve < threshold { return Ok(before); }
         self.force = false;
         let current = messages.iter().rposition(|m| role(m) == "user").ok_or("No current user objective in context.")?;
         if current == 0 { return Err("Missing system instructions.".into()); }
-        let system = messages[0].clone();
-        // Historical chats have no native tool pairs; current execution does.
-        // Preserve whole groups, never leave a tool result without its call.
         for message in &messages[1..current] { self.push_note(describe_group(std::slice::from_ref(message))); }
-        let mut groups: Vec<Vec<Value>> = Vec::new();
-        for message in messages.iter().skip(current + 1) {
-            if role(message) == "tool" {
-                if let Some(group) = groups.last_mut() { group.push(message.clone()); }
-            } else { groups.push(vec![message.clone()]); }
+        // Each boundary starts a complete assistant/result group. Count each
+        // serialized message once and move the retained suffix only at commit.
+        let mut groups = Vec::new();
+        for (i, message) in messages.iter().enumerate().skip(current + 1) {
+            if role(message) != "tool" { groups.push(i); }
         }
+        groups.push(messages.len());
+        let base = |ctx: &Self| tool_bytes + sizes[0] + message_bytes(&ctx.checkpoint_user());
         let target = (self.capacity * 70 / 100).min(threshold.saturating_sub(reserve));
-        if self.tokens(&[system.clone(), self.checkpoint_user()], tools) > target {
+        let latest = groups.iter().rev().nth(1).map_or(0, |&i| sizes[i..].iter().sum());
+        if self.tokens(base(self) + latest) > target {
             if let Some(fallback) = self.fallback_user.take() { self.original_user = fallback; }
         }
-        let mut kept = 0;
-        for index in (0..groups.len()).rev() {
-            let mut candidate = vec![system.clone(), self.checkpoint_user()];
-            for group in &groups[index..] { candidate.extend(group.iter().cloned()); }
-            if self.tokens(&candidate, tools) > target { break; }
-            kept += 1;
+        // Prefer the latest real tool output over a summary that forces a
+        // reread. Keep room for a short call and the normal template margin.
+        let minimum = reserve.min(256);
+        let bare = tool_bytes + sizes[0] + message_bytes(&self.original_user);
+        if self.tokens(bare + latest) + minimum < threshold {
+            while !self.notes.is_empty() && self.tokens(base(self) + latest) + minimum >= threshold {
+                self.notes.remove(0);
+            }
         }
-        for group in &groups[..groups.len().saturating_sub(kept)] { self.push_note(describe_group(group)); }
-        let build = |this: &Self, kept: usize| {
-            let mut next = vec![system.clone(), this.checkpoint_user()];
-            for group in &groups[groups.len().saturating_sub(kept)..] { next.extend(group.iter().cloned()); }
-            next
-        };
-        let mut next = build(self, kept);
-        while self.tokens(&next, tools) + reserve >= threshold {
-            if kept > 0 {
-                let index = groups.len() - kept;
-                self.push_note(describe_group(&groups[index]));
-                kept -= 1;
-            } else if let Some(fallback) = self.fallback_user.take() {
+        let mut first = groups.len() - 1;
+        let mut retained = 0;
+        let fixed = base(self);
+        while first > 0 {
+            let bytes = sizes[groups[first - 1]..groups[first]].iter().sum::<u64>();
+            let tokens = self.tokens(fixed + retained + bytes);
+            if tokens > target && (retained != 0 || tokens + minimum >= threshold) { break; }
+            retained += bytes;
+            first -= 1;
+        }
+        for pair in groups[..=first].windows(2) {
+            self.push_note(describe_group(&messages[pair[0]..pair[1]]));
+        }
+        let mut after = self.tokens(base(self) + retained);
+        let reserve = if retained > 0 && self.tokens(fixed + retained) > target { minimum } else { reserve };
+        while after + reserve >= threshold {
+            if let Some(fallback) = self.fallback_user.take() {
                 self.original_user = fallback;
             } else if !self.notes.is_empty() {
                 self.notes.remove(0);
             } else { break; }
-            next = build(self, kept);
+            after = self.tokens(base(self) + retained);
         }
-        let after = self.tokens(&next, tools);
         if after + reserve >= threshold {
             // Never truncate the current user objective or system policy to
             // fit. The configured capacity must accommodate those inputs.
             return Err(format!("Current objective and required instructions exceed the available context ({after}/{} estimated tokens). Increase model context or shorten the request.", self.capacity));
         }
-        *messages = next;
+        messages.drain(2..groups[first]);
+        messages[1] = self.checkpoint_user();
         self.count = self.count.saturating_add(1);
         Ok(after)
     }
@@ -168,6 +175,18 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn latest_page_survives_compaction_with_a_small_output_window() {
+        let mut messages = vec![json!({"role":"system","content":"policy"}),
+            json!({"role":"user","content":"objective"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a"}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"x".repeat(9500)})];
+        let mut context = Context::new(4096, &messages, None);
+        let original = messages.clone();
+        let used = context.prepare(&mut messages, &[], Some(2048), 100).unwrap();
+        assert!(used + 100 + 256 < 4096 * 95 / 100);
+        assert_eq!(original, messages);
+    }
     #[test]
     fn compaction_preserves_objective_and_tool_boundaries() {
         let objective = "Fix the current project";
@@ -179,7 +198,7 @@ mod tests {
             json!({"role":"assistant","tool_calls":[{"id":"recent","function":{"name":"read_file","arguments":"{\"path\":\"b.rs\"}"}}]}),
             json!({"role":"tool","tool_call_id":"recent","content":"fn main() {}"})];
         let mut context = Context::new(4096, &messages, None);
-        let used = context.prepare(&mut messages, &[], Some(512)).unwrap();
+        let used = context.prepare(&mut messages, &[], Some(512), 0).unwrap();
         assert!(used < 4096 * 95 / 100);
         assert_eq!(context.count(), 1);
         assert!(messages[1]["content"].as_str().unwrap().contains(objective));
@@ -190,7 +209,7 @@ mod tests {
             }
         }
         context.observe(used, 4000, Some(200));
-        assert!(context.prepare(&mut messages, &[], Some(512)).is_ok());
+        assert!(context.prepare(&mut messages, &[], Some(512), 0).is_ok());
         assert_eq!(context.count(), 2);
     }
     #[test]
@@ -198,7 +217,7 @@ mod tests {
         let mut messages = vec![json!({"role":"system","content":"policy"}),
             json!({"role":"user","content":format!("Exact current request\n{}", "inventory ".repeat(3000))})];
         let mut context = Context::new(4096, &messages, Some("Exact current request\nInventory compacted; inspect the workspace.".into()));
-        assert!(context.prepare(&mut messages, &[], Some(1024)).is_ok());
+        assert!(context.prepare(&mut messages, &[], Some(1024), 0).is_ok());
         assert!(messages[1]["content"].as_str().unwrap().contains("Exact current request"));
         assert!(messages[1]["content"].as_str().unwrap().contains("Inventory compacted"));
     }
