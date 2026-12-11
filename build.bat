@@ -37,11 +37,46 @@ if not exist "Cargo.toml" (
 )
 
 echo [1/2] Updating repository...
-git pull --ff-only
-if errorlevel 1 (
-    echo [ERROR] Git pull failed. No build was attempted.
-    goto failed
+set "UPDATE_MODE=pull"
+git for-each-ref --format="%%(HEAD) %%(upstream)" refs/heads/codex/ | findstr /b /l /c:"* refs/remotes/origin/codex/" >nul
+if errorlevel 1 goto update
+
+rem Refresh remote tracking refs before deciding whether the upstream is gone.
+git fetch --prune origin "refs/heads/codex/*:refs/remotes/origin/codex/*" "refs/heads/main:refs/remotes/origin/main"
+if errorlevel 1 goto update_failed
+set "UPDATE_MODE=tracked"
+git rev-parse --verify --quiet "@{upstream}" >nul
+if not errorlevel 1 goto update
+
+rem Only leave a completed branch when both local tips are already on main.
+git merge-base --is-ancestor HEAD refs/remotes/origin/main
+if errorlevel 1 goto manual
+git merge-base --is-ancestor refs/heads/main refs/remotes/origin/main
+if errorlevel 1 goto manual
+rem A successful status adds exactly one sentinel line after any changes.
+set "CLEAN="
+for /f "delims=" %%F in ('git status --porcelain -unormal ^&^& echo clean') do (
+    if defined CLEAN goto manual
+    if not "%%F"=="clean" goto manual
+    set "CLEAN=1"
 )
+if not defined CLEAN goto update_failed
+set "UPDATE_MODE=recover"
+
+:update
+rem Read the rest of the successful path before Git can replace this batch file.
+(
+if "%UPDATE_MODE%"=="recover" (
+    echo The tracked branch was removed after merge. Returning to main...
+    git switch --no-overwrite-ignore main
+    if errorlevel 1 goto update_failed
+    git merge --ff-only refs/remotes/origin/main
+) else if "%UPDATE_MODE%"=="tracked" (
+    git merge --ff-only "@{upstream}"
+) else (
+    git pull --ff-only
+)
+if errorlevel 1 goto update_failed
 
 echo.
 echo [2/2] Building release...
@@ -56,6 +91,15 @@ echo [SUCCESS] Update and release build completed.
 if exist "target\release\agenthera.exe" echo Executable: "%CD%\target\release\agenthera.exe"
 set "RESULT=0"
 goto finish
+)
+
+:manual
+echo [ERROR] The tracked branch is missing. Check local changes and unmerged commits.
+echo Run git status and review the branches before switching to main.
+goto failed
+
+:update_failed
+echo [ERROR] Git update failed. No build was attempted.
 
 :failed
 echo.
