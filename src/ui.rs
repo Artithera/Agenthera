@@ -17,6 +17,7 @@ const CARD: Color32 = Color32::from_rgb(28, 29, 35);
 const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
 const ACTIVITY_MAX_HEIGHT: f32 = 1200.0;
 const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 300.0;
+const REASONING_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -1064,7 +1065,11 @@ impl Agenthera {
                                         } else {
                                             activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, None, message.meter.label(false).as_deref());
                                             if message.expanded {
-                                                activity_body(ui, |ui| activity_text(ui, &mut self.markdown, &message.text));
+                                                egui::ScrollArea::vertical().id_salt("activity_body")
+                                                    .max_height(REASONING_ACTIVITY_MAX_HEIGHT)
+                                                    .min_scrolled_height(REASONING_ACTIVITY_MAX_HEIGHT)
+                                                    .auto_shrink([false, true]).stick_to_bottom(true)
+                                                    .show(ui, |ui| activity_text(ui, &mut self.markdown, &message.text));
                                             }
                                         }
                                     });

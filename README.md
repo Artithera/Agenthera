@@ -219,6 +219,7 @@ Tool names and arguments stream into activity cards as they are generated. Actua
 | Model response | 32 MiB |
 | Tool calls per model request | 16 |
 | Write activity content height | 300 logical pixels |
+| Reasoning activity content height | 200 logical pixels |
 | Other activity content height | 480 to 1200 logical pixels, depending on viewport |
 
 File writes use a temporary file in the destination directory and atomic replacement. Missing parent directories are created after approval. Transient Windows sharing violations receive up to five retries without deleting the original file. Interrupted or invalid tool generations retain their decoded preview and may retry up to three times. If a later call begins before the response terminates, a contiguous prefix of fully formed write calls can be recovered and processed through the normal approval policy; incomplete calls and interrupted commands are never executed. In sequential mode a model that starts a second call after completing a write has its response ended early so the first write can finish before generation resumes.
