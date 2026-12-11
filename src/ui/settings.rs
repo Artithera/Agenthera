@@ -474,7 +474,35 @@ ui.horizontal_wrapped(|ui| {
                                         ui.label("Batch");
                                         ui.add(egui::DragValue::new(&mut self.runtime_settings.batch).range(32..=4096).speed(32));
                                     });
-                                    ui.checkbox(&mut self.runtime_settings.flash, "Force flash attention (supported builds only)");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("K cache");
+                                        egui::ComboBox::from_id_salt("cache_type_k")
+                                            .selected_text(self.runtime_settings.cache_type_k.as_str())
+                                            .show_ui(ui, |ui| {
+                                                for kind in runtime::CacheType::ALL {
+                                                    ui.selectable_value(&mut self.runtime_settings.cache_type_k, kind, kind.as_str());
+                                                }
+                                            });
+                                        ui.label("V cache");
+                                        egui::ComboBox::from_id_salt("cache_type_v")
+                                            .selected_text(self.runtime_settings.cache_type_v.as_str())
+                                            .show_ui(ui, |ui| {
+                                                for kind in runtime::CacheType::ALL {
+                                                    ui.selectable_value(&mut self.runtime_settings.cache_type_v, kind, kind.as_str());
+                                                }
+                                            });
+                                    });
+                                    muted(ui, "KV cache precision controls context memory independently of model weight quantization. Lower precision can reduce memory use at a cost to quality. Supported types depend on your runtime, model and GPU.");
+                                    let required_flash = self.runtime_settings.cache_type_v.requires_flash();
+                                    if required_flash {
+                                        let mut enabled = true;
+                                        ui.add_enabled(false, egui::Checkbox::new(&mut enabled, "Flash attention (required by selected V cache)"));
+                                    } else {
+                                        ui.checkbox(&mut self.runtime_settings.flash, "Force flash attention (supported builds only)");
+                                    }
+                                    if required_flash {
+                                        muted(ui, "If model loading fails with this V cache type, select f16 or use a compatible runtime.");
+                                    }
                                 });
 });
                 } else {

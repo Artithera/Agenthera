@@ -9,6 +9,40 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheType {
+    F32,
+    #[default]
+    F16,
+    Bf16,
+    F8E4m3,
+    Q8_0,
+    Q5_0,
+    Q5_1,
+    Q4_0,
+    Q4_1,
+    Iq4Nl,
+}
+
+impl CacheType {
+    pub const ALL: [Self; 10] = [
+        Self::F32, Self::F16, Self::Bf16, Self::F8E4m3, Self::Q8_0,
+        Self::Q5_0, Self::Q5_1, Self::Q4_0, Self::Q4_1, Self::Iq4Nl,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32", Self::F16 => "f16", Self::Bf16 => "bf16",
+            Self::F8E4m3 => "f8_e4m3", Self::Q8_0 => "q8_0",
+            Self::Q5_0 => "q5_0", Self::Q5_1 => "q5_1", Self::Q4_0 => "q4_0",
+            Self::Q4_1 => "q4_1", Self::Iq4Nl => "iq4_nl",
+        }
+    }
+    pub fn requires_flash(self) -> bool {
+        !matches!(self, Self::F32 | Self::F16 | Self::Bf16)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -21,6 +55,8 @@ pub struct Settings {
     pub threads: u32,
     pub batch: u32,
     pub flash: bool,
+    pub cache_type_k: CacheType,
+    pub cache_type_v: CacheType,
 }
 
 const ROOT_MARKER: &str = ".agenthera-root";
@@ -69,6 +105,7 @@ impl Default for Settings {
             context: 4096, gpu_layers: 99,
             threads: std::thread::available_parallelism().map(|n| (n.get() / 2).max(1) as u32).unwrap_or(4),
             batch: 256, flash: false,
+            cache_type_k: CacheType::F16, cache_type_v: CacheType::F16,
         }
     }
 }
@@ -269,6 +306,14 @@ fn stopped(rx: &mpsc::Receiver<()>) -> bool {
     !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
 }
 
+fn configure_cache(cmd: &mut Command, settings: &Settings) {
+    cmd.args(["--cache-type-k", settings.cache_type_k.as_str(),
+        "--cache-type-v", settings.cache_type_v.as_str()]);
+    if settings.flash || settings.cache_type_v.requires_flash() {
+        cmd.args(["--flash-attn", "on"]);
+    }
+}
+
 fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Event>, logs: mpsc::SyncSender<String>) -> Result<(), String> {
     let model_path = resolve(&settings.model_path);
     let model = fs::canonicalize(&model_path).map_err(|e| format!("GGUF model {}: {e}", model_path.display()))?;
@@ -300,7 +345,7 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
             "--parallel", "1", "--jinja", "--alias", "agenthera-local"])
         .env("LLAMA_API_KEY", &key)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if settings.flash { cmd.args(["--flash-attn", "on"]); }
+    configure_cache(&mut cmd, &settings);
     // Do not inherit llama.cpp overrides from the environment.
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("LLAMA_ARG_") { cmd.env_remove(name); }
@@ -375,6 +420,36 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.executable, format!("runtime/{}", server_name()));
         assert_eq!(settings.model_dir, "models");
+    }
+
+    #[test]
+    fn cache_settings_default_and_round_trip() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.cache_type_k, CacheType::F16);
+        assert_eq!(old.cache_type_v, CacheType::F16);
+        let settings = Settings { cache_type_k: CacheType::Q8_0,
+            cache_type_v: CacheType::Q4_0, ..Settings::default() };
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.cache_type_k, CacheType::Q8_0);
+        assert_eq!(loaded.cache_type_v, CacheType::Q4_0);
+        for kind in CacheType::ALL {
+            assert_eq!(serde_json::from_str::<CacheType>(&serde_json::to_string(&kind).unwrap()).unwrap(), kind);
+        }
+    }
+
+    #[test]
+    fn cache_flags_keep_independent_types_and_enable_required_flash() {
+        let settings = Settings { cache_type_k: CacheType::Q8_0,
+            cache_type_v: CacheType::Q4_0, ..Settings::default() };
+        let mut cmd = Command::new("llama-server");
+        configure_cache(&mut cmd, &settings);
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(args, ["--cache-type-k", "q8_0", "--cache-type-v", "q4_0", "--flash-attn", "on"]);
+        let mut cmd = Command::new("llama-server");
+        configure_cache(&mut cmd, &Settings::default());
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(args, ["--cache-type-k", "f16", "--cache-type-v", "f16"]);
     }
 
     #[test]
