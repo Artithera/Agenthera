@@ -13,6 +13,7 @@ const SIDE: Color32 = Color32::from_rgb(19, 20, 25);
 const CARD: Color32 = Color32::from_rgb(28, 29, 35);
 const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
 const ACTIVITY_MAX_HEIGHT: f32 = 1200.0;
+const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 2000.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -752,7 +753,9 @@ impl Agenthera {
                                     });
                                 });
                             } else if matches!(message.role, "tool" | "reasoning" | "subagent") {
-                                centered(ui, (width * 0.82).max(width.min(240.0)), |ui| {
+                                let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
+                                let card_width = if writing { width } else { (width * 0.82).max(width.min(240.0)) };
+                                centered(ui, card_width, |ui| {
                                     card().inner_margin(9).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         if let Some(agent) = &message.subagent {
@@ -793,7 +796,7 @@ impl Agenthera {
                                             let metrics = tool.output_meter.label(true).or_else(|| message.meter.label(false));
                                             activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", tool.title, status), color, metrics.as_deref());
                                             if message.expanded {
-                                                activity_body(ui, |ui| {
+                                                activity_body_sized(ui, writing, |ui| {
                                                     if let Some(review) = &tool.review {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
@@ -1124,10 +1127,19 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
 }
 
 fn activity_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    // One bounded vertical scroll area per activity; header stays visible.
-    let height = (ui.ctx().content_rect().height() * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT);
-    egui::ScrollArea::vertical().id_salt("activity_body").max_height(height)
-        .auto_shrink([false, true]).stick_to_bottom(true).show(ui, body);
+    activity_body_sized(ui, false, body);
+}
+
+fn activity_body_sized(ui: &mut egui::Ui, writing: bool, body: impl FnOnce(&mut egui::Ui)) {
+    let viewport = ui.ctx().content_rect().height();
+    let height = if writing { (viewport * 2.0).clamp(800.0, WRITE_ACTIVITY_MAX_HEIGHT) }
+        else { (viewport * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT) };
+    let mut scroll = egui::ScrollArea::vertical().id_salt("activity_body").max_height(height)
+        .auto_shrink([false, true]).stick_to_bottom(true);
+    // A maximum alone cannot expand a nested scroll area beyond available space.
+    // Reserve the larger scrolling viewport for source previews, shrinking for short files.
+    if writing { scroll = scroll.min_scrolled_height(height); }
+    scroll.show(ui, body);
 }
 
 // Decode partial JSON strings in write_file arguments without executing or modifying them.
