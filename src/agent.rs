@@ -108,7 +108,7 @@ fn tools() -> Vec<Value> {
             json!({"path":{"type":"string"}}), &["path"]),
         tool("read_file", "Read a UTF-8 text file inside the workspace.",
             json!({"path":{"type":"string"}}), &["path"]),
-        tool("write_file", "Create or replace a workspace text file. Creates missing parent directories automatically inside the workspace, subject to the same approval policy as the file.",
+        tool("write_file", "Create or replace a workspace text file. Creates missing parent directories automatically inside the workspace, subject to the same approval policy as the file. Emit the path argument before content so the streaming preview can identify the file language.",
             json!({"path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
         tool("run_command", "Run an installed executable or explicit executable path. cwd is relative to the workspace root; program paths and arguments are relative to cwd. Each command is independent. Prefer cargo run with cwd set to the Rust project directory. Do not use cd or shell chaining. Subject to tool approval.",
             json!({"program":{"type":"string","description":"Installed tool name (cargo, git) or explicit executable path relative to cwd (./target/release/app.exe)"},"args":{"type":"array","items":{"type":"string"},"description":"Separate arguments, without shell quoting; paths relative to cwd"},"cwd":{"type":"string","description":"Existing workspace-relative directory, default ."}}),

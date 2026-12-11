@@ -769,7 +769,7 @@ impl Agenthera {
                                                 Some(result) => ("Interrupted / error", RED, result.elapsed),
                                             };
                                             activity_header(ui, &mut message.expanded,
-                                                &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, message.meter.label(false).as_deref());
+                                                &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref());
                                             if message.expanded {
                                                 activity_body(ui, |ui| {
                                                 if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
@@ -798,7 +798,18 @@ impl Agenthera {
                                                 Some(_) => ("Failed", RED),
                                             };
                                             let metrics = tool.output_meter.label(true).or_else(|| message.meter.label(false));
-                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", tool.title, status), color, metrics.as_deref());
+                                            let preview = if writing && tool.draft { write_preview(&message.text) } else { None };
+                                            let source = if writing {
+                                                if tool.draft { preview.as_ref().and_then(|p| p.content.as_deref()) }
+                                                else { message.text.split_once("\n\n").map(|(_, text)| text) }
+                                            } else if tool.title.starts_with("Read ") {
+                                                if tool.success { tool.output.as_deref() } else { Some(tool.live_output.as_str()) }
+                                            } else { None };
+                                            let lines = source.map(|text| text.lines().count());
+                                            let title = if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
+                                                format!("Write {path}")
+                                            } else { tool.title.clone() };
+                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref());
                                             if message.expanded {
                                                 activity_body_sized(ui, writing, |ui| {
                                                     if let Some(review) = &tool.review {
@@ -806,29 +817,35 @@ impl Agenthera {
                                                         plain_output(ui, "review", review);
                                                     }
                                                     muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
-                                                    if tool.draft && tool.name == "write_file" {
-                                                        if let Some(preview) = write_preview(&message.text) {
-                                                            source_output(ui, "arguments", &preview);
+                                                    if writing && tool.draft {
+                                                        if let Some(preview) = &preview {
+                                                            if let Some(content) = &preview.content {
+                                                                source_output(ui, "arguments", preview.path.as_deref(), content);
+                                                            } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
                                                         } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
                                                     } else if tool.title.starts_with("Write ") {
-                                                        source_output(ui, "arguments", &message.text);
+                                                        if let Some((path, content)) = message.text.split_once("\n\n") {
+                                                            source_output(ui, "arguments", Some(path), content);
+                                                        } else { plain_output(ui, "arguments", &message.text); }
                                                     } else if tool.draft {
                                                         highlighted_output(ui, "arguments", &message.text, Some("json"));
                                                     } else { plain_output(ui, "arguments", &message.text); }
                                                     if !tool.live_output.is_empty() {
                                                         muted(ui, if tool.output.is_none() { "Live output" } else { "Partial output" });
-                                                        plain_output(ui, "live_output", &tool.live_output);
+                                                        if let Some(path) = tool.title.strip_prefix("Read ") {
+                                                            file_output(ui, "live_output", &tool.live_output, Some(path));
+                                                        } else { plain_output(ui, "live_output", &tool.live_output); }
                                                     }
                                                     if let Some(output) = &tool.output {
                                                         muted(ui, "Result");
-                                                        if let Some(path) = tool.title.strip_prefix("Read ") {
-                                                            highlighted_output(ui, "result", output, Path::new(path).extension().and_then(|e| e.to_str()));
+                                                        if let Some(path) = tool.title.strip_prefix("Read ").filter(|_| tool.success) {
+                                                            file_output(ui, "result", output, Some(path));
                                                         } else { plain_output(ui, "result", output); }
                                                     }
                                                 });
                                             }
                                         } else {
-                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, message.meter.label(false).as_deref());
+                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, None, message.meter.label(false).as_deref());
                                             if message.expanded {
                                                 activity_body(ui, |ui| activity_text(ui, &mut self.markdown, &message.text));
                                             }
@@ -1113,11 +1130,15 @@ fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     CommonMarkViewer::new().syntax_theme_dark("base16-ocean.dark").show(ui, cache, text);
 }
 
-fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32, metrics: Option<&str>) {
+fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32, lines: Option<usize>, metrics: Option<&str>) {
     let symbol = if *expanded { "-" } else { "+" };
     let mut toggle = false;
     ui.horizontal(|ui| {
         toggle |= ui.small_button(symbol).clicked();
+        if let Some(lines) = lines {
+            ui.label(RichText::new(format!("{lines} ln")).monospace().size(11.0).color(MUTED))
+                .on_hover_text("Logical source lines currently shown (not wrapped display rows).");
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(metrics) = metrics {
                 ui.label(RichText::new(metrics).monospace().size(11.0).color(MUTED))
@@ -1150,7 +1171,10 @@ fn activity_body_sized(ui: &mut egui::Ui, writing: bool, body: impl FnOnce(&mut 
 
 // Decode partial JSON strings in write_file arguments without executing or modifying them.
 // Only top-level string fields are expected by this tool.
-fn write_preview(raw: &str) -> Option<String> {
+#[derive(Default)]
+struct WritePreview { path: Option<String>, content: Option<String> }
+
+fn write_preview(raw: &str) -> Option<WritePreview> {
     fn string(input: &str) -> Option<(String, usize, bool)> {
         if !input.starts_with('"') { return None; }
         let mut escaped = false;
@@ -1172,20 +1196,24 @@ fn write_preview(raw: &str) -> Option<String> {
         None
     }
     let mut rest = raw.trim_start().strip_prefix('{')?.trim_start();
-    let mut path = String::new();
+    let mut preview = WritePreview::default();
+    // Both fields may arrive in either order. Preserve already decoded fields
+    // even if the next JSON key/value or escape has not arrived yet.
     loop {
-        let (key, consumed, complete) = string(rest)?;
-        if !complete { return None; }
-        rest = rest[consumed..].trim_start().strip_prefix(':')?.trim_start();
-        let (value, consumed, complete) = string(rest)?;
+        let Some((key, consumed, true)) = string(rest) else { break; };
+        let Some(value_text) = rest[consumed..].trim_start().strip_prefix(':') else { break; };
+        rest = value_text.trim_start();
+        let Some((value, consumed, complete)) = string(rest) else { break; };
         match key.as_str() {
-            "path" => { path = value; }
-            "content" => return Some(if path.is_empty() { value } else { format!("{path}\n\n{value}") }),
+            "path" if complete => preview.path = Some(value),
+            "content" => preview.content = Some(value),
             _ => {}
         }
-        if !complete { return None; }
-        rest = rest[consumed..].trim_start().strip_prefix(',')?.trim_start();
+        if !complete { break; }
+        let Some(next) = rest[consumed..].trim_start().strip_prefix(',') else { break; };
+        rest = next.trim_start();
     }
+    Some(preview)
 }
 
 fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
@@ -1195,31 +1223,144 @@ fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     });
 }
 
-fn source_output(ui: &mut egui::Ui, id: &str, text: &str) {
-    if let Some((path, source)) = text.split_once("\n\n") {
-        muted(ui, path);
-        highlighted_output(ui, id, source, Path::new(path).extension().and_then(|e| e.to_str()));
-    } else { plain_output(ui, id, text); }
+fn source_output(ui: &mut egui::Ui, id: &str, path: Option<&str>, source: &str) {
+    if let Some(path) = path { muted(ui, path); }
+    file_output(ui, id, source, path);
 }
 
-fn highlighted_job(text: &str, language: &str) -> egui::text::LayoutJob {
-    use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings};
-    use std::sync::OnceLock;
-    static SYNTAX: OnceLock<SyntaxSet> = OnceLock::new();
-    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
-    let syntaxes = SYNTAX.get_or_init(SyntaxSet::load_defaults_newlines);
+fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
+    use syntect::parsing::{SyntaxDefinition, SyntaxSet};
+    static SYNTAX: std::sync::OnceLock<SyntaxSet> = std::sync::OnceLock::new();
+    SYNTAX.get_or_init(|| {
+        let defaults = SyntaxSet::load_defaults_newlines();
+        if defaults.find_syntax_by_extension("css").is_some() { return defaults; }
+        // Some syntax packs omit CSS. Keep a bundled grammar for common CSS
+        // selectors, declarations, strings, numbers and multiline comments.
+        let mut builder = defaults.into_builder();
+        if let Ok(css) = SyntaxDefinition::load_from_str(CSS_SYNTAX, true, Some("CSS")) {
+            builder.add(css);
+        }
+        builder.build()
+    })
+}
+
+const CSS_SYNTAX: &str = r#"%YAML 1.2
+---
+name: CSS
+file_extensions: [css]
+scope: source.css
+contexts:
+  main:
+    - include: common
+    - match: '@[a-zA-Z_-][\w-]*'
+      scope: keyword.control.css
+    - match: '[.#]?[a-zA-Z_-][\w-]*'
+      scope: entity.name.tag.css
+    - match: '\{'
+      scope: punctuation.section.block.begin.css
+      push: declarations
+  declarations:
+    - include: common
+    - match: '\}'
+      scope: punctuation.section.block.end.css
+      pop: true
+    - match: '[-\w]+(?=\s*:)'
+      scope: support.type.property-name.css
+    - match: ':'
+      scope: punctuation.separator.key-value.css
+      push: value
+  value:
+    - include: common
+    - match: '(?=[;}])'
+      pop: true
+    - match: '#[0-9a-fA-F]{3,8}\b'
+      scope: constant.numeric.color.css
+    - match: '[+-]?(?:\d*\.\d+|\d+)(?:%|[a-zA-Z]+)?'
+      scope: constant.numeric.css
+    - match: '[-\w]+(?=\()'
+      scope: support.function.css
+    - match: '!important\b'
+      scope: keyword.other.important.css
+    - match: '[-\w]+'
+      scope: constant.language.css
+  common:
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.css
+      push:
+        - meta_scope: comment.block.css
+        - match: '\*/'
+          pop: true
+    - match: '"'
+      push:
+        - meta_scope: string.quoted.double.css
+        - match: '\\.'
+          scope: constant.character.escape.css
+        - match: '"'
+          pop: true
+    - match: "'"
+      push:
+        - meta_scope: string.quoted.single.css
+        - match: '\\.'
+          scope: constant.character.escape.css
+        - match: "'"
+          pop: true
+"#;
+
+fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, text: &str) -> &'a syntect::parsing::SyntaxReference {
+    // File names (Makefile, Dockerfile, etc.) matter as well as extensions.
+    let filename = language.rsplit(['/', '\\']).next().unwrap_or(language);
+    let token = Path::new(filename).extension().and_then(|e| e.to_str()).unwrap_or(filename).to_ascii_lowercase();
+    syntaxes.find_syntax_by_extension(filename)
+        .or_else(|| syntaxes.find_syntax_by_token(&token))
+        .or_else(|| {
+            let alias = match token.as_str() {
+                "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => "js",
+                "scss" | "sass" | "less" => "css",
+                "htm" | "vue" | "svelte" => "html",
+                "jsonc" => "json",
+                "yml" => "yaml",
+                "psm1" | "psd1" => "ps1",
+                _ => return None,
+            };
+            syntaxes.find_syntax_by_token(alias)
+        })
+        .or_else(|| text.lines().next().and_then(|line| syntaxes.find_syntax_by_first_line(line)))
+        .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
+}
+
+fn highlighted_job(text: &str, language: &str, numbered: bool) -> egui::text::LayoutJob {
+    use syntect::{easy::HighlightLines, highlighting::ThemeSet, util::LinesWithEndings};
+    static THEMES: std::sync::OnceLock<ThemeSet> = std::sync::OnceLock::new();
+    let syntaxes = syntax_set();
     let themes = THEMES.get_or_init(ThemeSet::load_defaults);
-    let syntax = syntaxes.find_syntax_by_token(language).unwrap_or_else(|| syntaxes.find_syntax_plain_text());
+    let syntax = source_syntax(syntaxes, language, text);
     let mut highlighter = HighlightLines::new(syntax, &themes.themes["base16-ocean.dark"]);
     let mut job = egui::text::LayoutJob::default();
-    for line in LinesWithEndings::from(text) {
-        match highlighter.highlight_line(line, syntaxes) {
+    let digits = if numbered { text.lines().count().max(1).to_string().len() } else { 0 };
+    for (index, line) in LinesWithEndings::from(text).enumerate() {
+        if numbered {
+            job.append(&format!("{:>digits$} │ ", index + 1), 0.0, egui::text::TextFormat {
+                font_id: FontId::monospace(13.0), color: MUTED, ..Default::default()
+            });
+        }
+        // The last streaming fragment can be an incomplete line; supply the
+        // virtual newline expected by the newline-aware syntax definitions.
+        let padded;
+        let input = if line.ends_with('\n') { line } else {
+            padded = format!("{line}\n");
+            &padded
+        };
+        let mut remaining = line.len();
+        match highlighter.highlight_line(input, syntaxes) {
             Ok(spans) => for (style, span) in spans {
-                job.append(span, 0.0, egui::text::TextFormat {
+                let take = span.len().min(remaining);
+                if take == 0 { break; }
+                job.append(&span[..take], 0.0, egui::text::TextFormat {
                     font_id: FontId::monospace(13.0),
                     color: Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b),
                     ..Default::default()
                 });
+                remaining -= take;
             },
             Err(_) => job.append(line, 0.0, egui::text::TextFormat { font_id: FontId::monospace(13.0), color: TEXT, ..Default::default() }),
         }
@@ -1232,6 +1373,14 @@ fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
 }
 
 fn highlighted_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>) {
+    render_output(ui, id, text, language, false);
+}
+
+fn file_output(ui: &mut egui::Ui, id: &str, text: &str, path: Option<&str>) {
+    render_output(ui, id, text, Some(path.unwrap_or("")), true);
+}
+
+fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>, numbered: bool) {
     ui.push_id(id, |ui| {
         Frame::default().fill(TEXT_BLOCK).corner_radius(5).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1244,13 +1393,13 @@ fn highlighted_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<
             ui.add_space(3.0);
             if let Some(language) = language {
                 // Cache unchanged output between frames; only new streamed text is highlighted.
-                let key = ui.scope_id().with("highlighted");
+                let key = ui.scope_id().with(("highlighted", numbered));
                 let job = ui.ctx().data_mut(|data| {
                     let cached = data.get_temp::<(String, String, egui::text::LayoutJob)>(key);
                     if let Some((old, lang, job)) = cached {
                         if old == text && lang == language { return job; }
                     }
-                    let job = highlighted_job(text, language);
+                    let job = highlighted_job(text, language, numbered);
                     data.insert_temp(key, (text.to_owned(), language.to_owned(), job.clone()));
                     job
                 });
@@ -1374,8 +1523,28 @@ mod activity_tests {
 
     #[test]
     fn partial_write_preview_decodes_source_text() {
-        assert_eq!(write_preview(r#"{"path":"a.rs","content":"fn main() {\n"#).as_deref(), Some("a.rs\n\nfn main() {\n"));
-        assert_eq!(write_preview(r#"{"content":"hello\u00"#).as_deref(), Some("hello"));
+        let preview = write_preview(r#"{"path":"a.rs","content":"fn main() {\n"#).unwrap();
+        assert_eq!(preview.path.as_deref(), Some("a.rs"));
+        assert_eq!(preview.content.as_deref(), Some("fn main() {\n"));
+        assert_eq!(write_preview(r#"{"content":"hello\u00"#).unwrap().content.as_deref(), Some("hello"));
+        let preview = write_preview(r#"{"content":"body {\n color: red;\n}","path":"css/site.CSS"}"#).unwrap();
+        assert_eq!(preview.path.as_deref(), Some("css/site.CSS"));
+        assert_eq!(preview.content.as_deref(), Some("body {\n color: red;\n}"));
+        assert_eq!(preview.content.unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn css_preview_colors_partial_lines_and_preserves_source() {
+        let source = ".card {\n  color: #fff;\n  margin: 10px";
+        let job = highlighted_job(source, "css/site.CSS", false);
+        assert_eq!(job.text, source);
+        let mut colors = Vec::new();
+        for section in &job.sections {
+            if !colors.contains(&section.format.color) { colors.push(section.format.color); }
+        }
+        assert!(colors.len() > 1, "CSS must not render as plain text");
+        let numbered = highlighted_job(source, "css/site.css", true);
+        assert_eq!(numbered.text, "1 │ .card {\n2 │   color: #fff;\n3 │   margin: 10px");
     }
 
     #[test]
