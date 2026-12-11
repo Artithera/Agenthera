@@ -399,10 +399,10 @@ Open **Settings → Agent → Tool approval**.
 | --- | --- |
 | Auto Review | Off |
 | Automatically approve ordinary workspace source edits | Off |
-| Automatically accept low risk CLI reviewer verdicts | On, effective only when Auto Review is enabled |
+| Automatically accept low risk CLI reviewer verdicts | On, only for locally eligible commands when Auto Review is enabled |
 | Automatically approve trusted Rust project commands | Off |
 
-Read and directory listing tools remain automatic after path validation. Ordinary source file writes can be automatically approved under a separate local policy. Sensitive names, configuration files, scripts and hidden paths require confirmation.
+Ordinary read and directory listing tools remain automatic after path validation. Reads of recognized sensitive paths (including environment files, private keys and semantic execution state) always require explicit confirmation, including when a link resolves to such a path. Filename classification is not a guarantee that other files contain no secrets. Ordinary source file writes can be automatically approved under a separate local policy. Sensitive names, configuration files, scripts and hidden paths require confirmation.
 
 The CLI reviewer reuses the loaded model, avoiding a second model allocation. It runs on a separate worker thread, not a separate model server. Reviews add inference latency and token usage. An unavailable reviewer, malformed verdict, timeout or disagreement requires manual approval.
 

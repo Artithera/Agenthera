@@ -25,6 +25,17 @@ pub enum Decision {
     Ask(&'static str),
 }
 
+pub(crate) fn sensitive_read(path: &Path) -> bool {
+    path.components().any(|part| {
+        let Component::Normal(name) = part else { return false; };
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name == ".env" || name.starts_with(".env.") ||
+            matches!(name.as_str(), ".ssh" | ".gnupg" | ".aws" | ".agenthera" | ".netrc" | ".npmrc" | ".pypirc" | "credentials" | "secrets" | "keys" | "id_rsa" | "id_ed25519" | "id_ecdsa") ||
+            ["credential", "password", "private_key", "api_key", "secret"].iter().any(|term| name.contains(term)) ||
+            [".pem", ".key", ".pfx", ".p12", ".kdbx"].iter().any(|ext| name.ends_with(ext))
+    })
+}
+
 fn ordinary_source(path: &Path) -> bool {
     // Only ordinary source and documentation files. Config, scripts, hooks, secrets,
     // and hidden directories are deliberately excluded from automatic writes.
@@ -232,6 +243,13 @@ mod tests {
     fn manual_by_default() {
         assert!(matches!(write(Settings::default(), Path::new("src/main.rs")), Decision::Ask(_)));
         assert!(!command(Settings::default(), Path::new("."), Path::new("."), "cargo", &args(&["test"])).auto_approved);
+    }
+    #[test]
+    fn sensitive_reads_require_explicit_confirmation() {
+        for name in [".env.local", "src/credentials.json", ".agenthera/semantic-state.json", "keys/id_rsa", "cert.p12"] {
+            assert!(sensitive_read(Path::new(name)), "{name}");
+        }
+        assert!(!sensitive_read(Path::new("src/main.rs")));
     }
     #[test]
     fn source_only() {

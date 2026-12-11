@@ -79,7 +79,7 @@ pub fn spawn(
         "local_risk": local.risk.label(),
         "local_reason": local.reason,
         "local_auto_approval_eligible": local.auto_approved,
-        "policy_hint": "Unknown local classification can be eligible for a low risk verdict; high and critical findings are not eligible.",
+        "policy_hint": "Unknown, high and critical local classifications always require explicit user confirmation.",
     }).to_string();
     if payload.len() > 16_384 { return Err("Review input too large; manual approval required.".into()); }
     let config = config.clone();

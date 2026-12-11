@@ -673,8 +673,17 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             Ok(entries.join("\n"))
         }
         "read_file" => {
-            let path = existing(root, argument(args, "path")?)?;
+            let requested = argument(args, "path")?;
+            let path = existing(root, requested)?;
             if !path.is_file() { return Err("Not a regular file.".into()); }
+            let canonical_relative = path.strip_prefix(root).map_err(|_| "Path escapes the workspace.")?;
+            if review::sensitive_read(Path::new(requested)) || review::sensitive_read(canonical_relative) {
+                let _guard = approval_gate.lock().map_err(|_| "Approval gate poisoned.")?;
+                check_cancel(cancel)?;
+                approve(tx, cancel, format!("Read sensitive file {requested}"), format!("Path: {}\nContents may contain secrets or private execution history. Approval sends the file content to the configured model and may save it in chat history.", display_path(&path)))?;
+                if existing(root, requested)? != path { return Err("File target changed after approval.".into()); }
+            }
+            check_cancel(cancel)?;
             if review_settings.enabled { status(tx, "Auto Review approved file read: workspace path validated"); }
             let mut buf = Vec::new();
             fs::File::open(path).map_err(|e| e.to_string())?.take((FILE_LIMIT + 1) as u64)
@@ -826,7 +835,7 @@ fn write_atomic_inner(target: &Path, bytes: &[u8], private: bool) -> Result<(), 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600); // Never expose a partially written temporary file.
+        options.mode(if private { 0o600 } else { 0o666 });
     }
     let mut file = options.open(&temp).map_err(|e| e.to_string())?;
     let result = (|| -> std::io::Result<()> {

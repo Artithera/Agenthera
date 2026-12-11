@@ -40,6 +40,7 @@ fn linked(m: &fs::Metadata) -> bool {
 }
 fn safe_relative(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.contains('\\') || path.contains(':') { return Err("Use portable workspace relative paths.".into()); }
+    if crate::review::sensitive_read(Path::new(path)) { return Err("Sensitive paths are excluded from Semantic Engine.".into()); }
     let path = Path::new(path);
     agent::validate_path_components(path)?;
     let mut result = PathBuf::new();
@@ -305,6 +306,7 @@ fn collect(root: &Path, rules: &Rules, state: &State, rule: &Rule) -> Result<Con
         hasher.update(name.as_bytes()); hasher.update(value.as_bytes());
         append_bounded(&mut text, &format!("\nVariable {name}: {value}\n"), MAX_CONTEXT);
     }
+    let primary_scope = safe_relative(&rule.scope)?;
     let mut pending: Vec<PathBuf> = std::iter::once(&rule.scope).chain(rule.watch.iter()).map(|p| safe_relative(p)).collect::<Result<_,_>>()?;
     let mut seen = BTreeSet::new();
     let mut count = 0;
@@ -319,7 +321,7 @@ fn collect(root: &Path, rules: &Rules, state: &State, rule: &Rule) -> Result<Con
             Err(e) => return Err(e.to_string()),
         };
         if linked(&m) || checked(root, &rel).is_err() { continue; }
-        if rel == safe_relative(&rule.scope)? && !rule.directory && m.is_dir() {
+        if rel == primary_scope && !rule.directory && m.is_dir() {
             return Err("File rule points to a directory; change its scope explicitly.".into());
         }
         if m.is_dir() {
@@ -385,17 +387,19 @@ fn rollback(store: &Store, edits: &[Edit]) -> Result<(), String> {
     if conflicts.is_empty() { Ok(()) } else { Err(conflicts.join("\n")) }
 }
 fn recover(store: &Store, state: &mut State) -> Result<(), String> {
+    let mut changed = false;
     for job in &mut state.jobs {
         if matches!(job.status, Status::Running | Status::Queued) {
-            job.status = Status::Interrupted; job.result = "Interrupted by application exit. Retry explicitly.".into(); job.finished = now();
+            job.status = Status::Interrupted; job.result = "Interrupted by application exit. Retry explicitly.".into(); job.finished = now(); changed = true;
         } else if job.status == Status::Applying {
             // The journal resides in a workspace that may have come from an
             // untrusted repository. Opening it must never modify source files.
             job.status = Status::RecoveryRequired;
+            changed = true;
             job.result = "Incomplete transaction detected. Inspect the saved original and proposed contents before authorizing rollback.".into();
         }
     }
-    store.save(state)
+    if changed { store.save(state) } else { Ok(()) }
 }
 fn apply(store: &Store, rules: &Rules, state: &mut State, index: usize) -> Result<(), String> {
     let job = state.jobs.get(index).ok_or("Unknown job.")?;
@@ -934,6 +938,23 @@ mod tests {
         for i in 0..4 { rules.rules.push(Rule { id: format!("parent{i}"), behavior: "z".repeat(8192), ..Default::default() }); }
         assert!(collect(&root, &rules, &State::default(), &child).unwrap().text.len() <= MAX_CONTEXT);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_never_applies_untrusted_recovery_journal() {
+        let dir = std::env::temp_dir().join(format!("agenthera-recovery-{}", crate::history::new_id()));
+        fs::create_dir_all(&dir).unwrap(); let root = dir.canonicalize().unwrap();
+        let store = Store::open(root.clone()).unwrap();
+        fs::write(root.join("a.rs"), "current").unwrap();
+        let mut state = State::default();
+        state.jobs.push(Job { id: 1, rule: "rule".into(), scope: ".".into(), reason: "Manual".into(), fingerprint: "test".into(),
+            status: Status::Applying, created: now(), finished: 0, elapsed_ms: 0, tokens: 0, output_tokens: 0,
+            estimated: true, context_bytes: 0, read_bytes: 0, log: String::new(), result: String::new(),
+            edits: vec![Edit { path: "a.rs".into(), before: "untrusted".into(), after: "current".into() }] });
+        recover(&store, &mut state).unwrap();
+        assert_eq!(state.jobs[0].status, Status::RecoveryRequired);
+        assert_eq!(fs::read_to_string(root.join("a.rs")).unwrap(), "current");
+        drop(store); fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
