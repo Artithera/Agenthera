@@ -14,14 +14,19 @@ const BUTTON: Color32 = Color32::from_rgb(89, 63, 181);
 const GREEN: Color32 = Color32::from_rgb(83, 211, 147);
 const RED: Color32 = Color32::from_rgb(244, 118, 128);
 
+#[derive(Clone)]
 struct Message { role: &'static str, text: String }
-struct Session { title: String, messages: Vec<Message> }
+#[derive(Clone)]
+struct Session { title: String, messages: Vec<Message>, pinned: bool, custom_title: bool }
+enum ConversationAction { Select(usize), Rename(usize), Pin(usize), Duplicate(usize), Delete(usize) }
 struct Approval { title: String, detail: String, reply: mpsc::Sender<bool> }
 
 pub struct Agenthera {
     config: Config,
     sessions: Vec<Session>,
     selected: usize,
+    rename: Option<(usize, String)>,
+    delete: Option<usize>,
     draft: String,
     settings: bool,
     right_tab: usize,
@@ -37,7 +42,7 @@ pub struct Agenthera {
     failed: bool,
 }
 
-fn session() -> Session { Session { title: "New conversation".into(), messages: Vec::new() } }
+fn session() -> Session { Session { title: "New conversation".into(), messages: Vec::new(), pinned: false, custom_title: false } }
 fn panel(color: Color32) -> Frame { Frame::default().fill(color).inner_margin(14) }
 fn card() -> Frame {
     Frame::default().fill(CARD).stroke(Stroke::new(1.0, BORDER))
@@ -82,7 +87,7 @@ impl Agenthera {
                 model: "local-model".into(),
                 workspace: std::env::current_dir().unwrap_or_default().display().to_string(),
             },
-            sessions: vec![session()], selected: 0, draft: String::new(),
+            sessions: vec![session()], selected: 0, rename: None, delete: None, draft: String::new(),
             settings: false, right_tab: 0, activities: Vec::new(), files: Vec::new(), rx: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
             elapsed: Duration::ZERO, tokens: 0, status: "Ready".into(), failed: false,
@@ -124,10 +129,10 @@ impl Agenthera {
     }
 
     fn start(&mut self) {
-        if self.busy() || self.draft.trim().is_empty() { return; }
+        if self.busy() || self.rename.is_some() || self.delete.is_some() || self.draft.trim().is_empty() { return; }
         let text = std::mem::take(&mut self.draft);
         let session = &mut self.sessions[self.selected];
-        if session.messages.is_empty() { session.title = text.chars().take(36).collect(); }
+        if session.messages.is_empty() && !session.custom_title { session.title = text.chars().take(36).collect(); }
         session.messages.push(Message { role: "user", text });
         let history = session.messages.iter().filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| json!({"role":m.role,"content":m.text})).collect();
@@ -218,13 +223,44 @@ impl Agenthera {
                 if ui.button("Change workspace").clicked() { self.settings = true; }
                 section(ui, "CONVERSATIONS");
                 egui::ScrollArea::vertical().id_salt("sessions").max_height(220.0).show(ui, |ui| {
-                    let mut next = None;
-                    for (i, session) in self.sessions.iter().enumerate().rev() {
-                        if ui.add_enabled(!self.busy(), egui::Button::new(&session.title)
-                            .selected(i == self.selected).min_size(Vec2::new(ui.available_width(), 29.0)))
-                            .clicked() { next = Some(i); }
+                    let mut action = None;
+                    let locked = self.busy() || self.rename.is_some() || self.delete.is_some();
+                    let mut order: Vec<usize> = (0..self.sessions.len()).rev().collect();
+                    order.sort_by_key(|&i| !self.sessions[i].pinned);
+                    for i in order {
+                        let session = &self.sessions[i];
+                        let title = if session.pinned { format!("★  {}", session.title) } else { session.title.clone() };
+                        ui.push_id(i, |ui| {
+                            let response = ui.add_enabled(!locked, egui::Button::new(title)
+                                .selected(i == self.selected).min_size(Vec2::new(ui.available_width(), 29.0)));
+                            if response.clicked() { action = Some(ConversationAction::Select(i)); }
+                            response.context_menu(|ui| {
+                                ui.add_enabled_ui(!locked, |ui| {
+                                    if ui.button("Rename").clicked() {
+                                        action = Some(ConversationAction::Rename(i)); ui.close_menu();
+                                    }
+                                    if ui.button(if session.pinned { "Unpin" } else { "Pin" }).clicked() {
+                                        action = Some(ConversationAction::Pin(i)); ui.close_menu();
+                                    }
+                                    if ui.button("Duplicate").clicked() {
+                                        action = Some(ConversationAction::Duplicate(i)); ui.close_menu();
+                                    }
+                                    if ui.button("Copy transcript").clicked() {
+                                        let transcript = session.messages.iter().map(|m| format!("{}: {}",
+                                            match m.role { "user" => "You", "assistant" => "Agenthera", _ => "Error" },
+                                            m.text)).collect::<Vec<_>>().join("\n\n");
+                                        ui.ctx().copy_text(transcript);
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button(RichText::new("Delete conversation").color(RED)).clicked() {
+                                        action = Some(ConversationAction::Delete(i)); ui.close_menu();
+                                    }
+                                });
+                            });
+                        });
                     }
-                    if let Some(i) = next { self.selected = i; self.draft.clear(); self.reset_activity(); }
+                    if let Some(action) = action { self.conversation_action(action); }
                 });
                 section(ui, "AGENT TOOLS");
                 for (name, info) in [
@@ -248,6 +284,82 @@ impl Agenthera {
                     });
                 });
             });
+    }
+
+    fn conversation_action(&mut self, action: ConversationAction) {
+        if self.busy() { return; }
+        match action {
+            ConversationAction::Select(i) => {
+                self.selected = i;
+                self.draft.clear();
+                self.reset_activity();
+            }
+            ConversationAction::Rename(i) => self.rename = Some((i, self.sessions[i].title.clone())),
+            ConversationAction::Pin(i) => self.sessions[i].pinned = !self.sessions[i].pinned,
+            ConversationAction::Duplicate(i) => {
+                let mut copy = self.sessions[i].clone();
+                copy.title = format!("{} (copy)", copy.title);
+                copy.pinned = false;
+                copy.custom_title = true;
+                self.sessions.push(copy);
+                self.selected = self.sessions.len() - 1;
+                self.draft.clear();
+                self.reset_activity();
+            }
+            ConversationAction::Delete(i) => self.delete = Some(i),
+        }
+    }
+
+    fn conversation_dialogs(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut save = false;
+        if let Some((_, title)) = self.rename.as_mut() {
+            egui::Window::new("Rename conversation").collapsible(false).resizable(false)
+                .show(ctx, |ui| {
+                    let input = ui.text_edit_singleline(title);
+                    let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { close = true; }
+                        if ui.add_enabled(!title.trim().is_empty(), egui::Button::new("Rename")).clicked()
+                            || (enter && !title.trim().is_empty()) { save = true; }
+                    });
+                });
+        }
+        if close || save {
+            if let Some((i, title)) = self.rename.take() {
+                if save && !self.busy() {
+                    if let Some(session) = self.sessions.get_mut(i) {
+                        session.title = title.trim().chars().take(100).collect();
+                        session.custom_title = true;
+                    }
+                }
+            }
+        }
+        if let Some(i) = self.delete {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("Delete conversation?").collapsible(false).resizable(false)
+                .show(ctx, |ui| {
+                    if let Some(session) = self.sessions.get(i) {
+                        ui.label(format!("Delete \"{}\" and its messages?", session.title));
+                    }
+                    muted(ui, "This cannot be undone.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { cancel = true; }
+                        if ui.button(RichText::new("Delete").color(RED)).clicked() { confirm = true; }
+                    });
+                });
+            if cancel || confirm { self.delete = None; }
+            if confirm && !self.busy() && i < self.sessions.len() {
+                self.sessions.remove(i);
+                if self.sessions.is_empty() { self.sessions.push(session()); }
+                if i == self.selected {
+                    self.selected = i.min(self.sessions.len() - 1);
+                    self.draft.clear();
+                    self.reset_activity();
+                } else if i < self.selected { self.selected -= 1; }
+            }
+        }
     }
 
     fn inspector(&mut self, ctx: &egui::Context) {
@@ -456,6 +568,7 @@ impl eframe::App for Agenthera {
         self.conversation(ctx);
         if self.settings { self.settings(ctx); }
         self.approval(ctx);
+        self.conversation_dialogs(ctx);
         if self.busy() { ctx.request_repaint_after(Duration::from_millis(100)); }
     }
 }
