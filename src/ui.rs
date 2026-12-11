@@ -2227,7 +2227,7 @@ mod activity_tests {
 
     fn token_color(job: &egui::text::LayoutJob, token: &str) -> Color32 {
         let start = job.text.find(token).expect("token must be present");
-        job.sections.iter().find(|s| s.byte_range.contains(&start))
+        job.sections.iter().find(|s| s.byte_range.contains(&egui::text::ByteIndex(start)))
             .expect("token must have a format").format.color
     }
 
