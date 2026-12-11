@@ -2,6 +2,9 @@
 
 # Agenthera
 
+<img width="1920" height="1009" alt="image" src="https://github.com/user-attachments/assets/6714e75b-3e4a-4e1f-ba5b-091084709515" />
+
+
 **A native Rust environment for local AI agents and semantic computing.**
 
 Connect a language model to your workspace, delegate software engineering tasks, and attach persistent intelligence to files and folders. Agenthera combines interactive agents with a native Semantic Engine that reacts to changes, evaluates objectives and proposes improvements independently of chat.
