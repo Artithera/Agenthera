@@ -30,6 +30,7 @@ pub struct Config {
     #[serde(skip)]
     pub api_key: Option<String>,
     pub temperature: f32,
+    pub seed: Option<u32>,
     pub top_p: f32,
     pub top_k: u32,
     pub min_p: f32,
@@ -59,9 +60,33 @@ impl Default for Config {
             model: "local-model".into(),
             workspace: std::env::current_dir().unwrap_or_default().display().to_string(),
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
-            top_k: 40, min_p: 0.05, repeat_penalty: 1.05,
+            top_k: 40, min_p: 0.05, repeat_penalty: 1.05, seed: None,
             max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
             vision: false, reasoning: true, instructions: String::new(), review: review::Settings::default(), semantic: None,
+        }
+    }
+}
+
+impl Config {
+    /// A fresh sampler seed for every inference request, including retries.
+    /// Restrict to nonnegative signed 32-bit values for server compatibility.
+    pub(crate) fn generation_seed(&self) -> Result<u32, String> {
+        const MAX: u32 = i32::MAX as u32;
+        if let Some(seed) = self.seed {
+            if seed > MAX { return Err("Fixed seed must be between 0 and 2147483647.".into()); }
+            return Ok(seed);
+        }
+        // Avoid adjacent random seed collisions, even across worker threads.
+        static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+        loop {
+            let mut bytes = [0u8; 4];
+            getrandom::fill(&mut bytes).map_err(|e| format!("Generation seed: {e}"))?;
+            let seed = u32::from_le_bytes(bytes) & MAX;
+            let prior = LAST.load(Ordering::Relaxed);
+            if prior != u64::from(seed)
+                && LAST.compare_exchange_weak(prior, u64::from(seed), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                return Ok(seed);
+            }
         }
     }
 }
@@ -328,7 +353,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let mut request = json!({"model":config.model,"messages":messages,
             "tools":definitions,"tool_choice":"auto","stream":true,
             "stream_options":{"include_usage":true},
-            "temperature":config.temperature,"top_p":config.top_p});
+            "temperature":config.temperature,"top_p":config.top_p,"seed":config.generation_seed()?});
         // Even unlimited generation must fit in the remaining model context.
         if let Some(missing) = verification.missing() {
             let system = &mut request["messages"][0]["content"];
@@ -1392,6 +1417,22 @@ pub(crate) fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_seed_defaults_to_random_and_fixed_seed_is_persisted() {
+        let random: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(random.seed, None);
+        let first = random.generation_seed().unwrap();
+        let second = random.generation_seed().unwrap();
+        assert_ne!(first, second);
+        assert!(first <= i32::MAX as u32 && second <= i32::MAX as u32);
+        let fixed = Config { seed: Some(42), ..Config::default() };
+        let loaded: Config = serde_json::from_str(&serde_json::to_string(&fixed).unwrap()).unwrap();
+        assert_eq!(loaded.generation_seed().unwrap(), 42);
+        assert_eq!(loaded.generation_seed().unwrap(), 42);
+        assert_eq!(Config { seed: Some(0), ..Config::default() }.generation_seed().unwrap(), 0);
+        assert!(Config { seed: Some(u32::MAX), ..Config::default() }.generation_seed().is_err());
+    }
 
     #[test]
     fn unchanged_read_reuse_requires_live_context_and_matching_revision() {

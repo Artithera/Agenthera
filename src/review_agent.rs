@@ -122,6 +122,7 @@ fn infer(config: &Config, payload: String, cancel: &AtomicBool, publish: impl Fn
         "model": config.model,
         "messages": [{"role":"system","content":SYSTEM},{"role":"user","content":payload}],
         "temperature": 0.0,
+        "seed": config.generation_seed()?,
         "max_tokens": 768,
         "stream": true,
         "stream_options": {"include_usage": true}

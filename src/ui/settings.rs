@@ -524,6 +524,19 @@ ui.horizontal_wrapped(|ui| {
                     ui.add_enabled_ui(!busy, |ui| {
                                 ui.add(egui::Slider::new(&mut self.config.temperature, 0.0..=2.0).text("Temperature"));
                                 ui.add(egui::Slider::new(&mut self.config.top_p, 0.0..=1.0).text("Top P"));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Seed");
+                                    let mut fixed = self.config.seed.is_some();
+                                    if ui.checkbox(&mut fixed, "Fixed seed").changed() {
+                                        self.config.seed = if fixed { Some(42) } else { None };
+                                    }
+                                    if let Some(seed) = self.config.seed.as_mut() {
+                                        ui.add(egui::DragValue::new(seed).range(0..=i32::MAX as u32));
+                                    } else {
+                                        ui.label("Random every generation");
+                                    }
+                                });
+                                muted(ui, "Random generates a fresh seed for every model request, including tool continuations and retries. Fixed reuses the selected value. External servers may ignore or reject seed parameters.");
                                 ui.add_enabled_ui(self.config.managed, |ui| {
                                     ui.add(egui::Slider::new(&mut self.config.top_k, 0..=200).text("Top K"));
                                     ui.add(egui::Slider::new(&mut self.config.min_p, 0.0..=1.0).text("Min P"));
@@ -544,6 +557,7 @@ ui.horizontal_wrapped(|ui| {
                                 if ui.button("Reset sampling").clicked() {
                                     let defaults = Config::default();
                                     self.config.temperature = defaults.temperature; self.config.top_p = defaults.top_p;
+                                    self.config.seed = defaults.seed;
                                     self.config.top_k = defaults.top_k; self.config.min_p = defaults.min_p;
                                     self.config.repeat_penalty = defaults.repeat_penalty; self.config.max_tokens = defaults.max_tokens;
                                 }

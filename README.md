@@ -507,7 +507,7 @@ Settings are accessible through six tabs.
 
 These are starting values, not universal recommendations. Reduce GPU layers, context or batch size if a model exceeds available memory. Set GPU layers to 0 for CPU inference. Flash attention requires a compatible runtime and model.
 
-Managed mode sends the additional llama.cpp sampling parameters. External providers may support a different parameter set.
+Managed mode sends the additional llama.cpp sampling parameters. External providers may support a different parameter set. Settings → Inference → Sampling defaults to a fresh random seed for each generation, including tool continuations, retries and independent CLI reviews. Enable Fixed seed to reuse a specified integer from 0 to 2147483647; Save settings persists the choice. Reset sampling restores random seeds. External providers may ignore or reject the seed parameter; fixed seeds do not guarantee identical output across different contexts or runtimes.
 
 ### External model server
 
