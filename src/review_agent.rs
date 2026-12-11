@@ -39,7 +39,7 @@ impl Verdict {
         local.auto_approved && local.executable.is_some()
             && self.recommends_accept()
             && match local.risk {
-                Risk::Low => self.risk == VerdictRisk::Low,
+                Risk::Low | Risk::Unknown => self.risk == VerdictRisk::Low,
                 Risk::Moderate => matches!(self.risk, VerdictRisk::Low | VerdictRisk::Moderate),
                 _ => false,
             }
@@ -65,19 +65,21 @@ fn parse(text: &str) -> Result<Verdict, String> {
 // Reuse the loaded model, but never its messages, system prompt, tools or KV state.
 pub fn spawn(
     config: &Config, root: &Path, program: &str, args: &[String],
-    objective: &str, local: &Assessment, cancel: &AtomicBool, id: u64, events: mpsc::Sender<Event>,
+    objective: &str, cwd: &Path, local: &Assessment, cancel: &AtomicBool, id: u64, events: mpsc::Sender<Event>,
 ) -> Result<ResultData, String> {
     if cancel.load(Ordering::Relaxed) { return Err("Task cancelled.".into()); }
     let payload = json!({
         "objective": objective,
         "platform": std::env::consts::OS,
-        "working_directory": root,
+        "workspace": root,
+        "working_directory": cwd,
         "executable": program,
         "resolved_executable": local.executable,
         "arguments": args,
         "local_risk": local.risk.label(),
         "local_reason": local.reason,
         "local_auto_approval_eligible": local.auto_approved,
+        "policy_hint": "Unknown local classification can be eligible for a low risk verdict; high and critical findings are not eligible.",
     }).to_string();
     if payload.len() > 16_384 { return Err("Review input too large; manual approval required.".into()); }
     let config = config.clone();
@@ -148,6 +150,8 @@ mod tests {
         assert!(accept.permits(&local(Risk::Low, true)));
         assert!(!accept.permits(&local(Risk::Low, false)));
         assert!(!accept.permits(&local(Risk::High, true)));
+        assert!(accept.permits(&local(Risk::Unknown, true)));
+        assert!(!accept.permits(&local(Risk::Unknown, false)));
         let ask = parse(r#"{"risk":"low","decision":"ask","reason":"Unclear objective"}"#).unwrap();
         assert!(!ask.permits(&local(Risk::Low, true)));
         let high = parse(r#"{"risk":"high","decision":"accept","reason":"Unsafe recommendation"}"#).unwrap();

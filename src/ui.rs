@@ -882,11 +882,11 @@ impl Agenthera {
                                 ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
                                 section(ui, "TOOL APPROVAL");
                                 ui.checkbox(&mut self.config.review.enabled, "Auto Review");
-                                muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Automatic approval requires both its verdict and local policy to agree.");
+                                muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Low risk verdicts may approve unclassified installed tools; high risk restrictions and explicit permissions still apply.");
                                 ui.add_enabled_ui(self.config.review.enabled, |ui| {
                                     ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
-                                    ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically approve low risk CLI inspection");
-                                    ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve moderate risk Rust builds and tests");
+                                    ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept low risk CLI reviewer verdicts");
+                                    ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve trusted Rust project commands");
                                     muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code with your account permissions.");
                                 });
                                 if !self.config.review.enabled {

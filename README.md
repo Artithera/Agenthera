@@ -168,7 +168,7 @@ This cycle continues until the model produces its final response, the task is st
 | list_files | Inspect entries in a workspace directory |
 | read_file | Read UTF-8 text from an existing workspace file |
 | write_file | Create or replace a text file inside the workspace |
-| run_command | Execute a program with a separate argument array from the workspace directory |
+| run_command | Execute a program with separate arguments and optional workspace relative cwd |
 
 File operations validate relative paths and reject traversal outside the workspace. Writes require approval unless the relevant automatic policy permits them. Parent directories must already exist for direct file writes.
 
@@ -195,7 +195,7 @@ flowchart TD
 
 The reviewer considers task relevance, executable identity, argument scope, destructive changes, network transfer, credentials, privilege escalation, persistence, project hooks and arbitrary code execution.
 
-Its response is validated against a structured verdict containing risk, recommendation and justification. Both the reviewer and the deterministic local policy must permit automatic acceptance.
+Its response is validated against a structured verdict containing risk, recommendation and justification. A low risk acceptance can approve an unclassified installed executable if the low risk permission is enabled; explicit high and critical findings, unresolved executables and disabled permissions still require confirmation. Recognized moderate risk Rust project operations require their separate opt in.
 
 | Risk | Example | Default handling when Auto Review is enabled |
 | --- | --- | --- |
@@ -203,7 +203,7 @@ Its response is validated against a structured verdict containing risk, recommen
 | Moderate | cargo test | Recognized Rust build and test operations require a separate opt in |
 | High | git push, shell execution | Manual approval |
 | Critical | diskpart, administrative operations | Manual approval |
-| Unknown | Unclassified executable or arguments | Manual approval |
+| Unknown | Unclassified installed executable | Eligible only with a valid low risk acceptance and the low risk permission enabled; unresolved executables require confirmation |
 
 Risk levels are contextual assessments, not guarantees of safety. Even repository inspection or build commands can have unexpected effects depending on local configuration.
 
@@ -215,8 +215,8 @@ Open **Settings → Agent → Tool approval**.
 | --- | --- |
 | Auto Review | Off |
 | Automatically approve ordinary workspace source edits | Off |
-| Automatically approve low risk CLI inspection | On, effective only when Auto Review is enabled |
-| Automatically approve moderate risk Rust builds and tests | Off |
+| Automatically accept low risk CLI reviewer verdicts | On, effective only when Auto Review is enabled |
+| Automatically approve trusted Rust project commands | Off |
 
 Read and directory listing tools remain automatic after path validation. Ordinary source file writes can be automatically approved under a separate local policy. Sensitive names, configuration files, scripts and hidden paths require confirmation.
 

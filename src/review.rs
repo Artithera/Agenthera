@@ -105,7 +105,7 @@ fn installed_program(root: &Path, program: &str) -> Option<String> {
     None
 }
 
-fn outside_scope(root: &Path, arg: &str) -> bool {
+fn outside_scope(root: &Path, cwd: &Path, arg: &str) -> bool {
     let value = if arg.starts_with('-') { arg.split_once('=').map(|(_, v)| v).unwrap_or(arg) } else { arg };
     let path = Path::new(value);
     if path.components().any(|c| c == Component::ParentDir) || value.split(['/', '\\']).any(|c| c == "..") { return true; }
@@ -113,27 +113,29 @@ fn outside_scope(root: &Path, arg: &str) -> bool {
         return !path.canonicalize().is_ok_and(|p| p.starts_with(root));
     }
     // Relative path symlinks/junctions must not resolve outside the workspace.
-    root.join(path).canonicalize().is_ok_and(|p| !p.starts_with(root))
+    // Check the closest existing ancestor as well, including new paths beneath a link.
+    let candidate = cwd.join(path);
+    candidate.ancestors().find_map(|p| p.canonicalize().ok()).is_some_and(|p| !p.starts_with(root))
 }
 
-fn classify(root: &Path, program: &str, args: &[String]) -> (Risk, &'static str, bool) {
+fn classify(root: &Path, cwd: &Path, program: &str, args: &[String]) -> (Risk, &'static str, bool) {
     let name = name(program);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let lower: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
     let has = |values: &[&str]| lower.iter().any(|a| values.contains(&a.as_str()));
     let first = lower.first().map(String::as_str).unwrap_or("");
-    if matches!(name.as_str(), "sudo" | "runas" | "doas" | "su" | "diskpart" | "format" | "mkfs" | "shutdown" | "bcdedit" | "regedit" | "takeown" | "icacls" | "dd") {
+    if matches!(name.as_str(), "sudo" | "runas" | "doas" | "su" | "diskpart" | "format" | "mkfs" | "shutdown" | "bcdedit" | "regedit" | "takeown" | "icacls" | "dd" | "reg" | "schtasks" | "sc" | "net" | "netsh" | "taskkill" | "mount" | "umount") {
         return (Risk::Critical, "Administrative, disk, permission or system configuration operation", false);
     }
     if matches!(name.as_str(), "rm" | "rmdir" | "del" | "erase" | "rd" | "shred" | "wipe" | "unlink" | "remove-item") ||
         (name == "git" && (has(&["clean", "reset", "rebase", "push"]) || has(&["--force", "--force-with-lease"]))) {
         return (Risk::High, "Potential deletion, history rewrite or remote repository mutation", false);
     }
-    if matches!(name.as_str(), "cmd" | "powershell" | "pwsh" | "bash" | "sh" | "zsh" | "fish" | "wsl" | "python" | "python3" | "node" | "perl" | "ruby" | "cscript" | "wscript") ||
+    if matches!(name.as_str(), "cmd" | "powershell" | "pwsh" | "bash" | "sh" | "zsh" | "fish" | "wsl" | "python" | "python3" | "node" | "perl" | "ruby" | "cscript" | "wscript" | "mshta" | "rundll32" | "regsvr32" | "eval" | "xargs" | "env") ||
         program.to_ascii_lowercase().ends_with(".bat") || program.to_ascii_lowercase().ends_with(".cmd") || program.to_ascii_lowercase().ends_with(".ps1") {
         return (Risk::High, "Shell, interpreter or script can execute arbitrary code; side effects cannot be bounded by argument review", false);
     }
-    if matches!(name.as_str(), "curl" | "wget" | "ssh" | "scp" | "sftp" | "ftp" | "rsync" | "nc" | "netcat") ||
+    if matches!(name.as_str(), "curl" | "wget" | "ssh" | "scp" | "sftp" | "ftp" | "rsync" | "nc" | "netcat" | "certutil" | "bitsadmin") ||
         (name == "git" && has(&["clone", "fetch", "pull", "submodule", "ls-remote"])) ||
         lower.iter().any(|a| a.contains("://")) {
         return (Risk::High, "Network access, download, upload or remote execution may disclose data or change external state", false);
@@ -144,7 +146,7 @@ fn classify(root: &Path, program: &str, args: &[String]) -> (Risk, &'static str,
     }) {
         return (Risk::High, "Arguments reference credentials, private keys or secret material", false);
     }
-    if args.iter().any(|a| outside_scope(root, a)) {
+    if args.iter().any(|a| outside_scope(root, cwd, a)) {
         return (Risk::High, "Argument refers to a parent or external filesystem location", false);
     }
     if !bare(program) {
@@ -155,10 +157,24 @@ fn classify(root: &Path, program: &str, args: &[String]) -> (Risk, &'static str,
         return (Risk::Low, "Installed tool version query; no project mutation intended", false);
     }
     if name == "cargo" {
-        let valid = matches!(first, "check" | "build" | "test" | "clippy") &&
-            argv.iter().skip(1).all(|a| matches!(*a, "--release" | "--offline" | "--locked" | "--all-targets" | "--workspace" | "--all-features" | "--no-default-features"));
+        let mut rest = argv.iter().skip(1).copied();
+        let mut valid = matches!(first, "check" | "build" | "test" | "clippy" | "run");
+        while let Some(arg) = rest.next() {
+            if arg == "--manifest-path" {
+                valid &= rest.next().is_some_and(|p| {
+                    !p.starts_with('-') && Path::new(p).file_name().is_some_and(|n| n == "Cargo.toml")
+                        && cwd.join(p).canonicalize().is_ok_and(|p| p.starts_with(root) && p.is_file())
+                });
+            } else {
+                valid &= matches!(arg, "--release" | "--offline" | "--locked" | "--all-targets" | "--workspace" | "--all-features" | "--no-default-features");
+            }
+        }
+        // Project creation is a bounded workspace mutation, but still requires the trusted Rust opt in.
+        valid |= matches!(first, "new" | "init") && argv.len() >= 2 && argv[1..].iter().all(|a|
+            matches!(*a, "--bin" | "--lib" | "--vcs=none") ||
+            (!a.starts_with('-') && !outside_scope(root, cwd, a)));
         if valid || matches!(argv.as_slice(), ["fmt", "--", "--check"]) {
-            return (Risk::Moderate, "Rust build, test or format check can execute build scripts, procedural macros, tests or dependency code", true);
+            return (Risk::Moderate, "Rust project operation can create files or execute build scripts, procedural macros, tests or dependency code", true);
         }
         if matches!(first, "install" | "publish" | "login" | "logout" | "owner" | "yank") {
             return (Risk::High, "Cargo installation, credentials or registry mutation", false);
@@ -172,7 +188,7 @@ fn classify(root: &Path, program: &str, args: &[String]) -> (Risk, &'static str,
         if has(&["add", "commit", "checkout", "switch", "restore", "stash", "merge", "tag", "config", "apply"]) {
             return (Risk::Moderate, "Git working tree, index, history or configuration may change", false);
         }
-        return (Risk::Unknown, "Unclassified Git invocation; flags and repository configuration require inspection", false);
+        return (Risk::High, "Unclassified Git invocation can invoke helpers or modify repository state; confirmation required", false);
     }
     if matches!(name.as_str(), "npm" | "pnpm" | "yarn" | "pip" | "pip3" | "uv" | "make" | "cmake" | "ninja" | "go" | "dotnet" | "msbuild" | "gradle" | "mvn") {
         return (Risk::Moderate, "Build or package manager can execute project and dependency code or access the network", false);
@@ -180,13 +196,13 @@ fn classify(root: &Path, program: &str, args: &[String]) -> (Risk, &'static str,
     if matches!(name.as_str(), "cp" | "mv" | "copy" | "move" | "mkdir" | "touch" | "chmod" | "chown" | "tee") {
         return (Risk::Moderate, "Filesystem mutation may overwrite files or change permissions", false);
     }
-    (Risk::Unknown, "Executable or argument combination is not understood; manual review is required", false)
+    (Risk::Unknown, "No local classification; independent reviewer must establish low risk and executable identity must resolve", false)
 }
 
-pub fn command(settings: Settings, root: &Path, program: &str, args: &[String]) -> Assessment {
-    let (risk, mut reason, rust_build) = classify(root, program, args);
+pub fn command(settings: Settings, root: &Path, cwd: &Path, program: &str, args: &[String]) -> Assessment {
+    let (risk, mut reason, rust_build) = classify(root, cwd, program, args);
     let mut executable = None;
-    let allowed = settings.enabled && ((risk == Risk::Low && settings.low_risk_commands)
+    let allowed = settings.enabled && ((matches!(risk, Risk::Low | Risk::Unknown) && settings.low_risk_commands)
         || (risk == Risk::Moderate && rust_build && settings.rust_commands));
     if allowed {
         executable = installed_program(root, program);
@@ -204,7 +220,7 @@ mod tests {
     #[test]
     fn manual_by_default() {
         assert!(matches!(write(Settings::default(), Path::new("src/main.rs")), Decision::Ask(_)));
-        assert!(!command(Settings::default(), Path::new("."), "cargo", &args(&["test"])).auto_approved);
+        assert!(!command(Settings::default(), Path::new("."), Path::new("."), "cargo", &args(&["test"])).auto_approved);
     }
     #[test]
     fn source_only() {
@@ -228,9 +244,9 @@ mod tests {
             ("diskpart", vec![], Risk::Critical),
             ("unknown-tool", vec![], Risk::Unknown),
         ] {
-            assert_eq!(classify(&root, program, &args(&argv)).0, risk, "{program} {argv:?}");
-            if matches!(risk, Risk::High | Risk::Critical | Risk::Unknown) {
-                assert!(!command(enabled(), &root, program, &args(&argv)).auto_approved);
+            assert_eq!(classify(&root, &root, program, &args(&argv)).0, risk, "{program} {argv:?}");
+            if matches!(risk, Risk::High | Risk::Critical) {
+                assert!(!command(enabled(), &root, &root, program, &args(&argv)).auto_approved);
             }
         }
     }

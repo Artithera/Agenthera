@@ -33,7 +33,7 @@ Managed llama.cpp binds to the loopback interface, uses a generated API key and 
 
 Workspace file tools validate paths and apply approval policies. CLI commands can execute arbitrary code, including project scripts, build hooks and dependencies. Path checks and review decisions do not eliminate filesystem race conditions or isolate subprocesses.
 
-Auto Review uses an independent LLM review subagent and a deterministic local policy. Automatic CLI approval requires both to permit the action. Invalid verdicts, uncertainty and policy disagreements require manual approval. Model output and review results are not proof of safety.
+Auto Review uses an independent LLM review subagent and a deterministic local policy. Automatic CLI approval requires both to permit the action. An unclassified installed executable can be approved by a valid low risk verdict when the low risk permission is enabled; explicit high and critical local findings still require confirmation. Invalid verdicts, uncertainty and policy disagreements require manual approval. Model output and review results are not proof of safety.
 
 ## Security sensitive areas
 
