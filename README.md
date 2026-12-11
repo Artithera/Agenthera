@@ -181,9 +181,13 @@ This cycle continues until the model produces its final response, the task is st
 | run_command | Execute a program with separate arguments and optional workspace relative cwd |
 | screenshot | Render workspace HTML, check text and inspect a viewport or a cropped region |
 
+### Efficient agent execution
+
+The agent reuses identical nonsensitive file reads only when their complete earlier results remain in the active context and the current source revision matches. Commands are never replayed from cached output. Identical denied operations are not submitted again during the same turn. Three consecutive tool rounds with identical outcomes and no new progress terminate the loop with an explicit blocker. Recovery instructions replace earlier hints instead of accumulating; a managed model that stops after reasoning gets one direct continuation. Compaction deduplicates identical checkpoint notes. Existing mutation and verification safeguards remain active.
+
 ### Verification and visual review
 
-After an interactive write, edit, patch or command marked `purpose=change`, Agenthera requires successful tests and a smoke check before reporting completion. The model chooses commands and labels their purpose as `inspect`, `change`, `test` or `smoke`. Agenthera checks exit status. It cannot judge whether the chosen command covers the requested behavior. Each new edit resets both checks. A premature final answer prompts one reminder. If checks remain blocked, the turn ends with incomplete verification. Read only conversations and Semantic rules are unaffected.
+After an interactive write, edit, patch or command marked `purpose=change`, Agenthera requires successful tests and a smoke check before reporting completion. The model chooses commands and labels their purpose as `inspect`, `change`, `test`, `smoke` or `verify` (one command genuinely exercising both tests and smoke checks). Agenthera checks exit status. It cannot judge whether the chosen command covers the requested behavior. Each new edit resets both checks. A premature final answer prompts one reminder. If checks remain blocked, the turn ends with incomplete verification. Read only conversations and Semantic rules are unaffected.
 
 For a local HTML page, the model can call `screenshot` with arguments like these.
 

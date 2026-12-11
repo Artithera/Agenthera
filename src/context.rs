@@ -97,6 +97,9 @@ impl Context {
     fn push_note(&mut self, note: String) {
         let budget = (self.capacity as usize / 2).clamp(256, 8192);
         let note = excerpt(&note, (budget / 3).max(128));
+        if let Some(index) = self.notes.iter().position(|old| old == &note) {
+            self.notes.remove(index);
+        }
         self.notes.push(note);
         while self.notes.len() > 24 || self.notes.iter().map(|n| n.len() + 1).sum::<usize>() > budget {
             self.notes.remove(0);
