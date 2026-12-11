@@ -955,7 +955,7 @@ impl Agenthera {
                             if input.changed() { self.mark_history(self.selected, false); }
                         });
                         ui.horizontal(|ui| {
-                            muted(ui, if self.config.review.enabled { "Auto Review  •  Ctrl + Enter" } else { "Manual approval  •  Ctrl + Enter" });
+                            muted(ui, if self.config.auto_approve_workspace { "Workspace auto approval  •  Ctrl + Enter" } else if self.config.review.enabled { "Auto Review  •  Ctrl + Enter" } else { "Manual approval  •  Ctrl + Enter" });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if busy {
                                     if ui.button("Stop").clicked() { self.stop(); }
@@ -1061,9 +1061,9 @@ impl Agenthera {
                                             } else if tool.title.starts_with("Read ") {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
-                                            let lines = source.map(source_line_count);
-                                            let edit_args = if editing && tool.draft { serde_json::from_str::<serde_json::Value>(&message.text).ok() } else { None };
-                                            let title = if let Some(path) = edit_args.as_ref().and_then(|args| args["path"].as_str()) {
+                                            let edit_args = if editing && tool.draft { partial_edit_preview(&message.text) } else { None };
+                                            let lines = source.map(source_line_count).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
+                                            let title = if let Some(path) = edit_args.as_ref().and_then(|args| args.path.as_deref()) {
                                                 format!("{} {path}", if tool.name == "apply_patch" { "Patch" } else { "Edit" })
                                             } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
@@ -1088,9 +1088,9 @@ impl Agenthera {
                                                         } else { plain_output(ui, "arguments", &message.text); }
                                                     } else if editing {
                                                         if tool.draft {
-                                                            if let Some(diff) = edit_args.as_ref().and_then(|args| crate::editing::preview(&tool.name, args).ok()) {
-                                                                plain_output(ui, "arguments", &diff);
-                                                            } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
+                                                            if let Some(preview) = &edit_args {
+                                                                render_edit_preview(ui, preview);
+                                                            } else { muted(ui, "Waiting for edit arguments…"); }
                                                         } else { plain_output(ui, "arguments", &message.text); }
                                                     } else if tool.draft {
                                                         highlighted_output(ui, "arguments", &message.text, Some("json"));
@@ -1313,6 +1313,9 @@ impl Agenthera {
                                 ui.checkbox(&mut self.config.sandbox_workspace_writes, "Allow commands to modify the selected workspace");
                                 muted(ui, "OS isolation is mandatory. Network and host home access are disabled. Missing or failed sandbox backends never run commands directly on the host. Windows requires Windows Sandbox and its CLI; install portable tools inside the workspace or use guest system tools.");
                                 section(ui, "TOOL APPROVAL");
+                                ui.checkbox(&mut self.config.auto_approve_workspace, "Automatically approve workspace tools");
+                                muted(ui, "Trust the selected project for file operations and isolated commands without a separate reviewer. Commands may modify or delete workspace contents when workspace writes are enabled. Sensitive direct file access and semantic proposal approval remain protected.");
+                                ui.add_enabled_ui(!self.config.auto_approve_workspace, |ui| {
                                 ui.checkbox(&mut self.config.review.enabled, "Auto Review");
                                 muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Only deterministically eligible commands can be automatically approved. Unknown, high and critical risk commands require confirmation.");
                                 ui.add_enabled_ui(self.config.review.enabled, |ui| {
@@ -1324,6 +1327,7 @@ impl Agenthera {
                                 if !self.config.review.enabled {
                                     muted(ui, "Manual mode: all file writes and terminal commands require approval.");
                                 }
+                                });
                             });
                         }
                         3 => {
@@ -1493,41 +1497,42 @@ fn activity_body_sized(ui: &mut egui::Ui, writing: bool, body: impl FnOnce(&mut 
     scroll.show(ui, body);
 }
 
+fn partial_string(input: &str) -> Option<(String, usize, bool)> {
+    if !input.starts_with('"') { return None; }
+    let mut escaped = false;
+    for (i, c) in input.char_indices().skip(1) {
+        if escaped { escaped = false; continue; }
+        if c == '\\' { escaped = true; continue; }
+        if c == '"' {
+            let end = i + 1;
+            return serde_json::from_str::<String>(&input[..end]).ok().map(|s| (s, end, true));
+        }
+    }
+    // A chunk can end within an escape or a Unicode surrogate pair.
+    // At most 12 bytes of a trailing escape need to be held for the next chunk.
+    for end in (1..=input.len()).rev().take(13) {
+        if !input.is_char_boundary(end) { continue; }
+        let candidate = format!("{}\"", &input[..end]);
+        if let Ok(s) = serde_json::from_str::<String>(&candidate) { return Some((s, input.len(), false)); }
+    }
+    None
+}
+
 // Decode partial JSON strings in write_file arguments without executing or modifying them.
 // Only top-level string fields are expected by this tool.
 #[derive(Default)]
 struct WritePreview { path: Option<String>, content: Option<String> }
 
 fn write_preview(raw: &str) -> Option<WritePreview> {
-    fn string(input: &str) -> Option<(String, usize, bool)> {
-        if !input.starts_with('"') { return None; }
-        let mut escaped = false;
-        for (i, c) in input.char_indices().skip(1) {
-            if escaped { escaped = false; continue; }
-            if c == '\\' { escaped = true; continue; }
-            if c == '"' {
-                let end = i + 1;
-                return serde_json::from_str::<String>(&input[..end]).ok().map(|s| (s, end, true));
-            }
-        }
-        // A chunk can end within an escape or a Unicode surrogate pair.
-        // At most 12 bytes of a trailing escape need to be held for the next chunk.
-        for end in (1..=input.len()).rev().take(13) {
-            if !input.is_char_boundary(end) { continue; }
-            let candidate = format!("{}\"", &input[..end]);
-            if let Ok(s) = serde_json::from_str::<String>(&candidate) { return Some((s, input.len(), false)); }
-        }
-        None
-    }
     let mut rest = raw.trim_start().strip_prefix('{')?.trim_start();
     let mut preview = WritePreview::default();
     // Both fields may arrive in either order. Preserve already decoded fields
     // even if the next JSON key/value or escape has not arrived yet.
     loop {
-        let Some((key, consumed, true)) = string(rest) else { break; };
+        let Some((key, consumed, true)) = partial_string(rest) else { break; };
         let Some(value_text) = rest[consumed..].trim_start().strip_prefix(':') else { break; };
         rest = value_text.trim_start();
-        let Some((value, consumed, complete)) = string(rest) else { break; };
+        let Some((value, consumed, complete)) = partial_string(rest) else { break; };
         match key.as_str() {
             "path" if complete => preview.path = Some(value),
             "content" => preview.content = Some(value),
@@ -1538,6 +1543,99 @@ fn write_preview(raw: &str) -> Option<WritePreview> {
         rest = next.trim_start();
     }
     Some(preview)
+}
+
+
+#[derive(Default)]
+struct EditFragment { old: Option<String>, new: Option<String> }
+#[derive(Default)]
+struct EditPreview { path: Option<String>, fragments: Vec<EditFragment> }
+
+// A restricted, nonexecuting JSON prefix parser. Decode incomplete string
+// values without guessing their missing contents. Objects and arrays retain
+// their completed members even if a later field is still being generated.
+fn partial_value(input: &str, depth: usize) -> Option<(serde_json::Value, usize, bool)> {
+    use serde_json::{Map, Value};
+    if depth > 6 { return None; }
+    let rest = input.trim_start();
+    let leading = input.len() - rest.len();
+    let first = rest.as_bytes().first().copied()?;
+    if first == b'"' {
+        let (value, used, complete) = partial_string(rest)?;
+        return Some((Value::String(value), leading + used, complete));
+    }
+    if first == b'{' || first == b'[' {
+        let object = first == b'{';
+        let close = if object { '}' } else { ']' };
+        let mut map = Map::new();
+        let mut items = Vec::new();
+        let mut pos = 1;
+        let mut complete = false;
+        for _ in 0..64 {
+            let tail = rest[pos..].trim_start();
+            pos = rest.len() - tail.len();
+            if tail.starts_with(close) { pos += 1; complete = true; break; }
+            let key = if object {
+                let Some((key, used, true)) = partial_string(tail) else { break; };
+                pos += used;
+                let tail = rest[pos..].trim_start();
+                if !tail.starts_with(':') { break; }
+                pos = rest.len() - tail.len() + 1;
+                Some(key)
+            } else { None };
+            let Some((value, used, ended)) = partial_value(&rest[pos..], depth + 1) else { break; };
+            pos += used;
+            if let Some(key) = key {
+                // A partial path is not a reliable filename or syntax hint.
+                if key != "path" || ended { map.insert(key, value); }
+            } else { items.push(value); }
+            if !ended { break; }
+            let tail = rest[pos..].trim_start();
+            pos = rest.len() - tail.len();
+            if tail.starts_with(close) { pos += 1; complete = true; break; }
+            if !tail.starts_with(',') { break; }
+            pos += 1;
+        }
+        return Some((if object { Value::Object(map) } else { Value::Array(items) }, leading + pos, complete));
+    }
+    let end = rest.find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace()).unwrap_or(rest.len());
+    if end == 0 { return None; }
+    let value = serde_json::from_str::<Value>(&rest[..end]).ok()?;
+    Some((value, leading + end, true))
+}
+fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
+    let (value, _, _) = partial_value(raw, 0)?;
+    if !value.is_object() { return None; }
+    let path = value["path"].as_str().map(str::to_owned);
+    let fragment = |item: &serde_json::Value| EditFragment {
+        old: item["old_text"].as_str().map(str::to_owned),
+        new: item["new_text"].as_str().map(str::to_owned),
+    };
+    let fragments = if let Some(edits) = value["edits"].as_array() {
+        edits.iter().take(32).filter(|v| v.is_object()).map(fragment).collect()
+    } else { vec![fragment(&value)] };
+    Some(EditPreview { path, fragments })
+}
+fn render_edit_preview(ui: &mut egui::Ui, preview: &EditPreview) {
+    if let Some(path) = &preview.path { muted(ui, path); }
+    else { muted(ui, "Waiting for file path…"); }
+    if !preview.fragments.iter().any(|f| f.old.is_some() || f.new.is_some()) {
+        muted(ui, "Waiting for source fragments…");
+    }
+    for (i, fragment) in preview.fragments.iter().enumerate() {
+        ui.push_id(i, |ui| {
+            if preview.fragments.len() > 1 { muted(ui, format!("Replacement {}", i + 1)); }
+            if let Some(old) = &fragment.old {
+                ui.label(RichText::new(format!("− {} lines · Original", source_line_count(old))).color(RED));
+                if !old.is_empty() { file_output(ui, "edit_old", old, preview.path.as_deref()); }
+            }
+            if let Some(new) = &fragment.new {
+                ui.label(RichText::new(format!("+ {} lines · Replacement", source_line_count(new))).color(GREEN));
+                if !new.is_empty() { file_output(ui, "edit_new", new, preview.path.as_deref()); }
+                else { muted(ui, "Empty replacement"); }
+            }
+        });
+    }
 }
 
 fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
@@ -1951,6 +2049,22 @@ mod activity_tests {
         assert_eq!(preview.path.as_deref(), Some("css/site.CSS"));
         assert_eq!(preview.content.as_deref(), Some("body {\n color: red;\n}"));
         assert_eq!(preview.content.unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn streaming_edit_preview_decodes_unfinished_fields_in_any_order() {
+        let preview = partial_edit_preview(r#"{"new_text":"function f() {\n  return 1;\n","old_text":"function f"#).unwrap();
+        assert_eq!(preview.path, None);
+        assert_eq!(preview.fragments[0].new.as_deref(), Some("function f() {\n  return 1;\n"));
+        assert_eq!(preview.fragments[0].old.as_deref(), Some("function f"));
+        let preview = partial_edit_preview(r#"{"edits":[{"old_text":"a","new_text":"b"},{"new_text":"x\n","old_text":"y\u00"#).unwrap();
+        assert_eq!(preview.fragments.len(), 2);
+        assert_eq!(preview.fragments[0].new.as_deref(), Some("b"));
+        assert_eq!(preview.fragments[1].old.as_deref(), Some("y"));
+        assert_eq!(preview.fragments[1].new.as_deref(), Some("x\n"));
+        let preview = partial_edit_preview(r#"{"old_text":"a","new_text":"","path":"script.js"}"#).unwrap();
+        assert_eq!(preview.path.as_deref(), Some("script.js"));
+        assert_eq!(preview.fragments[0].new.as_deref(), Some(""));
     }
 
     #[test]

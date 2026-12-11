@@ -41,6 +41,7 @@ pub struct Config {
     pub timeout_secs: u64,
     pub command_timeout_secs: u64,
     pub sandbox_workspace_writes: bool,
+    pub auto_approve_workspace: bool,
     pub workspace_memory: bool,
     pub context_capacity: u32,
     pub instructions: String,
@@ -57,7 +58,7 @@ impl Default for Config {
             workspace: std::env::current_dir().unwrap_or_default().display().to_string(),
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05,
-            max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, workspace_memory: true, context_capacity: 4096,
+            max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
             instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
@@ -117,11 +118,11 @@ fn tools() -> Vec<Value> {
             json!({"path":{"type":"string"}}), &["path"]),
         tool("read_file", "Read a UTF-8 text file inside the workspace in bounded pages. If a next byte offset is reported, pass it as offset to continue. Read only the relevant pages; do not repeat an already read page.",
             json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":256,"maximum":65536}}), &["path"]),
-        tool("edit_file", "Modify an existing UTF-8 file by replacing one exact, unique old_text fragment with new_text. Read relevant source first. Use an empty new_text to remove code; include unchanged neighboring text to insert code or disambiguate a match. Never reproduce the entire file to fix a small issue.",
+        tool("edit_file", "Modify an existing UTF-8 file by replacing one exact, unique old_text fragment with new_text. Emit path first, then old_text, then new_text. Read relevant source first. Use an empty new_text to remove code; include unchanged neighboring text to insert code or disambiguate a match. Never reproduce the entire file to fix a small issue.",
             json!({"path":{"type":"string"},"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}}), &["path","old_text","new_text"]),
-        tool("apply_patch", "Apply multiple exact replacements to ONE existing file atomically. Each old_text must match exactly once in the original file; replacements cannot overlap. All changes succeed together or none are saved. Use separate calls for different files.",
+        tool("apply_patch", "Apply multiple exact replacements to ONE existing file atomically. Emit path first, followed by edits. Each old_text must match exactly once in the original file; replacements cannot overlap. All changes succeed together or none are saved. Use separate calls for different files.",
             json!({"path":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}}), &["path","edits"]),
-        tool("write_file", "Create a new workspace text file. For existing files ALWAYS prefer edit_file or apply_patch. Full replacement requires overwrite=true and explicit review; use only if the user requests a complete rewrite or targeted edits are genuinely unsuitable. Creates missing parent directories after approval. Emit path before content. Maximum 512 KiB.",
+        tool("write_file", "Create a new workspace text file. For existing files ALWAYS prefer edit_file or apply_patch. Full replacement requires overwrite=true and is subject to the workspace approval policy; use only if the user requests a complete rewrite or targeted edits are genuinely unsuitable. Creates missing parent directories after approval. Emit path before content. Maximum 512 KiB.",
             json!({"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean","default":false}}), &["path","content"]),
         tool("run_command", "Run an installed executable or explicit executable path. cwd is relative to the workspace root; program paths and arguments are relative to cwd. Each command is independent. Prefer cargo run with cwd set to the Rust project directory. Do not use cd or shell chaining. Subject to tool approval.",
             json!({"program":{"type":"string","description":"Installed tool name (cargo, git) or explicit executable path relative to cwd (./target/release/app.exe)"},"args":{"type":"array","items":{"type":"string"},"description":"Separate arguments, without shell quoting; paths relative to cwd"},"cwd":{"type":"string","description":"Existing workspace-relative directory, default ."}}),
@@ -808,7 +809,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
     match name {
         "list_files" => {
             let path = existing(root, argument(args, "path")?)?;
-            if review_settings.enabled { status(tx, "Auto Review approved directory listing: workspace path validated"); }
+            if config.auto_approve_workspace || review_settings.enabled { status(tx, "Automatically approved directory listing: workspace path validated"); }
             let mut entries = Vec::new();
             let mut truncated = false;
             for (index, item) in fs::read_dir(path).map_err(|e| e.to_string())?.take(251).enumerate() {
@@ -837,7 +838,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 if existing(root, requested)? != path { return Err("File target changed after approval.".into()); }
             }
             check_cancel(cancel)?;
-            if review_settings.enabled { status(tx, "Auto Review approved file read: workspace path validated"); }
+            if config.auto_approve_workspace || review_settings.enabled { status(tx, "Approved file read: workspace path validated"); }
             let text = crate::context::read_page(&path, args, config.context_capacity, FILE_LIMIT)?;
             // Publish the validated text without splitting UTF-8 code points.
             let mut start = 0;
@@ -859,8 +860,12 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let patch = crate::editing::apply(&original, &replacements, WRITE_LIMIT)?;
             if patch.text == original { return Ok(format!("No changes needed in {path}.")); }
             let canonical = target.strip_prefix(root).map_err(|_| "Target escapes workspace.")?;
-            let decision = if Path::new(path).is_absolute() || review::sensitive_read(Path::new(path)) || review::sensitive_read(canonical) {
-                Decision::Ask("Absolute or sensitive file requires explicit edit confirmation")
+            let decision = if review::sensitive_read(Path::new(path)) || review::sensitive_read(canonical) {
+                Decision::Ask("Sensitive file requires explicit edit confirmation")
+            } else if config.auto_approve_workspace {
+                Decision::Allow("Validated workspace edit")
+            } else if Path::new(path).is_absolute() {
+                Decision::Ask("Absolute workspace path requires explicit edit confirmation")
             } else {
                 match review::write(review_settings, relative(path)?) {
                     Decision::Allow(_) => review::write(review_settings, canonical),
@@ -890,14 +895,19 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let target = writable(root, path)?;
             let original = match fs::symlink_metadata(&target) {
                 Ok(_) => {
-                    if args["overwrite"].as_bool() != Some(true) { return Err("File already exists. Use edit_file or apply_patch for targeted changes. A complete replacement requires overwrite=true and explicit approval.".into()); }
+                    if args["overwrite"].as_bool() != Some(true) { return Err("File already exists. Use edit_file or apply_patch for targeted changes. A complete replacement requires overwrite=true and is subject to the workspace approval policy.".into()); }
                     Some(crate::editing::read_source(&target, WRITE_LIMIT)?)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.to_string()),
             };
             // Evaluate the canonical target as well as the submitted relative path.
-            let decision = if original.is_some() {
+            let canonical = target.strip_prefix(root).map_err(|_| "Target escapes workspace.")?;
+            let decision = if review::sensitive_read(Path::new(path)) || review::sensitive_read(canonical) {
+                Decision::Ask("Sensitive file requires explicit write confirmation")
+            } else if config.auto_approve_workspace {
+                Decision::Allow("Validated workspace write")
+            } else if original.is_some() {
                 Decision::Ask("Full replacement of an existing file requires explicit confirmation")
             } else if Path::new(path).is_absolute() {
                 Decision::Ask("Absolute workspace path requires explicit write confirmation")
@@ -948,6 +958,20 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let cwd = existing(root, cwd_value)?;
             if !cwd.is_dir() { return Err("Command cwd must be a directory.".into()); }
             let plan = crate::sandbox::Plan::new(root, &cwd, program, &args, config.sandbox_workspace_writes)?;
+            if config.auto_approve_workspace {
+                // The user explicitly trusts this workspace, not the host.
+                // Plan creation, revalidation and OS isolation still fail closed.
+                let detail = format!("Auto approved: validated workspace command. {}", plan.description());
+                let _ = tx.send(Event::ToolReview { id: activity_id, detail: detail.clone() });
+                status(tx, detail);
+                check_cancel(cancel)?;
+                if existing(root, cwd_value)? != cwd || !plan.revalidate(root, &cwd, program, &args)? {
+                    return Err("Command directory or executable changed before launch.".into());
+                }
+                let outcome = plan.run(config.command_timeout_secs, cancel, tx, activity_id);
+                let _ = tx.send(Event::WorkspaceChanged(None));
+                return outcome;
+            }
             let resolved = plan.review_path();
             let mut assessment = review::command(review_settings, root, &cwd, program, &args);
             // Bind auto approval to the same executable that will actually run.
@@ -1235,6 +1259,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let args = json!({"path":"css/theme/main.css","content":"body { color: white; }"});
         let mut config = Config::default();
+        config.auto_approve_workspace = false;
         // First deny the manual approval. No directories may be created.
         thread::scope(|scope| {
             let worker = scope.spawn(|| execute(&root, "write_file", &args, &config, "", &tx, &cancel, 1, &gate));
@@ -1368,6 +1393,24 @@ mod tests {
         let patch = json!({"path":"index.html","edits":[{"old_text":"<header>Keep</header>","new_text":"new header"},{"old_text":"missing","new_text":"wrong"}]});
         assert!(execute(&root, "apply_patch", &patch, &config, "", &tx, &cancel, 3, &gate).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_auto_approval_covers_config_files_and_rejects_escapes() {
+        let dir = std::env::temp_dir().join(format!("agenthera-autoapprove-{}", crate::history::new_id()));
+        fs::create_dir_all(dir.join("workspace")).unwrap();
+        let root = dir.join("workspace").canonicalize().unwrap();
+        let (tx, rx) = mpsc::sync_channel(64);
+        let config = Config::default();
+        assert!(config.auto_approve_workspace);
+        let cancel = AtomicBool::new(false); let gate = Mutex::new(());
+        assert!(execute(&root, "write_file", &json!({"path":"package.json","content":"{}"}), &config, "", &tx, &cancel, 1, &gate).is_ok());
+        assert!(execute(&root, "edit_file", &json!({"path":"package.json","old_text":"{}","new_text":"{\"name\":\"test\"}"}), &config, "", &tx, &cancel, 2, &gate).is_ok());
+        assert!(execute(&root, "write_file", &json!({"path":"package.json","content":"{}","overwrite":true}), &config, "", &tx, &cancel, 3, &gate).is_ok());
+        assert!(execute(&root, "write_file", &json!({"path":"../outside.json","content":"{}"}), &config, "", &tx, &cancel, 4, &gate).is_err());
+        assert!(!rx.try_iter().any(|event| matches!(event, Event::Approval { .. })));
+        assert!(!dir.join("outside.json").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
