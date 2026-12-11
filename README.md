@@ -35,14 +35,14 @@ Agenthera is in active development. The current implementation provides the core
 | Chat | Responsive centered layout, Markdown messages, live formatted composer, native clipboard |
 | Activities | Expandable tool arguments, command results, review findings and completion status |
 | Conversations | Create, rename, pin, duplicate, copy transcript and delete |
-| Observability | Activity feed, workspace root browser, run logs, runtime logs, elapsed time and reported token usage |
+| Observability | Inline activity cards, workspace root browser, run logs, runtime logs, elapsed time and reported token usage |
 | Configuration | Sampling parameters, model load settings, workspace, additional system instructions and saved preferences |
 
 ### Conversation interface
 
-Agenthera uses a dark native interface with embedded Roboto typography. User messages align right, assistant messages align left, and reasoning and tool activities appear in the center of the conversation.
+Agenthera uses a dark native interface with embedded Roboto typography. User messages align right, assistant messages align left, and reasoning, tool and subagent activities appear in the center of the conversation. The right sidebar contains Files and Logs only.
 
-New tool activities expand automatically while older tool activities collapse. Reasoning activities follow an independent expansion state, remaining expanded when commands execute. Older activities can be reopened manually.
+New tool activities expand automatically while older tool activities collapse. Reasoning activities follow an independent expansion state, remaining expanded when commands execute. Subagent cards have their own expansion state, separate from tools and reasoning. Older activities can be reopened manually.
 
 Markdown is rendered in chat messages. The single editable composer applies formatting as text is entered while preserving the original Markdown characters for selection, cursor movement, editing and clipboard operations. Code and terminal output use fixed width fonts.
 
@@ -221,7 +221,7 @@ Read and directory listing tools remain automatic after path validation. Ordinar
 
 The CLI reviewer reuses the loaded model, avoiding a second model allocation. It runs on a separate worker thread, not a separate model server. Reviews add inference latency and token usage. An unavailable reviewer, malformed verdict, timeout or disagreement requires manual approval.
 
-Review findings and the final decision are shown in the associated tool activity. Automatic CLI execution resolves eligible executables outside the workspace to reduce executable spoofing risks.
+Each review subagent has a separate centered activity card showing its assigned task, running or completed status, elapsed time, reported tokens and review result. The associated CLI tool activity retains the final approval decision. Automatic CLI execution resolves eligible executables outside the workspace to reduce executable spoofing risks.
 
 > **Security:** Auto Review is an additional control, not a security boundary. Only enable automatic permissions for trusted workspaces. Builds, tests and approved commands can execute arbitrary code with your account permissions.
 

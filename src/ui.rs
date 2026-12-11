@@ -17,11 +17,25 @@ const GREEN: Color32 = Color32::from_rgb(83, 211, 147);
 const RED: Color32 = Color32::from_rgb(244, 118, 128);
 
 #[derive(Clone)]
-struct Message { role: &'static str, text: String, tool: Option<ToolCard>, expanded: bool }
+struct Message { role: &'static str, text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool }
 #[derive(Clone)]
 struct ToolCard { title: String, output: Option<String>, success: bool, review: Option<String> }
+#[derive(Clone)]
+struct SubagentCard {
+    id: u64,
+    title: String,
+    started: Instant,
+    result: Option<SubagentResult>,
+}
+#[derive(Clone)]
+struct SubagentResult {
+    detail: String,
+    success: bool,
+    elapsed: Duration,
+    tokens: Option<u64>,
+}
 impl Message {
-    fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None, expanded: false } }
+    fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None, subagent: None, expanded: false } }
 }
 #[derive(Clone)]
 struct Session { title: String, messages: Vec<Message>, pinned: bool, custom_title: bool }
@@ -32,6 +46,36 @@ impl Session {
         }
         message.expanded = true;
         self.messages.push(message);
+    }
+
+    fn start_subagent(&mut self, id: u64, title: String, detail: String) {
+        self.push_activity(Message {
+            role: "subagent", text: detail, tool: None, expanded: true,
+            subagent: Some(SubagentCard { id, title, started: Instant::now(), result: None }),
+        });
+    }
+
+    fn finish_subagent(&mut self, id: u64, result: SubagentResult) {
+        if let Some(agent) = self.messages.iter_mut().filter_map(|m| m.subagent.as_mut())
+            .find(|a| a.id == id && a.result.is_none()) {
+            agent.result = Some(result);
+        }
+    }
+
+    fn interrupt_pending_activities(&mut self) {
+        for message in &mut self.messages {
+            if let Some(tool) = &mut message.tool {
+                if tool.output.is_none() { tool.output = Some("Task ended before this tool reported a result.".into()); tool.success = false; }
+            }
+            if let Some(agent) = &mut message.subagent {
+                if agent.result.is_none() {
+                    agent.result = Some(SubagentResult {
+                        detail: "Task ended before the subagent reported a result.".into(),
+                        success: false, elapsed: agent.started.elapsed(), tokens: None,
+                    });
+                }
+            }
+        }
     }
 }
 enum ConversationAction { Select(usize), Rename(usize), Pin(usize), Duplicate(usize), Delete(usize) }
@@ -237,6 +281,7 @@ impl Agenthera {
                 chat.messages.push(Message::new("error", error));
             }
         }
+        chat.interrupt_pending_activities();
         self.live_reasoning = None;
         self.refresh_files();
     }
@@ -280,8 +325,15 @@ impl Agenthera {
                 Event::ToolStarted { title, detail } => {
                     self.sessions[self.selected].push_activity(Message {
                         role: "tool", text: detail, tool: Some(ToolCard { title, output: None, success: false, review: None }),
+                        subagent: None,
                         expanded: true,
                     });
+                }
+                Event::SubagentStarted { id, title, detail } => {
+                    self.sessions[self.selected].start_subagent(id, title, detail);
+                }
+                Event::SubagentFinished { id, detail, success, elapsed, tokens } => {
+                    self.sessions[self.selected].finish_subagent(id, SubagentResult { detail, success, elapsed, tokens });
                 }
                 Event::ToolReview(detail) => {
                     if let Some(tool) = self.sessions[self.selected].messages.iter_mut().rev()
@@ -375,7 +427,7 @@ impl Agenthera {
                                     }
                                     if ui.button("Copy transcript").clicked() {
                                         let transcript = session.messages.iter().map(|m| format!("{}: {}",
-                                            match m.role { "user" => "You", "assistant" | "progress" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", _ => "Error" },
+                                            match m.role { "user" => "You", "assistant" | "progress" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", "subagent" => "Subagent", _ => "Error" },
                                             m.text)).collect::<Vec<_>>().join("\n\n");
                                         ui.ctx().copy_text(transcript);
                                         ui.close();
@@ -494,12 +546,11 @@ impl Agenthera {
         egui::Panel::right("inspector").default_size(310.0).size_range(245.0..=460.0)
             .frame(panel(SIDE)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.right_tab, 0, "Activity");
-                    ui.selectable_value(&mut self.right_tab, 1, "Files");
-                    ui.selectable_value(&mut self.right_tab, 2, "Logs");
+                    ui.selectable_value(&mut self.right_tab, 0, "Files");
+                    ui.selectable_value(&mut self.right_tab, 1, "Logs");
                 });
                 ui.separator();
-                if self.right_tab == 1 {
+                if self.right_tab == 0 {
                     if ui.button("Refresh workspace").clicked() { self.refresh_files(); }
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for f in &self.files { ui.label(RichText::new(f).monospace().size(12.0)); }
@@ -520,20 +571,11 @@ impl Agenthera {
                     });
                     if self.busy() && ui.button("Stop task").clicked() { self.stop(); }
                 });
-                section(ui, if self.right_tab == 2 { "RUN LOG" } else { "AGENT ACTIVITY" });
-                egui::ScrollArea::vertical().id_salt("activity").stick_to_bottom(true).show(ui, |ui| {
-                    if self.activities.is_empty() { muted(ui, "Agent activity appears here when a task runs."); }
+                section(ui, "RUN LOG");
+                egui::ScrollArea::vertical().id_salt("run_log").stick_to_bottom(true).show(ui, |ui| {
+                    if self.activities.is_empty() { muted(ui, "Run logs appear here when a task runs."); }
                     for (i, item) in self.activities.iter().enumerate() {
-                        if self.right_tab == 2 {
-                            ui.label(RichText::new(format!("{:02}  {item}", i + 1)).monospace().size(12.0));
-                        } else {
-                            card().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("{:02}", i + 1)).color(PURPLE).monospace());
-                                    ui.label(item);
-                                });
-                            });
-                        }
+                        ui.label(RichText::new(format!("{:02}  {item}", i + 1)).monospace().size(12.0));
                     }
                 });
             });
@@ -615,11 +657,29 @@ impl Agenthera {
                                         });
                                     });
                                 });
-                            } else if message.role == "tool" || message.role == "reasoning" {
+                            } else if matches!(message.role, "tool" | "reasoning" | "subagent") {
                                 centered(ui, (width * 0.82).max(width.min(240.0)), |ui| {
                                     card().inner_margin(9).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        if let Some(tool) = &message.tool {
+                                        if let Some(agent) = &message.subagent {
+                                            let (status, color, elapsed) = match &agent.result {
+                                                None => ("Running", PURPLE, agent.started.elapsed()),
+                                                Some(result) if result.success => ("Completed", GREEN, result.elapsed),
+                                                Some(result) => ("Interrupted / error", RED, result.elapsed),
+                                            };
+                                            activity_header(ui, &mut message.expanded,
+                                                &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color);
+                                            if message.expanded {
+                                                if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
+                                                muted(ui, "Assigned task");
+                                                plain_output(ui, "subagent_task", &message.text);
+                                                if let Some(result) = &agent.result {
+                                                    if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
+                                                    muted(ui, "Review result");
+                                                    plain_output(ui, "subagent_result", &result.detail);
+                                                }
+                                            }
+                                        } else if let Some(tool) = &message.tool {
                                             let (status, color) = match &tool.output {
                                                 None => ("Running", PURPLE),
                                                 Some(_) if tool.success => ("Completed", GREEN),
@@ -951,6 +1011,26 @@ mod activity_tests {
         assert!(!chat.messages[0].expanded);
         assert!(chat.messages[2].expanded);
         assert!(chat.messages[3].expanded);
+    }
+
+    #[test]
+    fn subagent_cards_are_independent_and_finish_by_id() {
+        let mut chat = session();
+        chat.push_activity(Message::new("reasoning", "plan".into()));
+        chat.push_activity(Message::new("tool", "command".into()));
+        chat.start_subagent(1, "Review".into(), "first".into());
+        chat.start_subagent(2, "Review".into(), "second".into());
+        assert!(chat.messages[0].expanded);
+        assert!(chat.messages[1].expanded);
+        assert!(!chat.messages[2].expanded);
+        assert!(chat.messages[3].expanded);
+        chat.finish_subagent(1, SubagentResult {
+            detail: "Ask".into(), success: true, elapsed: Duration::from_secs(1), tokens: Some(42),
+        });
+        assert_eq!(chat.messages[2].subagent.as_ref().unwrap().result.as_ref().unwrap().detail, "Ask");
+        assert!(chat.messages[3].subagent.as_ref().unwrap().result.is_none());
+        chat.interrupt_pending_activities();
+        assert!(!chat.messages[3].subagent.as_ref().unwrap().result.as_ref().unwrap().success);
     }
 
     #[test]

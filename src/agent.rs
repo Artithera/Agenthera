@@ -6,13 +6,14 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
 
 const OUTPUT_LIMIT: usize = 32_768;
 const FILE_LIMIT: usize = 65_536;
+static NEXT_SUBAGENT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -57,6 +58,8 @@ pub enum Event {
     ToolStarted { title: String, detail: String },
     ToolFinished { detail: String, success: bool },
     ToolReview(String),
+    SubagentStarted { id: u64, title: String, detail: String },
+    SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64> },
     Tokens(u64),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
     Done(Result<String, String>),
@@ -353,20 +356,30 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 assessment.risk.label(), assessment.reason,
                 assessment.executable.as_ref().map(|p| format!("\nResolved executable: {p}")).unwrap_or_default());
             let (auto_approved, agent_detail) = if review_settings.enabled {
+                let id = NEXT_SUBAGENT.fetch_add(1, Ordering::Relaxed);
+                let start = Instant::now();
+                let _ = tx.send(Event::SubagentStarted {
+                    id,
+                    title: "CLI Auto Review".into(),
+                    detail: format!("Assess the proposed command before execution.\n\nExecutable: {program}\nArguments: {args:?}\nWorkspace: {}", root.display()),
+                });
                 status(tx, format!("Independent review agent assessing {program}"));
                 let _ = tx.send(Event::ToolReview(format!("{local_detail}\nReview agent: assessing command...")));
                 let result = review_agent::spawn(config, root, program, &args, objective, &assessment, cancel);
-                check_cancel(cancel)?;
-                match result {
+                let (allowed, detail, success, tokens) = match result {
                     Ok(result) => {
                         if let Some(n) = result.usage { let _ = tx.send(Event::Tokens(n)); }
                         let verdict = result.verdict;
                         let allowed = verdict.permits(&assessment);
-                        (allowed, format!("Reviewer risk: {}\nReviewer recommendation: {}\nReviewer reason: {}",
-                            verdict.risk.label(), if verdict.recommends_accept() { "Accept" } else { "Ask" }, verdict.reason))
+                        (allowed, format!("Reviewer risk: {}\nReviewer recommendation: {}\nReviewer reason: {}\nPolicy outcome: {}",
+                            verdict.risk.label(), if verdict.recommends_accept() { "Accept" } else { "Ask" }, verdict.reason,
+                            if allowed { "Auto approved" } else { "Manual approval required" }), true, result.usage)
                     }
-                    Err(e) => (false, format!("Reviewer unavailable or inconclusive: {e}")),
-                }
+                    Err(e) => (false, format!("Reviewer unavailable or inconclusive: {e}"), false, None),
+                };
+                let _ = tx.send(Event::SubagentFinished { id, detail: detail.clone(), success, elapsed: start.elapsed(), tokens });
+                check_cancel(cancel)?;
+                (allowed, detail)
             } else { (false, "Review agent disabled (manual approval mode)".into()) };
             let review_detail = format!("{local_detail}\n{agent_detail}\nFinal decision: {}",
                 if auto_approved { "Auto approved" } else { "Manual approval required" });
