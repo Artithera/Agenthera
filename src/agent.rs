@@ -689,7 +689,7 @@ fn tool_description(name: &str, args: Option<&Value>) -> (String, String) {
         "edit_file" | "apply_patch" => {
             let path = args["path"].as_str().unwrap_or("?");
             let action = if name == "edit_file" { "Edit" } else { "Patch" };
-            (format!("{action} {path}"), crate::editing::preview(name, args).unwrap_or_else(|_| args.to_string()))
+            (format!("{action} {path}"), args.to_string())
         }
         "screenshot" => (format!("Screenshot {}", args["path"].as_str().unwrap_or("?")), args.to_string()),
         "run_command" => {

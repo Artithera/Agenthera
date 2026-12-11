@@ -71,16 +71,6 @@ fn add_diff(out: &mut String, old: &str, new: &str) {
     }
 }
 
-pub(crate) fn preview(name: &str, args: &Value) -> Result<String, String> {
-    let replacements = parse(name, args)?;
-    let mut diff = format!("{}\n", args["path"].as_str().unwrap_or("?"));
-    for (i, edit) in replacements.iter().enumerate() {
-        diff.push_str(&format!("@@ Replacement {} @@\n", i + 1));
-        add_diff(&mut diff, edit.old, edit.new);
-    }
-    Ok(diff)
-}
-
 pub(crate) struct Patch {
     pub text: String,
     pub diff: String,
