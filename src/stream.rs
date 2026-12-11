@@ -149,7 +149,9 @@ impl Decoder {
             if call.name == "write_file" {
                 if !args["content"].is_string() { break; }
             } else if call.name == "apply_anchored" {
-                if !args["revision"].is_string() || !args["edits"].is_array() { break; }
+                let (Some(ranges), Some(texts)) = (args["ranges"].as_array(), args["texts"].as_array()) else { break; };
+                if !args["revision"].is_string() || ranges.is_empty() || ranges.len() != texts.len()
+                    || !texts.iter().all(Value::is_string) { break; }
             } else { break; }
             prefix.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":args.to_string()}}));
         }

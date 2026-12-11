@@ -81,10 +81,68 @@ fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args[key].as_str().ok_or_else(|| format!("Missing string field {key}."))
 }
 
+fn range_lines<'a>(range: &'a Value, resolve: impl Fn(&str) -> Result<usize, String>) -> Result<(usize, usize, &'a str), String> {
+    let first = resolve(field(range, "start")?)?;
+    let last = match range.get("end") {
+        None | Some(Value::Null) => first,
+        Some(_) => resolve(field(range, "end")?)?,
+    };
+    if last < first { return Err("End anchor precedes start anchor.".into()); }
+    let op = match range.get("op") {
+        None | Some(Value::Null) => "replace",
+        Some(v) => v.as_str().ok_or("op must be a string.")?,
+    };
+    if op != "replace" && !(first == last && matches!(op, "insert_before" | "insert_after")) {
+        return Err("Use replace, or insert_before/insert_after with one anchor.".into());
+    }
+    Ok((first, last, op))
+}
+
+fn anchor_number(id: &str) -> Result<usize, String> {
+    let (number, hash) = id.split_once(':').ok_or("Expected line:hash anchor.")?;
+    if hash.len() != 8 || !hash.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+        return Err(format!("Invalid anchor hash {id}. Copy the exact anchor from read_file."));
+    }
+    let n = number.parse::<usize>().map_err(|_| "Invalid anchor line number.")?;
+    if n == 0 || n.to_string() != number { return Err("Invalid anchor line number.".into()); }
+    Ok(n)
+}
+
+// All targets are known before any replacement text is generated. Validate
+// geometry without a snapshot, and exact hashes when a safe snapshot exists.
+fn validate_plan(ranges: &[Value], source: Option<&str>) -> Result<(), String> {
+    if ranges.is_empty() || ranges.len() > MAX_EDITS { return Err("Provide 1 to 32 anchored ranges.".into()); }
+    let rows = source.map(lines);
+    let mut spans = Vec::with_capacity(ranges.len());
+    for (i, range) in ranges.iter().enumerate() {
+        let (first, last, op) = range_lines(range, |id| match &rows {
+            Some(rows) => resolve_anchor(rows, id),
+            None => anchor_number(id),
+        }).map_err(|e| format!("Range {}: {e} No changes saved.", i + 1))?;
+        let mut span = match op {
+            "replace" => (first - 1, last),
+            "insert_before" => (first - 1, first - 1),
+            _ => (last, last),
+        };
+        // The empty file has one addressable anchor but zero bytes.
+        if source == Some("") { span = (0, 0); }
+        for (j, prior) in spans.iter().copied().enumerate() {
+            if crate::editing::ranges_overlap(prior, span) {
+                return Err(format!("Ranges {} and {} overlap in the original revision. Declare disjoint ranges or combine them before generating texts. A full-file replacement must be the only range. No changes saved.", j + 1, i + 1));
+            }
+        }
+        spans.push(span);
+    }
+    Ok(())
+}
+
 pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::editing::Patch, String> {
     validate_revision(text, field(args, "revision")?)?;
-    let edits = args["edits"].as_array().ok_or("edits must be an array.")?;
-    if edits.is_empty() || edits.len() > MAX_EDITS { return Err("Provide 1 to 32 anchored edits.".into()); }
+    let ranges = args["ranges"].as_array().ok_or("Declare ranges before texts.")?;
+    let texts = args["texts"].as_array().ok_or("texts must be an array of replacement strings.")?;
+    if ranges.is_empty() || ranges.len() > MAX_EDITS || ranges.len() != texts.len() {
+        return Err("Provide 1 to 32 anchored ranges and exactly one replacement string per range.".into());
+    }
     let rows = lines(text);
     let mut offsets = Vec::with_capacity(rows.len() + 1);
     offsets.push(0);
@@ -94,19 +152,14 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
     let mut resolved = Vec::new();
     let mut rejected = Vec::new();
     let mut total = 0usize;
-    for (i, edit) in edits.iter().enumerate() {
+    for (i, (edit, replacement)) in ranges.iter().zip(texts).enumerate() {
         let result = (|| -> Result<(usize, usize, String, usize), String> {
-            let first = resolve_anchor(&rows, field(edit, "start")?)?;
-            let last = match edit.get("end") {
-                None | Some(Value::Null) => first,
-                Some(_) => resolve_anchor(&rows, field(edit, "end")?)?,
-            };
-            if last < first { return Err("End anchor precedes start anchor.".into()); }
-            let input = field(edit, "new_text")?;
+            let (first, last, op) = range_lines(edit, |id| resolve_anchor(&rows, id))?;
+            let input = replacement.as_str().ok_or("Replacement text must be a string.")?;
             total = total.saturating_add(input.len());
             let mut new = if crlf { input.replace("\r\n", "\n").replace('\n', "\r\n") } else { input.to_owned() };
             let (start, end) = (offsets[first - 1], offsets[last]);
-            let range = match edit["op"].as_str().unwrap_or("replace") {
+            let range = match op {
                 "replace" => {
                     if !new.is_empty() && text[start..end].ends_with('\n') && !new.ends_with('\n') { new.push_str(eol); }
                     (start, end)
@@ -133,7 +186,7 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
 // Provide the next revision and compact fresh anchors near the first change.
 // Larger changes are inspected with normal line reads.
 pub(crate) fn updated(text: &str, args: &Value, capacity: u32) -> String {
-    let first = args["edits"].as_array().into_iter().flatten()
+    let first = args["ranges"].as_array().into_iter().flatten()
         .filter_map(|e| e["start"].as_str()?.split_once(':')?.0.parse::<usize>().ok()).min().unwrap_or(1);
     let start = first.saturating_sub(2).max(1).min(lines(text).len());
     let range = serde_json::json!({"start_line":start,"end_line":start.saturating_add(7)});
@@ -212,67 +265,96 @@ pub(crate) fn search(root: &Path, start: &Path, args: &Value, capacity: u32, can
     Ok(out)
 }
 
-// Scan only completed JSON string tokens. This is a preflight hint, not the
-// execution parser; the complete tool call is still independently validated.
+// Incrementally scan top-level JSON fields. The ranges array is small and
+// parsed exactly once when it closes, before the model starts writing texts.
+// The complete tool arguments are still parsed and validated at execution.
 #[derive(Default)]
 pub(crate) struct Preflight {
     offset: usize, string_start: Option<usize>, escaped: bool,
-    pending: Option<String>, key: Option<String>, path: Option<String>,
-    expected: Option<String>, checked: Option<String>, anchors: Vec<String>,
-    partial: bool,
-    snapshot: Option<(String, Vec<String>)>,
+    depth: usize, pending: Option<String>, key: Option<String>,
+    path: Option<String>, expected: Option<String>,
+    ranges_start: Option<usize>, ranges: Option<Vec<Value>>,
+    checked: Option<(String, String)>, texts_started: bool,
 }
+
 impl Preflight {
     pub(crate) fn scan(&mut self, raw: &str, load: impl FnOnce(&str) -> Result<Option<String>, String>) -> Result<(), String> {
-        for (i,c) in raw[self.offset..].char_indices() {
+        for (i, c) in raw[self.offset..].char_indices() {
             let i = self.offset + i;
             if let Some(start) = self.string_start {
                 if self.escaped { self.escaped = false; continue; }
                 if c == '\\' { self.escaped = true; continue; }
                 if c == '"' {
                     self.string_start = None;
-                    if let Ok(value) = serde_json::from_str::<String>(&raw[start..i+1]) {
-                        if let Some(key) = self.key.take() {
-                            match key.as_str() {
-                                "path" => self.path = Some(value),
-                                "revision" => self.expected = Some(value),
-                                "start" | "end" => self.anchors.push(value),
-                                _ => {}
-                            }
-                        } else { self.pending = Some(value); }
+                    // Never decode or allocate the large replacement strings
+                    // in preflight; only inspect top-level metadata.
+                    if self.depth == 1 {
+                        if let Ok(value) = serde_json::from_str::<String>(&raw[start..i + 1]) {
+                            if let Some(key) = self.key.take() {
+                                match key.as_str() {
+                                    "path" => self.path = Some(value),
+                                    "revision" => self.expected = Some(value),
+                                    _ => {}
+                                }
+                            } else { self.pending = Some(value); }
+                        }
                     }
                 }
-            } else {
-                match c {
-                    '"' => { self.string_start = Some(i); self.escaped = false; }
-                    ':' => { self.key = self.pending.take(); }
-                    // A true prefix only affects early rejection. Execution
-                    // still requires a valid JSON boolean and validates all edits.
-                    't' if self.key.as_deref() == Some("allow_partial") => { self.partial = true; }
-                    'f' if self.key.as_deref() == Some("allow_partial") => { self.partial = false; }
-                    ',' | '{' | '}' | '[' | ']' => { self.pending = None; self.key = None; }
-                    _ => {}
+                continue;
+            }
+            match c {
+                '"' => { self.string_start = Some(i); self.escaped = false; }
+                ':' if self.depth == 1 => { self.key = self.pending.take(); }
+                '[' => {
+                    if self.depth == 1 {
+                        match self.key.take().as_deref() {
+                            Some("ranges") => {
+                                if self.ranges.is_some() || self.texts_started { return Err("Declare ranges once, before texts.".into()); }
+                                self.ranges_start = Some(i);
+                            }
+                            Some("texts") => {
+                                if self.texts_started || self.ranges.is_none() || self.path.is_none() || self.expected.is_none() {
+                                    return Err("Declare path, revision and all ranges before generating texts.".into());
+                                }
+                                self.texts_started = true;
+                            }
+                            Some("edits") => return Err("Use the current apply_anchored format: ranges first, then texts. Do not use the old edits array.".into()),
+                            _ => {}
+                        }
+                    }
+                    self.depth += 1;
                 }
+                '{' => { self.depth += 1; }
+                ']' => {
+                    if self.depth == 2 {
+                        if let Some(start) = self.ranges_start.take() {
+                            let plan: Vec<Value> = serde_json::from_str(&raw[start..i + 1])
+                                .map_err(|e| format!("Invalid range plan: {e}"))?;
+                            validate_plan(&plan, None)?;
+                            self.ranges = Some(plan);
+                        }
+                    }
+                    self.depth = self.depth.saturating_sub(1);
+                }
+                '}' => { self.depth = self.depth.saturating_sub(1); }
+                ',' if self.depth == 1 => { self.pending = None; self.key = None; }
+                _ => {}
             }
         }
         self.offset = raw.len();
         if let (Some(path), Some(expected)) = (&self.path, &self.expected) {
-            if self.checked.is_none() {
-                self.checked = Some(path.clone());
+            if let Some((checked_path, checked_rev)) = &self.checked {
+                if path != checked_path || expected != checked_rev {
+                    return Err("Path or revision changed during anchored edit generation; reread source.".into());
+                }
+            } else if let Some(ranges) = &self.ranges {
+                // The caller may decline to load sensitive or batch-dependent
+                // source. Geometry is still checked for every planned call.
                 if let Some(text) = load(path)? {
                     validate_revision(&text, expected)?;
-                    let ids = lines(&text).iter().enumerate().map(|(i,line)| anchor(i+1,line)).collect();
-                    self.snapshot = Some((expected.clone(), ids));
+                    validate_plan(ranges, Some(&text))?;
                 }
-            }
-        }
-        if let Some((expected, ids)) = &self.snapshot {
-            if self.expected.as_ref() != Some(expected) || self.path != self.checked {
-                return Err("Path or revision changed during anchored edit generation; reread the source.".into());
-            }
-            for id in self.anchors.drain(..) {
-                let valid = id.split_once(':').and_then(|(n,_)| n.parse::<usize>().ok()).and_then(|n|n.checked_sub(1)).and_then(|i|ids.get(i)).is_some_and(|a| a == &id);
-                if !valid && !self.partial { return Err(format!("Invalid streamed anchor {id}. Read current source and copy the exact line:hash; no patch was executed.")); }
+                self.checked = Some((path.clone(), expected.clone()));
             }
         }
         Ok(())
@@ -294,7 +376,7 @@ mod tests {
     #[test]
     fn repeated_lines_are_addressed_without_reproducing_source() {
         let text = "same\r\nsame\r\nend\r\n";
-        let args = json!({"revision":revision(text),"edits":[{"start":anchor(2,"same\r\n"),"new_text":"changed"}]});
+        let args = json!({"revision":revision(text),"ranges":[{"start":anchor(2,"same\r\n")}],"texts":["changed"]});
         let patch = apply(text,&args,1024).unwrap();
         assert_eq!(patch.text,"same\r\nchanged\r\nend\r\n");
         assert!(apply("other\r\nsame\r\nend\r\n",&args,1024).is_err());
@@ -302,15 +384,15 @@ mod tests {
     #[test]
     fn insert_delete_and_empty_file() {
         let text = "a\nb\nc";
-        let args = json!({"revision":revision(text),"edits":[{"start":anchor(1,"a\n"),"op":"insert_before","new_text":"first"},{"start":anchor(2,"b\n"),"new_text":""},{"start":anchor(3,"c"),"op":"insert_after","new_text":"last"}]});
+        let args = json!({"revision":revision(text),"ranges":[{"start":anchor(1,"a\n"),"op":"insert_before"},{"start":anchor(2,"b\n")},{"start":anchor(3,"c"),"op":"insert_after"}],"texts":["first","","last"]});
         assert_eq!(apply(text,&args,1024).unwrap().text,"first\na\nc\nlast");
-        let args = json!({"revision":revision(""),"edits":[{"start":anchor(1,""),"new_text":"new"}]});
+        let args = json!({"revision":revision(""),"ranges":[{"start":anchor(1,"")}],"texts":["new"]});
         assert_eq!(apply("",&args,1024).unwrap().text,"new");
     }
     #[test]
     fn partial_anchors_and_overlaps() {
         let text = "a\nb\nc\n";
-        let args = json!({"revision":revision(text),"allow_partial":true,"edits":[{"start":anchor(1,"a\n"),"new_text":"A"},{"start":"2:bad","new_text":"B"},{"start":anchor(3,"c\n"),"new_text":"C"}]});
+        let args = json!({"revision":revision(text),"allow_partial":true,"ranges":[{"start":anchor(1,"a\n")},{"start":"2:bad"},{"start":anchor(3,"c\n")}],"texts":["A","B","C"]});
         let patch = apply(text,&args,1024).unwrap();
         assert_eq!(patch.text,"A\nb\nC\n");
         assert_eq!(patch.accepted,vec![1,3]);
@@ -318,16 +400,44 @@ mod tests {
     #[test]
     fn preflight_rejects_anchor_before_new_text() {
         let text = "a\n";
-        let raw = format!(r#"{{"path":"a.rs","revision":"{}","edits":[{{"start":"1:bad","new_text":"unfinished"#, revision(text));
+        let raw = format!(r#"{{"path":"a.rs","revision":"{}","ranges":[{{"start":"1:00000000"}}],"texts":["#, revision(text));
         let mut check = Preflight::default();
         assert!(check.scan(&raw, |_|Ok(Some(text.to_owned()))).is_err());
     }
+
     #[test]
-    fn preflight_keeps_independent_edits_for_partial_validation() {
-        let text = "a\nb\n";
-        let raw = format!(r#"{{"path":"a.rs","revision":"{}","allow_partial":true,"edits":[{{"start":"1:bad","new_text":"unfinished"#, revision(text));
+    fn preflight_rejects_overlapping_full_file_plan_before_texts() {
+        let text = "line\n".repeat(231);
+        let rows = lines(&text);
+        let ranges = json!([
+            {"start":anchor(1,rows[0]),"end":anchor(231,rows[230])},
+            {"start":anchor(219,rows[218]),"end":anchor(221,rows[220])}
+        ]);
+        let raw = format!(r#"{{"path":"index.html","revision":"{}","ranges":{ranges}"#, revision(&text));
         let mut check = Preflight::default();
-        check.scan(&raw, |_|Ok(Some(text.to_owned()))).unwrap();
+        let error = check.scan(&raw, |_|Ok(Some(text.clone()))).unwrap_err();
+        assert!(error.contains("Ranges 1 and 2 overlap"));
+        let mut batch = Preflight::default();
+        assert!(batch.scan(&raw, |_|Ok(None)).unwrap_err().contains("overlap"));
+    }
+
+    #[test]
+    fn preflight_requires_plan_before_texts_and_preserves_valid_boundary_insertions() {
+        let mut check = Preflight::default();
+        assert!(check.scan(r#"{"texts":["#, |_|Ok(None)).is_err());
+        let text = "a\nb\nc\n";
+        let ranges = json!([
+            {"start":anchor(1,"a\n"),"end":anchor(2,"b\n")},
+            {"start":anchor(2,"b\n"),"op":"insert_after"},
+            {"start":anchor(3,"c\n")}
+        ]);
+        // An insertion at the start of another replacement conflicts.
+        assert!(validate_plan(ranges.as_array().unwrap(), Some(text)).is_err());
+        let ranges = json!([
+            {"start":anchor(1,"a\n"),"end":anchor(2,"b\n")},
+            {"start":anchor(2,"b\n"),"op":"insert_after"}
+        ]);
+        assert!(validate_plan(ranges.as_array().unwrap(), Some(text)).is_ok());
     }
 
     #[test]
@@ -349,7 +459,7 @@ mod tests {
     #[test]
     fn preflight_handles_characterwise_streaming() {
         let text = "hello\n";
-        let raw = json!({"path":"a.rs","revision":revision(text),"edits":[{"start":anchor(1,text),"new_text":"quoted \" and 😀"}]}).to_string();
+        let raw = format!(r#"{{"path":"a.rs","revision":"{}","ranges":[{{"start":"{}"}}],"texts":["quoted \" and 😀"]}}"#, revision(text), anchor(1,text));
         let mut check = Preflight::default();
         for (i,c) in raw.char_indices() {
             check.scan(&raw[..i+c.len_utf8()], |_|Ok(Some(text.to_owned()))).unwrap();

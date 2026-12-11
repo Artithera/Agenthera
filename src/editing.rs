@@ -54,6 +54,13 @@ impl Patch {
     }
 }
 
+// Half-open ranges, with coincident insertions treated as conflicts.
+// Shared by streamed plan validation and final patch assembly.
+pub(crate) fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    b.0 < a.1 || (a.0 == a.1 && a.0 == b.0)
+}
+
 pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, usize)>,
     mut rejected: Vec<(usize, String)>, max: usize, partial: bool) -> Result<Patch, String> {
     if original.len() > max { return Err("File exceeds editing size limit.".into()); }
@@ -65,7 +72,7 @@ pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, 
             let a = &resolved[i];
             let b = &resolved[j];
             if b.0 > a.1 { break; }
-            let overlap = b.0 < a.1 || (a.0 == a.1 && a.0 == b.0);
+            let overlap = ranges_overlap((a.0, a.1), (b.0, b.1));
             if !overlap { continue; }
             conflicts[i] = true;
             conflicts[j] = true;
@@ -75,7 +82,7 @@ pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, 
     resolved.retain(|entry| {
         let conflict = conflicts[index];
         index += 1;
-        if conflict { rejected.push((entry.3, "overlaps another replacement; combine the changes into one exact replacement.".to_owned())); }
+        if conflict { rejected.push((entry.3, "overlaps another replacement; use nonoverlapping ranges in the same original revision, or combine the changes.".to_owned())); }
         !conflict
     });
     rejected.sort_by_key(|r| r.0);

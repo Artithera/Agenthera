@@ -1586,7 +1586,20 @@ fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
             new_complete: new.is_some_and(|(_, complete)| complete), new_first,
         }
     };
-    let fragments = if let Some(PreviewValue::Array(edits)) = value.field("edits") {
+    let fragments = if let Some(PreviewValue::Array(ranges)) = value.field("ranges") {
+        let texts = match value.field("texts") {
+            Some(PreviewValue::Array(texts)) => texts.as_slice(),
+            _ => &[],
+        };
+        ranges.iter().take(32).enumerate().map(|(i, range)| {
+            let mut item = fragment(range);
+            if let Some((text, complete)) = texts.get(i).and_then(PreviewValue::string) {
+                item.new = Some(text.to_owned());
+                item.new_complete = complete;
+            }
+            item
+        }).collect()
+    } else if let Some(PreviewValue::Array(edits)) = value.field("edits") {
         edits.iter().take(32).filter(|v| matches!(v, PreviewValue::Object(_))).map(fragment).collect()
     } else if value.field("old_text").is_some() || value.field("new_text").is_some() {
         vec![fragment(&value)]
@@ -2295,10 +2308,23 @@ mod activity_tests {
     }
 
     #[test]
+    fn planned_edit_preview_pairs_ranges_with_streamed_texts() {
+        let raw = r#"{"path":"a.rs","revision":"rev","ranges":[{"start":"1:aaaaaaaa"},{"start":"5:bbbbbbbb","end":"8:cccccccc"}],"texts":["first","second\npartial"#;
+        let preview = partial_edit_preview(raw).unwrap();
+        assert_eq!(preview.fragments.len(), 2);
+        assert_eq!(preview.fragments[0].anchor.as_deref(), Some("replace 1:aaaaaaaa"));
+        assert_eq!(preview.fragments[0].new.as_deref(), Some("first"));
+        assert!(preview.fragments[0].new_complete);
+        assert_eq!(preview.fragments[1].anchor.as_deref(), Some("replace 5:bbbbbbbb through 8:cccccccc"));
+        assert_eq!(preview.fragments[1].new.as_deref(), Some("second\npartial"));
+        assert!(!preview.fragments[1].new_complete);
+    }
+
+    #[test]
     fn anchored_edit_preview_counts_long_source_lines_without_visual_wrapping() {
         let long = format!("const text = \"{}\";", "a".repeat(1024));
         let replacement = format!("{long}\n\nreturn text;");
-        let args = json!({"path":"app.js","revision":"revision","edits":[{"start":"12:abcdef12","new_text":replacement}]});
+        let args = json!({"path":"app.js","revision":"revision","ranges":[{"start":"12:abcdef12"}],"texts":[replacement]});
         let preview = partial_edit_preview(&args.to_string()).unwrap();
         let source = preview.fragments[0].new.as_deref().unwrap();
         assert_eq!(source_line_count(source), 3);
