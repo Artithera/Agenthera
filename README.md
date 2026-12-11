@@ -659,3 +659,8 @@ Consult each dependency and model's license before redistribution.
 [Agenthera on GitHub](https://github.com/Artithera/Agenthera)
 
 </div>
+
+
+### Conversation presentation and live workspace awareness
+
+Every interactive turn starts with a bounded live workspace inventory before model inference, independently of saved chat history. The agent is instructed to inspect existing files before modifying them and to treat inventory filenames as data. Semantic jobs retain their own scoped retrieval. If a model stops after reasoning without a usable answer or complete call, Agenthera requests a continuation up to twice within the configured round limit, without replaying previous tool operations. The final assistant response is placed at the end of the conversation. User message bubbles fit their content up to a responsive width cap. In **Settings → Profile**, import a local PNG, JPEG or WebP by its file path; Agenthera saves a resized 128×128 image locally beside settings. The profile picture and built-in Agenthera robot icon appear beside chat messages. The picture is not included in model requests.

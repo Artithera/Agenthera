@@ -239,6 +239,8 @@ pub struct Agenthera {
     models: Vec<String>,
     settings_tab: usize,
     settings_notice: String,
+    profile: crate::profile::Profile,
+    profile_path: String,
     sessions: Vec<Session>,
     selected: usize,
     history: Option<History>,
@@ -354,6 +356,7 @@ impl Agenthera {
             semantic: crate::semantic::Engine::new(inference_gate.clone()), inference_gate,
             runtime: Runtime::default(),
             models: Vec::new(), settings_tab: 0, settings_notice: notice,
+            profile: crate::profile::Profile::load(&cc.egui_ctx), profile_path: String::new(),
             sessions, selected, history, history_dirty, history_index_dirty, history_due: Instant::now(), history_notice, history_search: String::new(),
             rename: None, delete: None, draft: String::new(),
             markdown: CommonMarkCache::default(), composer: crate::composer::Composer::default(),
@@ -526,8 +529,13 @@ impl Agenthera {
         match result {
             Ok(text) => {
                 self.status = "Completed".into();
-                if let Some(message) = self.live_answer.take().and_then(|i| chat.messages.get_mut(i)) {
+                // Reasoning can arrive after a content fragment. Ensure the
+                // final response is the last visible message, preserving its meter.
+                if let Some(index) = self.live_answer.take().filter(|&i| i < chat.messages.len()) {
+                    let mut message = chat.messages.remove(index);
+                    message.role = "assistant".into();
                     message.text = text;
+                    chat.messages.push(message);
                 } else { chat.messages.push(Message::new("assistant", text)); }
             }
             Err(error) => {
@@ -962,14 +970,18 @@ impl Agenthera {
                         ui.add_space(10.0);
                         ui.push_id(i, |ui| {
                             if message.role == "user" {
-                                let bubble = (width * 0.76).max(width.min(240.0));
+                                let avatar = 32.0;
+                                let spacing = ui.spacing().item_spacing.x;
+                                let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
+                                let bubble = user_bubble_width(ui, &message.text, max_bubble);
                                 ui.horizontal_top(|ui| {
-                                    ui.add_space((width - bubble - ui.spacing().item_spacing.x).max(0.0));
+                                    ui.add_space((width - bubble - avatar - spacing * 2.0).max(0.0));
+                                    self.profile.show(ui, avatar);
                                     ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
                                         ui.set_width(bubble);
-                                        card().show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.label(RichText::new("You").strong().color(TEXT));
+                                        ui.set_max_width(bubble);
+                                        card().inner_margin(10).show(ui, |ui| {
+                                            ui.set_max_width((bubble - 22.0).max(1.0));
                                             render_message(ui, &mut self.markdown, &message.text);
                                         });
                                     });
@@ -1075,9 +1087,15 @@ impl Agenthera {
                                     });
                                 });
                             } else {
-                                ui.label(RichText::new(if message.role == "assistant" || message.role == "progress" { "Agenthera" } else { "Task error" })
-                                    .strong().color(if message.role == "assistant" || message.role == "progress" { PURPLE } else { RED }));
-                                render_message(ui, &mut self.markdown, &message.text);
+                                ui.horizontal_top(|ui| {
+                                    crate::profile::bot(ui, 32.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((width - 40.0).max(1.0));
+                                        ui.label(RichText::new(if message.role == "assistant" || message.role == "progress" { "Agenthera" } else { "Task error" })
+                                            .strong().color(if message.role == "assistant" || message.role == "progress" { PURPLE } else { RED }));
+                                        render_message(ui, &mut self.markdown, &message.text);
+                                    });
+                                });
                             }
                         });
                         expansion_changed |= message.expanded != expanded;
@@ -1103,7 +1121,7 @@ impl Agenthera {
         egui::Window::new("Settings").open(&mut open).collapsible(false)
             .default_width(620.0).default_height(540.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for (i, name) in ["Models", "Inference", "Agent", "Workspace", "Runtime logs", "About"].iter().enumerate() {
+                    for (i, name) in ["Models", "Inference", "Agent", "Workspace", "Runtime logs", "Profile", "About"].iter().enumerate() {
                         ui.selectable_value(&mut self.settings_tab, i, *name);
                     }
                 });
@@ -1283,6 +1301,25 @@ impl Agenthera {
                                 ui.add(egui::Label::new(RichText::new(line).monospace().size(11.0)).wrap());
                             }
                         }
+                        5 => {
+                            section(ui, "USER PROFILE");
+                            self.profile.show(ui, 64.0);
+                            ui.label("Profile picture (PNG, JPEG or WebP)");
+                            ui.add(egui::TextEdit::singleline(&mut self.profile_path).hint_text("Local image file path").desired_width(f32::INFINITY));
+                            ui.horizontal(|ui| {
+                                if ui.button("Import picture").clicked() {
+                                    self.settings_notice = match self.profile.import(ui.ctx(), self.profile_path.trim().trim_matches('"')) {
+                                        Ok(()) => "Profile picture saved locally.".into(), Err(error) => error,
+                                    };
+                                }
+                                if ui.button("Remove picture").clicked() {
+                                    self.settings_notice = match self.profile.remove() { Ok(()) => "Profile picture removed.".into(), Err(error) => error };
+                                }
+                            });
+                            muted(ui, "Pictures are resized locally and stored beside application settings. They are not sent to the model.");
+                            section(ui, "AGENTHERA");
+                            crate::profile::bot(ui, 64.0);
+                        }
                         _ => {
                             ui.heading("Agenthera");
                             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
@@ -1355,6 +1392,20 @@ fn centered(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui)) 
             add(ui);
         });
     });
+}
+
+fn user_bubble_width(ui: &egui::Ui, text: &str, maximum: f32) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    // Measure only until reaching the cap; do not shape an enormous pasted
+    // source line solely to calculate the chat bubble width.
+    let mut natural = 0.0_f32;
+    for line in text.lines() {
+        let sample: String = line.chars().take(512).collect();
+        let width = ui.painter().layout_no_wrap(sample, font.clone(), TEXT).size().x;
+        natural = natural.max(width);
+        if natural + 22.0 >= maximum { return maximum; }
+    }
+    (natural + 22.0).max(44.0).min(maximum)
 }
 
 fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {

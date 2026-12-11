@@ -24,6 +24,7 @@ ureq = { version = "2.12", default-features = false }
 toml = "1.2.3"
 blake3 = "1.5"
 fs2 = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

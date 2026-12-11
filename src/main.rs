@@ -14,6 +14,7 @@ mod workspace_tree;
 mod semantic;
 mod history;
 mod sandbox;
+mod profile;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
