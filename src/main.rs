@@ -18,6 +18,7 @@ mod profile;
 mod context;
 mod agent_memory;
 mod editing;
+mod source;
 mod screenshot;
 
 fn main() -> eframe::Result<()> {

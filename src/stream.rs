@@ -148,6 +148,8 @@ impl Decoder {
             if !args.is_object() || args["path"].as_str().is_none_or(|p| p.is_empty()) { break; }
             if call.name == "write_file" {
                 if !args["content"].is_string() { break; }
+            } else if call.name == "apply_anchored" {
+                if !args["revision"].is_string() || !args["edits"].is_array() { break; }
             } else if crate::editing::parse(&call.name, &args).is_err() { break; }
             prefix.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":args.to_string()}}));
         }
@@ -234,7 +236,15 @@ pub fn read_with_tools(
 
 pub fn read_agent(
     reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
+    publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
+) -> Result<Completion, String> {
+    read_agent_checked(reader, event_stream, cancel, sequential_writes, publish, tool_delta, |_, _, _| Ok(()))
+}
+
+pub fn read_agent_checked(
+    reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
     mut publish: impl FnMut(bool, &str), mut tool_delta: impl FnMut(usize, &str, &str),
+    mut preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
 ) -> Result<Completion, String> {
     let mut reader = BufReader::new(reader.take(LIMIT + 1));
     if !event_stream {
@@ -301,6 +311,11 @@ pub fn read_agent(
                 if sequential_writes && decoder.finish.is_none() && decoder.calls.len() > 1 && !decoder.completed_write_prefix().is_empty() {
                     cancelled(cancel)?;
                     return Ok(decoder.deferred(&mut publish));
+                }
+                for (index, call) in decoder.calls.iter().enumerate() {
+                    if let Some(call) = call {
+                        preflight(index, &call.name, &call.arguments)?;
+                    }
                 }
             }
         } else if let Some(value) = line.strip_prefix("data:") {

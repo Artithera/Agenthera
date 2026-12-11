@@ -10,7 +10,7 @@ const MAX_EDITS: usize = 32;
 const MAX_PATCH_BYTES: usize = 128 * 1024;
 
 pub(crate) fn is_mutation(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "apply_patch")
+    matches!(name, "write_file" | "edit_file" | "apply_patch" | "apply_anchored")
 }
 
 pub(crate) struct Replacement<'a> {
@@ -120,12 +120,22 @@ pub(crate) fn apply(original: &str, replacements: &[Replacement<'_>], max: usize
         }
         resolved.push((start, start + old.len(), new, i + 1));
     }
-    resolved.sort_by_key(|r| r.0);
+    assemble(original, resolved, rejected, max, partial)
+}
+
+pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, usize)>,
+    mut rejected: Vec<(usize, String)>, max: usize, partial: bool) -> Result<Patch, String> {
+    if original.len() > max { return Err("File exceeds editing size limit.".into()); }
+    resolved.sort_by_key(|r| (r.0, r.1));
     // Reject every member of an overlap, rather than choosing one arbitrarily.
     let mut conflicts = vec![false; resolved.len()];
     for i in 0..resolved.len() {
         for j in i + 1..resolved.len() {
-            if resolved[j].0 >= resolved[i].1 { break; }
+            let a = &resolved[i];
+            let b = &resolved[j];
+            if b.0 > a.1 { break; }
+            let overlap = b.0 < a.1 || (a.0 == a.1 && a.0 == b.0);
+            if !overlap { continue; }
             conflicts[i] = true;
             conflicts[j] = true;
         }

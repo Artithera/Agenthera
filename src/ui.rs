@@ -189,7 +189,7 @@ impl Session {
             let tool = message.tool.as_mut().unwrap();
             // Keep the streamed argument order when the validated execution
             // arguments are equivalent; canonical JSON may sort object keys.
-            let keep_preview = matches!(tool.name.as_str(), "edit_file" | "apply_patch")
+            let keep_preview = matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored")
                 && serde_json::from_str::<serde_json::Value>(&message.text).ok()
                     .zip(serde_json::from_str::<serde_json::Value>(&detail).ok())
                     .is_some_and(|(streamed, validated)| streamed == validated);
@@ -1146,7 +1146,7 @@ impl Agenthera {
                                 });
                             } else if matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
-                                let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
+                                let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
                                 let card_width = if writing || editing { width } else { (width * 0.82).max(width.min(240.0)) };
                                 centered(ui, card_width, |ui| {
                                     card().inner_margin(9).show(ui, |ui| {
@@ -1198,7 +1198,7 @@ impl Agenthera {
                                             let edit_args = if editing { partial_edit_preview(&message.text) } else { None };
                                             let lines = source.map(source_line_count).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
                                             let title = if let Some(path) = edit_args.as_ref().and_then(|args| args.path.as_deref()) {
-                                                format!("{} {path}", if tool.name == "apply_patch" || tool.title.starts_with("Patch ") { "Patch" } else { "Edit" })
+                                                format!("{} {path}", if matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch ") { "Patch" } else { "Edit" })
                                             } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
                                             } else { tool.title.clone() };
@@ -1225,7 +1225,7 @@ impl Agenthera {
                                                         } else { plain_output(ui, "arguments", &message.text); }
                                                     } else if editing {
                                                         if let Some(preview) = &edit_args {
-                                                            render_edit_preview(ui, preview, tool.name == "apply_patch" || tool.title.starts_with("Patch "));
+                                                            render_edit_preview(ui, preview, matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch "));
                                                         } else if tool.draft {
                                                             muted(ui, "Waiting for edit arguments…");
                                                         } else { plain_output(ui, "arguments", &message.text); }
@@ -1437,6 +1437,7 @@ fn write_preview(raw: &str) -> Option<WritePreview> {
 struct EditFragment {
     old: Option<String>,
     new: Option<String>,
+    anchor: Option<String>,
     old_complete: bool,
     new_complete: bool,
     new_first: bool,
@@ -1526,7 +1527,13 @@ fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
             fields.iter().find(|(key, _)| matches!(key.as_str(), "old_text" | "new_text"))
                 .is_some_and(|(key, _)| key == "new_text")
         } else { false };
+        let anchor = item.field("start").and_then(PreviewValue::string).filter(|(_, done)| *done).map(|(start, _)| {
+            let end = item.field("end").and_then(PreviewValue::string).filter(|(_, done)| *done).map(|(end, _)| end);
+            let op = item.field("op").and_then(PreviewValue::string).filter(|(_, done)| *done).map(|(op, _)| op).unwrap_or("replace");
+            format!("{op} {start}{}", end.map_or(String::new(), |end| format!(" through {end}")))
+        });
         EditFragment {
+            anchor,
             old: old.map(|(text, _)| text.to_owned()), new: new.map(|(text, _)| text.to_owned()),
             old_complete: old.is_some_and(|(_, complete)| complete),
             new_complete: new.is_some_and(|(_, complete)| complete), new_first,
@@ -1549,6 +1556,7 @@ fn render_edit_preview(ui: &mut egui::Ui, preview: &EditPreview, patch: bool) {
     for (i, fragment) in preview.fragments.iter().enumerate() {
         ui.push_id(i, |ui| {
             if patch { muted(ui, format!("Replacement {}", i + 1)); }
+            if let Some(anchor) = &fragment.anchor { muted(ui, anchor); }
             // Keep the incoming field last when the model emits new_text first,
             // so stick-to-bottom follows the source actually being generated.
             let sides = if fragment.new_first { [true, false] } else { [false, true] };
@@ -1686,6 +1694,11 @@ fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, 
 }
 
 fn read_page_parts(text: &str) -> (&str, Option<&str>) {
+    if text.starts_with("[Source revision:") {
+        if let Some((source, footer)) = text.rsplit_once("\n") {
+            if footer.starts_with("[Next line:") || footer == "[End of file]" { return (source, Some(footer)); }
+        }
+    }
     if let Some(source) = text.strip_suffix("\n[Output truncated]") { return (source, Some("[Output truncated]")); }
     if let Some((source, tail)) = text.rsplit_once("\n[Output truncated; next byte offset: ") {
         if let Some((next, total)) = tail.strip_suffix(']').and_then(|tail| tail.split_once("; total bytes: ")) {
@@ -1712,8 +1725,18 @@ fn highlighted_job(text: &str, language: &str, numbered: bool) -> egui::text::La
     let mut highlighter = HighlightLines::new(syntax, &themes.themes["base16-ocean.dark"]);
     let mut job = egui::text::LayoutJob::default();
     let digits = if numbered { source_line_count(text).max(1).to_string().len() } else { 0 };
-    for (index, line) in LinesWithEndings::from(text).enumerate() {
-        if numbered {
+    let anchored = text.starts_with("[Source revision:");
+    for (index, raw_line) in LinesWithEndings::from(text).enumerate() {
+        let line = if anchored {
+            if let Some((id, code)) = raw_line.split_once('|').filter(|(id, _)| id.split_once(':').is_some_and(|(n,h)| n.parse::<usize>().is_ok() && h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))) {
+                job.append(&format!("{id} │ "), 0.0, egui::text::TextFormat { font_id: FontId::monospace(13.0), color: PURPLE, ..Default::default() });
+                code
+            } else {
+                job.append(raw_line, 0.0, egui::text::TextFormat { font_id: FontId::monospace(13.0), color: MUTED, ..Default::default() });
+                continue;
+            }
+        } else { raw_line };
+        if numbered && !anchored {
             job.append(&format!("{:>digits$} │ ", index + 1), 0.0, egui::text::TextFormat {
                 font_id: FontId::monospace(13.0), color: MUTED, ..Default::default()
             });

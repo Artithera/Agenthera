@@ -26,7 +26,7 @@ impl Action {
         let outcome = if content.starts_with("Error:") { "failed or denied" }
             else if name == "run_command" {
                 if matches!(content.lines().next(), Some("Exit: exit code: 0" | "Exit: exit status: 0")) { "exit success" } else { "nonzero or unverified exit" }
-            } else if crate::editing::is_mutation(name) && (content.starts_with("Wrote ") || content.starts_with("Edited ")) { "write reported successful" }
+            } else if crate::editing::is_mutation(name) && (content.starts_with("Wrote ") || content.starts_with("Edited ") || content.starts_with("Partially edited ")) { "write reported successful" }
             else { "result returned" };
         Self { operation: excerpt(name, 48), target, outcome: outcome.into() }
     }
