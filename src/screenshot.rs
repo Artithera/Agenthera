@@ -12,6 +12,7 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
+    ffi::OsString,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -174,13 +175,17 @@ impl Options {
             let log_path = temp.join("browser.log");
             let log = fs::File::create(&log_path).map_err(|e| format!("Browser diagnostics: {e}"))?;
             let stdout = log.try_clone().map_err(|e| e.to_string())?;
+            let chrome_log = temp.join("chromium.log");
+            let png_path = temp.join("capture.png");
             let mut cmd = Command::new(browser);
             cmd.current_dir(&temp)
+                .env("CHROME_LOG_FILE", &chrome_log)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(stdout))
                 .stderr(Stdio::from(log))
                 .args([
-                    "--headless",
+                    "--headless=new",
+                    "--enable-logging",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-extensions",
@@ -193,11 +198,10 @@ impl Options {
                     "--proxy-server=http://127.0.0.1:1",
                 ])
                 .arg(format!("--proxy-bypass-list=<-loopback>;127.0.0.1:{}", addr.port()))
-                .arg(format!("--user-data-dir={}", temp.join("profile").display()))
+                .arg(path_switch("--user-data-dir=", &temp.join("profile")))
+                .arg(path_switch("--log-file=", &chrome_log))
                 .arg(format!("--window-size={},{}", self.width, self.height))
-                // Relative output avoids browser-specific Windows path parsing
-                // and quoting problems. The working directory is private.
-                .arg("--screenshot=capture.png")
+                .arg(path_switch("--screenshot=", &png_path))
                 .arg(format!("http://{addr}/?{}", page.token));
             #[cfg(windows)]
             {
@@ -206,11 +210,14 @@ impl Options {
             }
             let mut child = cmd.spawn().map_err(|e| format!("Browser failed to launch: {e}"))?;
             let start = Instant::now();
-            let png_path = temp.join("capture.png");
             let mut exit = None;
+            let mut last_png = None;
+            let mut last_error = String::new();
             let outcome = loop {
                 if cancel.load(Ordering::Relaxed) { break Err("Screenshot cancelled.".into()); }
-                if start.elapsed() >= timeout { break Err("Screenshot timed out.".into()); }
+                if start.elapsed() >= timeout {
+                    break Err(capture_failure(&page, &png_path, exit.is_some(), &last_error));
+                }
                 if exit.is_none() {
                     match child.try_wait() {
                         Ok(Some(status)) => exit = Some((status, Instant::now())),
@@ -218,24 +225,23 @@ impl Options {
                         Err(e) => break Err(format!("Browser process: {e}")),
                     }
                 }
-                if let Some((status, when)) = &exit {
+                if let Some((status, _)) = &exit {
                     if !status.success() { break Err(format!("Browser exited with {status}.")); }
-                    // Chromium launchers can return before their rendering
-                    // process finishes writing the file. Keep serving assets.
-                    if png_path.is_file() && page.metrics.is_some() {
-                        if let Ok(png) = bounded_read(&png_path, 36 * 1024 * 1024) {
-                            if let Ok(capture) = self.finish(&png, &page) { break Ok(capture); }
+                }
+                // The actual artifact, not the launcher exit, defines success.
+                // Keep serving the page for the full attempt budget, even if
+                // the GUI launcher has already handed off to a renderer.
+                if page.metrics.is_some() {
+                    if let Ok(meta) = fs::metadata(&png_path) {
+                        let stamp = (meta.len(), meta.modified().ok());
+                        if meta.len() > 0 && last_png.as_ref() != Some(&stamp) {
+                            last_png = Some(stamp);
+                            match bounded_read(&png_path, 36 * 1024 * 1024)
+                                .and_then(|png| self.finish(&png, &page)) {
+                                Ok(capture) => break Ok(capture),
+                                Err(error) => last_error = error,
+                            }
                         }
-                    }
-                    if when.elapsed() >= Duration::from_secs(3) {
-                        let detail = if png_path.is_file() {
-                            bounded_read(&png_path, 36 * 1024 * 1024)
-                                .and_then(|png| self.finish(&png, &page)).err()
-                                .unwrap_or_else(|| "Capture could not be completed.".into())
-                        } else {
-                            "Browser exited successfully without writing capture.png. Browser policy or headless startup may have blocked capture.".into()
-                        };
-                        break Err(detail);
                     }
                 }
                 if let Ok((socket, _)) = listener.accept() {
@@ -246,8 +252,10 @@ impl Options {
             };
             if exit.is_none() { let _ = child.kill(); let _ = child.wait(); }
             outcome.map_err(|error: String| {
-                let diagnostic = browser_diagnostic(&log_path, &page.token);
-                if diagnostic.is_empty() { error } else { format!("{error}\nBrowser diagnostics: {diagnostic}") }
+                let diagnostic = browser_diagnostic(&chrome_log, &page.token);
+                let stdio = browser_diagnostic(&log_path, &page.token);
+                let details = [diagnostic, stdio].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+                if details.is_empty() { error } else { format!("{error}\nBrowser diagnostics (untrusted): {details}") }
             })
         })();
         let _ = fs::remove_dir_all(&temp);
@@ -326,6 +334,28 @@ impl Options {
         };
         Ok(Capture { report, preview })
     }
+}
+
+fn path_switch(prefix: &str, path: &Path) -> OsString {
+    let mut value = OsString::from(prefix);
+    value.push(path.as_os_str());
+    value
+}
+
+fn capture_failure(page: &Page, png: &Path, exited: bool, last_error: &str) -> String {
+    let state = if exited { "Browser exited without a usable screenshot." } else { "Screenshot timed out." };
+    let detail = if !page.requested {
+        "The browser never requested the local preview page. Headless startup, browser policy or profile configuration may be blocking it."
+    } else if page.metrics.is_none() {
+        "The browser requested the preview but did not report layout. Check local asset loading and page scripts."
+    } else if !png.is_file() {
+        "The page reported layout, but the browser did not write the PNG."
+    } else if !last_error.is_empty() {
+        last_error
+    } else {
+        "The PNG was empty or incomplete."
+    };
+    format!("{state} {detail}")
 }
 
 fn browsers() -> Vec<PathBuf> {
@@ -422,6 +452,7 @@ struct Page<'a> {
     frame: String,
     html: Vec<u8>,
     metrics: Option<Metrics>,
+    requested: bool,
     missing: usize,
 }
 
@@ -470,6 +501,7 @@ addEventListener("load", () => setTimeout(() => {{
             frame,
             html,
             metrics: None,
+            requested: false,
             missing: 0,
         })
     }
@@ -557,6 +589,7 @@ addEventListener("load", () => setTimeout(() => {{
         let (route, query) = target.split_once('?').unwrap_or((target, ""));
         let asset;
         let (status, mime, content) = if query == self.token && route == "/" {
+            self.requested = true;
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nSet-Cookie: preview={}; HttpOnly; SameSite=Strict; Path=/\r\n",
@@ -639,6 +672,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn missing_capture_distinguishes_startup_layout_and_output_failure() {
+        let site = Site::new();
+        let mut page = Page::new(&site.0, &site.file(), &Options::default()).unwrap();
+        let png = site.0.join("capture.png");
+        assert!(capture_failure(&page, &png, true, "").contains("never requested"));
+        page.requested = true;
+        assert!(capture_failure(&page, &png, true, "").contains("did not report layout"));
+        page.metrics = Some(Metrics { width: 1280, height: 800, scroll: 0, matched: false });
+        assert!(capture_failure(&page, &png, true, "").contains("did not write the PNG"));
+        assert_eq!(path_switch("--screenshot=", Path::new("a b/c.png")), OsString::from("--screenshot=a b/c.png"));
     }
 
     #[test]
