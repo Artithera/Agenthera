@@ -24,6 +24,12 @@ Managed mode uses a random loopback port and a generated API key. It enables Jin
 
 Right click a conversation to rename, pin, duplicate, copy its transcript or delete it after confirmation.
 
+## Auto Review
+
+Open Settings → Agent → Tool approval and enable Auto Review. Read-only workspace tools remain automatic after path validation. Optional automatic workspace edits are restricted to ordinary source and documentation files; configuration files, scripts, hidden paths and sensitive names require approval. Optional Rust CLI automation permits exact version, check, build, test, clippy and formatting-check commands, not arbitrary shells or flags. Both permissions are off by default. Review decisions appear in Activity and Logs. Save settings to retain your preferences.
+
+Use automatic permissions only in trusted workspaces. Cargo builds and tests may run arbitrary project and dependency code, and neither the reviewer nor the command runner is an OS sandbox. Unknown actions require manual approval.
+
 ## Architecture
 
 - eframe/egui with Glow: native desktop rendering, no webview or JavaScript.

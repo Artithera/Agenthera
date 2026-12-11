@@ -2,6 +2,7 @@
 
 mod agent;
 mod runtime;
+mod review;
 mod ui;
 
 fn main() -> eframe::Result<()> {

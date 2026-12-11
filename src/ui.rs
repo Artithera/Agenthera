@@ -300,8 +300,8 @@ impl Agenthera {
                 for (name, info) in [
                     ("File explorer", "List workspace entries"),
                     ("Read files", "Inspect source files"),
-                    ("Write files", "Approval required"),
-                    ("Terminal", "Approval required"),
+                    ("Write files", "Reviewed by approval policy"),
+                    ("Terminal", "Reviewed by approval policy"),
                 ] {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("•").color(PURPLE));
@@ -463,7 +463,7 @@ impl Agenthera {
                         .desired_rows(3).desired_width(f32::INFINITY).frame(false));
                     let send_key = input.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        muted(ui, "Workspace tools  •  Ctrl + Enter");
+                        muted(ui, if self.config.review.enabled { "Auto Review  •  Ctrl + Enter" } else { "Manual approval  •  Ctrl + Enter" });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if busy {
                                 if ui.button("Stop").clicked() { self.stop(); }
@@ -662,7 +662,17 @@ impl Agenthera {
                                 });
                                 ui.label("Additional system instructions");
                                 ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
-                                muted(ui, "File writes and terminal commands always require approval.");
+                                section(ui, "TOOL APPROVAL");
+                                ui.checkbox(&mut self.config.review.enabled, "Auto Review");
+                                muted(ui, "Local policy reviews each tool call. Unclassified actions still require approval.");
+                                ui.add_enabled_ui(self.config.review.enabled, |ui| {
+                                    ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
+                                    ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve routine Rust CLI commands");
+                                    muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code with your account permissions.");
+                                });
+                                if !self.config.review.enabled {
+                                    muted(ui, "Manual mode: all file writes and terminal commands require approval.");
+                                }
                             });
                         }
                         3 => {

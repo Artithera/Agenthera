@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use crate::review::{self, Decision};
 use std::{
     fs,
     io::{Read, Write},
@@ -30,6 +31,7 @@ pub struct Config {
     pub max_rounds: usize,
     pub timeout_secs: u64,
     pub instructions: String,
+    pub review: review::Settings,
 }
 
 impl Default for Config {
@@ -41,7 +43,7 @@ impl Default for Config {
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05,
             max_tokens: 2048, max_rounds: 24, timeout_secs: 300,
-            instructions: String::new(),
+            instructions: String::new(), review: review::Settings::default(),
         }
     }
 }
@@ -86,9 +88,9 @@ fn tools() -> Vec<Value> {
             json!({"path":{"type":"string"}}), &["path"]),
         tool("read_file", "Read a UTF-8 text file inside the workspace.",
             json!({"path":{"type":"string"}}), &["path"]),
-        tool("write_file", "Create or replace a workspace text file. Requires user approval. Parent must exist.",
+        tool("write_file", "Create or replace a workspace text file. Subject to the user's tool approval policy. Parent must exist.",
             json!({"path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
-        tool("run_command", "Run an executable in the workspace with separate arguments. Requires user approval.",
+        tool("run_command", "Run an executable in the workspace with separate arguments. Subject to the user's tool approval policy.",
             json!({"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}}),
             &["program","args"]),
     ]
@@ -169,7 +171,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
                 _ => Err("Invalid tool arguments.".into()),
             };
             status(tx, format!("Running {name}"));
-            let outcome = args.and_then(|a| execute(&root, name, &a, tx, cancel));
+            let outcome = args.and_then(|a| execute(&root, name, &a, config.review, tx, cancel));
             let result = match outcome {
                 Ok(s) => { status(tx, format!("Finished {name}")); s }
                 Err(e) => { status(tx, format!("{name}: {e}")); format!("Error: {e}") }
@@ -232,13 +234,33 @@ fn approve(tx: &mpsc::Sender<Event>, cancel: &AtomicBool, title: String, detail:
     }
 }
 
-fn execute(root: &Path, name: &str, args: &Value, tx: &mpsc::Sender<Event>, cancel: &AtomicBool)
+fn reviewed_approval(
+    decision: Decision, tx: &mpsc::Sender<Event>, cancel: &AtomicBool,
+    title: String, detail: String,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
+    match decision {
+        Decision::Allow(reason) => {
+            status(tx, format!("Auto Review approved {title}: {reason}"));
+            Ok(())
+        }
+        Decision::Ask(reason) => {
+            status(tx, format!("Review requires approval for {title}: {reason}"));
+            let result = approve(tx, cancel, title.clone(), format!("Review: {reason}\n\n{detail}"));
+            status(tx, format!("User {} {title}", if result.is_ok() { "approved" } else { "did not approve" }));
+            result
+        }
+    }
+}
+
+fn execute(root: &Path, name: &str, args: &Value, review_settings: review::Settings, tx: &mpsc::Sender<Event>, cancel: &AtomicBool)
     -> Result<String, String>
 {
     check_cancel(cancel)?;
     match name {
         "list_files" => {
             let path = existing(root, argument(args, "path")?)?;
+            if review_settings.enabled { status(tx, "Auto Review approved directory listing: workspace path validated"); }
             let mut entries = Vec::new();
             for item in fs::read_dir(path).map_err(|e| e.to_string())?.take(250) {
                 let item = item.map_err(|e| e.to_string())?;
@@ -252,6 +274,7 @@ fn execute(root: &Path, name: &str, args: &Value, tx: &mpsc::Sender<Event>, canc
         "read_file" => {
             let path = existing(root, argument(args, "path")?)?;
             if !path.is_file() { return Err("Not a regular file.".into()); }
+            if review_settings.enabled { status(tx, "Auto Review approved file read: workspace path validated"); }
             let mut buf = Vec::new();
             fs::File::open(path).map_err(|e| e.to_string())?.take((FILE_LIMIT + 1) as u64)
                 .read_to_end(&mut buf).map_err(|e| e.to_string())?;
@@ -267,10 +290,17 @@ fn execute(root: &Path, name: &str, args: &Value, tx: &mpsc::Sender<Event>, canc
             let content = argument(args, "content")?;
             if content.len() > FILE_LIMIT { return Err("Write exceeds 64 KiB.".into()); }
             let target = writable(root, path)?;
-            approve(tx, cancel, format!("Write {path}"),
+            // Evaluate the canonical target as well as the submitted relative path.
+            let decision = match review::write(review_settings, relative(path)?) {
+                Decision::Allow(_) => review::write(review_settings, target.strip_prefix(root)
+                    .map_err(|_| "Target escapes workspace.")?),
+                decision => decision,
+            };
+            reviewed_approval(decision, tx, cancel, format!("Write {path}"),
                 format!("Target: {}\n\nProposed complete file contents:\n\n{content}", target.display()))?;
             check_cancel(cancel)?;
-            let target = writable(root, path)?;
+            let checked_target = writable(root, path)?;
+            if checked_target != target { return Err("File target changed after review.".into()); }
             let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true)
                 .open(&target).map_err(|e| e.to_string())?;
             file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
@@ -281,7 +311,8 @@ fn execute(root: &Path, name: &str, args: &Value, tx: &mpsc::Sender<Event>, canc
             let args: Vec<String> = args["args"].as_array().ok_or("args must be an array")?
                 .iter().map(|a| a.as_str().map(str::to_owned).ok_or("Arguments must be strings."))
                 .collect::<Result<_, _>>()?;
-            approve(tx, cancel, "Run terminal command".into(), format!(
+            let decision = review::command(review_settings, program, &args);
+            reviewed_approval(decision, tx, cancel, format!("Run {program}"), format!(
                 "Directory: {}\nExecutable: {program}\nArguments: {args:?}\n\n\
                 Commands run with your account permissions and are not sandboxed.", root.display()))?;
             check_cancel(cancel)?;
