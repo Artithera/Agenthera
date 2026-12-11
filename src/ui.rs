@@ -1128,7 +1128,6 @@ impl Agenthera {
                                 let bubble = message_bubble_width(ui, &message.text, max_bubble);
                                 ui.horizontal_top(|ui| {
                                     ui.add_space((width - bubble - avatar - spacing * 2.0).max(0.0));
-                                    self.profile.show(ui, avatar);
                                     ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
                                         ui.set_width(bubble);
                                         ui.set_max_width(bubble);
@@ -1137,6 +1136,7 @@ impl Agenthera {
                                             render_message(ui, &mut self.markdown, &message.text);
                                         });
                                     });
+                                    self.profile.show(ui, avatar);
                                 });
                             } else if matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
