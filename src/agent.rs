@@ -17,6 +17,7 @@ use std::{
 const OUTPUT_LIMIT: usize = 32_768;
 const FILE_LIMIT: usize = 65_536;
 static NEXT_SUBAGENT: AtomicU64 = AtomicU64::new(1);
+static NEXT_TOOL: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -58,9 +59,11 @@ pub enum Event {
     RoundStarted,
     Delta { reasoning: bool, text: String },
     RoundTools,
-    ToolStarted { title: String, detail: String },
-    ToolFinished { detail: String, success: bool },
-    ToolReview(String),
+    ToolDraft { id: u64, name: String, arguments: String },
+    ToolStarted { id: u64, title: String, detail: String },
+    ToolOutput { id: u64, text: String },
+    ToolFinished { id: u64, detail: String, success: bool },
+    ToolReview { id: u64, detail: String },
     SubagentStarted { id: u64, title: String, detail: String },
     SubagentDelta { id: u64, reasoning: bool, text: String },
     SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64> },
@@ -163,8 +166,12 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
             format!("Model request failed: {e}. Confirm the endpoint, loaded model and tool calling support.")
         })?;
         let is_sse = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
-        let completion = stream::read(response.into_reader(), is_sse, cancel, |reasoning, text| {
+        let mut tool_ids = [0u64; 16];
+        let completion = stream::read_with_tools(response.into_reader(), is_sse, cancel, |reasoning, text| {
             let _ = tx.send(Event::Delta { reasoning, text: text.to_owned() });
+        }, |index, name, arguments| {
+            if tool_ids[index] == 0 { tool_ids[index] = NEXT_TOOL.fetch_add(1, Ordering::Relaxed); }
+            let _ = tx.send(Event::ToolDraft { id: tool_ids[index], name: name.to_owned(), arguments: arguments.to_owned() });
         })?;
         check_cancel(cancel)?;
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
@@ -175,8 +182,9 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
         }
         let _ = tx.send(Event::RoundTools);
         messages.push(json!({"role":"assistant","content":if answer.is_empty() { Value::Null } else { json!(answer) },"tool_calls":calls}));
-        for call in calls {
+        for (index, call) in calls.into_iter().enumerate() {
             check_cancel(cancel)?;
+            let activity_id = if tool_ids[index] == 0 { NEXT_TOOL.fetch_add(1, Ordering::Relaxed) } else { tool_ids[index] };
             let id = call["id"].as_str().ok_or("Tool call has no ID.")?;
             let name = call["function"]["name"].as_str().ok_or("Tool call has no name.")?;
             let args = match &call["function"]["arguments"] {
@@ -185,9 +193,9 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
                 _ => Err("Invalid tool arguments.".into()),
             };
             let (title, detail) = tool_description(name, args.as_ref().ok());
-            let _ = tx.send(Event::ToolStarted { title, detail });
+            let _ = tx.send(Event::ToolStarted { id: activity_id, title, detail });
             status(tx, format!("Running {name}"));
-            let outcome = args.and_then(|a| execute(&root, name, &a, config, &objective, tx, cancel));
+            let outcome = args.and_then(|a| execute(&root, name, &a, config, &objective, tx, cancel, activity_id));
             let (result, success) = match outcome {
                 Ok(s) => {
                     let success = name != "run_command" || s.lines().next().is_some_and(|line|
@@ -197,7 +205,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
                 }
                 Err(e) => { status(tx, format!("{name}: {e}")); (format!("Error: {e}"), false) }
             };
-            let _ = tx.send(Event::ToolFinished { detail: result.clone(), success });
+            let _ = tx.send(Event::ToolFinished { id: activity_id, detail: result.clone(), success });
             messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
         }
     }
@@ -298,7 +306,7 @@ fn reviewed_approval(
     }
 }
 
-fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &str, tx: &mpsc::Sender<Event>, cancel: &AtomicBool)
+fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &str, tx: &mpsc::Sender<Event>, cancel: &AtomicBool, activity_id: u64)
     -> Result<String, String>
 {
     check_cancel(cancel)?;
@@ -311,8 +319,11 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             for item in fs::read_dir(path).map_err(|e| e.to_string())?.take(250) {
                 let item = item.map_err(|e| e.to_string())?;
                 let kind = item.file_type().map_err(|e| e.to_string())?;
-                entries.push(format!("{}{}", item.file_name().to_string_lossy(),
-                    if kind.is_dir() { "/" } else if kind.is_symlink() { " [link]" } else { "" }));
+                check_cancel(cancel)?;
+                let entry = format!("{}{}", item.file_name().to_string_lossy(),
+                    if kind.is_dir() { "/" } else if kind.is_symlink() { " [link]" } else { "" });
+                let _ = tx.send(Event::ToolOutput { id: activity_id, text: format!("{entry}\n") });
+                entries.push(entry);
             }
             entries.sort();
             Ok(entries.join("\n"))
@@ -329,6 +340,11 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let mut text = if truncated { String::from_utf8_lossy(&buf).into_owned() }
                 else { String::from_utf8(buf).map_err(|_| "File is not UTF-8 text.")? };
             if truncated { text.push_str("\n[Output truncated]"); }
+            // Publish the validated text without splitting UTF-8 code points.
+            for line in text.split_inclusive('\n') {
+                check_cancel(cancel)?;
+                let _ = tx.send(Event::ToolOutput { id: activity_id, text: line.to_owned() });
+            }
             Ok(text)
         }
         "write_file" => {
@@ -380,7 +396,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     detail: format!("Assess the proposed command before execution.\n\nExecutable: {program}\nArguments: {args:?}\nWorkspace: {}\nWorking directory: {}", root.display(), cwd.display()),
                 });
                 status(tx, format!("Independent review agent assessing {program}"));
-                let _ = tx.send(Event::ToolReview(format!("{local_detail}\nReview agent: assessing command...")));
+                let _ = tx.send(Event::ToolReview { id: activity_id, detail: format!("{local_detail}\nReview agent: assessing command...") });
                 let result = review_agent::spawn(config, root, program, &args, objective, &cwd, &assessment, cancel, id, tx.clone());
                 let (allowed, detail, success, tokens) = match result {
                     Ok(result) => {
@@ -399,7 +415,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             } else { (false, "Review agent disabled (manual approval mode)".into()) };
             let review_detail = format!("{local_detail}\n{agent_detail}\nFinal decision: {}",
                 if auto_approved { "Auto approved" } else { "Manual approval required" });
-            let _ = tx.send(Event::ToolReview(review_detail.clone()));
+            let _ = tx.send(Event::ToolReview { id: activity_id, detail: review_detail.clone() });
             status(tx, format!("CLI review {program}: {}", if auto_approved { "Auto approved" } else { "Manual approval required" }));
             if !auto_approved {
                 approve(tx, cancel, format!("Run {program}"), format!(
@@ -407,32 +423,64 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     Commands run with your account permissions and are not sandboxed.", cwd.display()))?;
             }
             check_cancel(cancel)?;
-            command(&cwd, assessment.executable.as_deref().unwrap_or(program), &args, cancel)
+            command(&cwd, assessment.executable.as_deref().unwrap_or(program), &args, cancel, tx, activity_id)
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
 
-fn capture<R: Read + Send + 'static>(mut pipe: R) -> mpsc::Receiver<String> {
+fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::Sender<Event>, id: u64, label: &'static str) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut result = Vec::new();
+        let mut pending = Vec::new();
         let mut buf = [0; 8192];
         let mut truncated = false;
+        let mut first = true;
+        let mut publish = |text: String| {
+            if text.is_empty() { return; }
+            let text = if first { first = false; format!("[{label}]\n{text}") } else { text };
+            let _ = events.send(Event::ToolOutput { id, text });
+        };
         while let Ok(n) = pipe.read(&mut buf) {
             if n == 0 { break; }
             let keep = n.min(OUTPUT_LIMIT.saturating_sub(result.len()));
             result.extend_from_slice(&buf[..keep]);
+            pending.extend_from_slice(&buf[..keep]);
+            // Preserve incomplete UTF-8 sequences across pipe reads.
+            let emit = match std::str::from_utf8(&pending) {
+                Ok(_) => pending.len(),
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                Err(_) => {
+                    // Keep a trailing partial code point even if earlier bytes are invalid.
+                    let mut end = pending.len();
+                    let mut pos = 0;
+                    while let Err(e) = std::str::from_utf8(&pending[pos..]) {
+                        pos += e.valid_up_to();
+                        if let Some(n) = e.error_len() { pos += n; }
+                        else { end = pos; break; }
+                    }
+                    end
+                }
+            };
+            if emit > 0 {
+                publish(String::from_utf8_lossy(&pending[..emit]).into_owned());
+                pending.drain(..emit);
+            }
             truncated |= keep < n;
         }
+        if !pending.is_empty() { publish(String::from_utf8_lossy(&pending).into_owned()); }
         let mut output = String::from_utf8_lossy(&result).into_owned();
-        if truncated { output.push_str("\n[Output truncated]"); }
+        if truncated {
+            output.push_str("\n[Output truncated]");
+            publish("\n[Output truncated]\n".into());
+        }
         let _ = tx.send(output);
     });
     rx
 }
 
-fn command(root: &Path, program: &str, args: &[String], cancel: &AtomicBool)
+fn command(root: &Path, program: &str, args: &[String], cancel: &AtomicBool, tx: &mpsc::Sender<Event>, id: u64)
     -> Result<String, String>
 {
     let mut cmd = Command::new(program);
@@ -444,8 +492,8 @@ fn command(root: &Path, program: &str, args: &[String], cancel: &AtomicBool)
         cmd.creation_flags(0x08000000);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let stdout = capture(child.stdout.take().ok_or("Missing stdout.")?);
-    let stderr = capture(child.stderr.take().ok_or("Missing stderr.")?);
+    let stdout = capture(child.stdout.take().ok_or("Missing stdout.")?, tx.clone(), id, "stdout");
+    let stderr = capture(child.stderr.take().ok_or("Missing stderr.")?, tx.clone(), id, "stderr");
     let start = Instant::now();
     let exit = loop {
         if cancel.load(Ordering::Relaxed) || start.elapsed() >= Duration::from_secs(90) {

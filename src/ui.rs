@@ -11,7 +11,8 @@ use std::{path::Path, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::{
 const BG: Color32 = Color32::from_rgb(14, 15, 19);
 const SIDE: Color32 = Color32::from_rgb(19, 20, 25);
 const CARD: Color32 = Color32::from_rgb(28, 29, 35);
-const TEXT_BLOCK: Color32 = Color32::from_rgb(37, 38, 44);
+const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
+const ACTIVITY_MAX_HEIGHT: f32 = 300.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -23,7 +24,7 @@ const RED: Color32 = Color32::from_rgb(244, 118, 128);
 #[derive(Clone)]
 struct Message { role: &'static str, text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool }
 #[derive(Clone)]
-struct ToolCard { title: String, output: Option<String>, success: bool, review: Option<String> }
+struct ToolCard { id: u64, title: String, name: String, draft: bool, live_output: String, output: Option<String>, success: bool, review: Option<String> }
 #[derive(Clone)]
 struct SubagentCard {
     id: u64,
@@ -54,6 +55,47 @@ impl Session {
         self.messages.push(message);
     }
 
+    fn tool_draft(&mut self, id: u64, name: &str, arguments: &str) {
+        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id)) {
+            let tool = message.tool.as_mut().unwrap();
+            if tool.draft {
+                tool.name.push_str(name);
+                tool.title = if tool.name.is_empty() { "Preparing tool".into() } else { tool.name.clone() };
+                message.text.push_str(arguments);
+            }
+        } else {
+            self.push_activity(Message {
+                role: "tool", text: arguments.to_owned(), subagent: None, expanded: true,
+                tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None }),
+            });
+        }
+    }
+
+    fn start_tool(&mut self, id: u64, title: String, detail: String) {
+        for message in &mut self.messages {
+            if message.role == "tool" { message.expanded = false; }
+        }
+        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id)) {
+            let tool = message.tool.as_mut().unwrap();
+            tool.draft = false;
+            tool.title = title;
+            message.text = detail;
+            message.expanded = true;
+        } else {
+            self.push_activity(Message {
+                role: "tool", text: detail, subagent: None, expanded: true,
+                tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
+                    output: None, success: false, review: None }),
+            });
+        }
+    }
+
+    fn active_tool(&mut self, id: u64) -> Option<&mut ToolCard> {
+        self.messages.iter_mut().rev().filter_map(|m| m.tool.as_mut())
+            .find(|t| t.id == id && t.output.is_none())
+    }
+
     fn start_subagent(&mut self, id: u64, title: String, detail: String) {
         self.push_activity(Message {
             role: "subagent", text: detail, tool: None, expanded: true,
@@ -79,7 +121,7 @@ impl Session {
     fn interrupt_pending_activities(&mut self) {
         for message in &mut self.messages {
             if let Some(tool) = &mut message.tool {
-                if tool.output.is_none() { tool.output = Some("Task ended before this tool reported a result.".into()); tool.success = false; }
+                if tool.output.is_none() { tool.output = Some("Task ended before this tool reported a result.".into()); tool.success = false; tool.draft = false; }
             }
             if let Some(agent) = &mut message.subagent {
                 if agent.result.is_none() {
@@ -327,12 +369,20 @@ impl Agenthera {
                     }
                     self.live_reasoning = None;
                 }
-                Event::ToolStarted { title, detail } => {
-                    self.sessions[self.selected].push_activity(Message {
-                        role: "tool", text: detail, tool: Some(ToolCard { title, output: None, success: false, review: None }),
-                        subagent: None,
-                        expanded: true,
-                    });
+                Event::ToolDraft { id, name, arguments } => {
+                    if let Some(index) = self.live_answer.take() {
+                        self.sessions[self.selected].messages[index].role = "progress";
+                    }
+                    self.sessions[self.selected].tool_draft(id, &name, &arguments);
+                    if !self.cancel.load(Ordering::Relaxed) { self.status = "Generating tool arguments".into(); }
+                }
+                Event::ToolStarted { id, title, detail } => {
+                    self.sessions[self.selected].start_tool(id, title, detail);
+                }
+                Event::ToolOutput { id, text } => {
+                    if let Some(tool) = self.sessions[self.selected].active_tool(id) {
+                        tool.live_output.push_str(&text);
+                    }
                 }
                 Event::SubagentStarted { id, title, detail } => {
                     self.sessions[self.selected].start_subagent(id, title, detail);
@@ -343,17 +393,17 @@ impl Agenthera {
                 Event::SubagentFinished { id, detail, success, elapsed, tokens } => {
                     self.sessions[self.selected].finish_subagent(id, SubagentResult { detail, success, elapsed, tokens });
                 }
-                Event::ToolReview(detail) => {
-                    if let Some(tool) = self.sessions[self.selected].messages.iter_mut().rev()
-                        .filter_map(|m| m.tool.as_mut()).find(|t| t.output.is_none()) {
+                Event::ToolReview { id, detail } => {
+                    if let Some(tool) = self.sessions[self.selected].active_tool(id) {
                         tool.review = Some(detail);
                     }
                 }
-                Event::ToolFinished { detail, success } => {
-                    if let Some(tool) = self.sessions[self.selected].messages.iter_mut().rev()
-                        .filter_map(|m| m.tool.as_mut()).find(|t| t.output.is_none()) {
+                Event::ToolFinished { id, detail, success } => {
+                    if let Some(tool) = self.sessions[self.selected].active_tool(id) {
                         tool.output = Some(detail);
                         tool.success = success;
+                        tool.draft = false;
+                        if success { tool.live_output.clear(); }
                     }
                     self.refresh_files();
                 }
@@ -679,6 +729,7 @@ impl Agenthera {
                                             activity_header(ui, &mut message.expanded,
                                                 &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color);
                                             if message.expanded {
+                                                activity_body(ui, |ui| {
                                                 if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
                                                 muted(ui, "Assigned task");
                                                 plain_output(ui, "subagent_task", &message.text);
@@ -695,30 +746,42 @@ impl Agenthera {
                                                     muted(ui, "Review result");
                                                     plain_output(ui, "subagent_result", &result.detail);
                                                 }
+                                                });
                                             }
                                         } else if let Some(tool) = &message.tool {
                                             let (status, color) = match &tool.output {
+                                                None if tool.draft => ("Generating", PURPLE),
                                                 None => ("Running", PURPLE),
                                                 Some(_) if tool.success => ("Completed", GREEN),
                                                 Some(_) => ("Failed", RED),
                                             };
                                             activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", tool.title, status), color);
                                             if message.expanded {
-                                                if let Some(review) = &tool.review {
-                                                    muted(ui, review);
-                                                    ui.separator();
-                                                }
-                                                muted(ui, "Arguments");
-                                                plain_output(ui, "arguments", &message.text);
-                                                if let Some(output) = &tool.output {
-                                                    muted(ui, "Result");
-                                                    plain_output(ui, "result", output);
-                                                }
+                                                activity_body(ui, |ui| {
+                                                    if let Some(review) = &tool.review {
+                                                        muted(ui, "Review");
+                                                        plain_output(ui, "review", review);
+                                                    }
+                                                    muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
+                                                    if tool.draft && tool.name == "write_file" {
+                                                        if let Some(preview) = write_preview(&message.text) {
+                                                            plain_output(ui, "arguments", &preview);
+                                                        } else { plain_output(ui, "arguments", &message.text); }
+                                                    } else { plain_output(ui, "arguments", &message.text); }
+                                                    if !tool.live_output.is_empty() {
+                                                        muted(ui, if tool.output.is_none() { "Live output" } else { "Partial output" });
+                                                        plain_output(ui, "live_output", &tool.live_output);
+                                                    }
+                                                    if let Some(output) = &tool.output {
+                                                        muted(ui, "Result");
+                                                        plain_output(ui, "result", output);
+                                                    }
+                                                });
                                             }
                                         } else {
                                             activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED);
                                             if message.expanded {
-                                                activity_text(ui, &mut self.markdown, &message.text);
+                                                activity_body(ui, |ui| activity_text(ui, &mut self.markdown, &message.text));
                                             }
                                         }
                                     });
@@ -1000,6 +1063,52 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
     if *expanded { ui.separator(); }
 }
 
+fn activity_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    // One bounded vertical scroll area per activity; header stays visible.
+    egui::ScrollArea::vertical().id_salt("activity_body").max_height(ACTIVITY_MAX_HEIGHT)
+        .auto_shrink([false, true]).stick_to_bottom(true).show(ui, body);
+}
+
+// Decode partial JSON strings in write_file arguments without executing or modifying them.
+// Only top-level string fields are expected by this tool.
+fn write_preview(raw: &str) -> Option<String> {
+    fn string(input: &str) -> Option<(String, usize, bool)> {
+        if !input.starts_with('"') { return None; }
+        let mut escaped = false;
+        for (i, c) in input.char_indices().skip(1) {
+            if escaped { escaped = false; continue; }
+            if c == '\\' { escaped = true; continue; }
+            if c == '"' {
+                let end = i + 1;
+                return serde_json::from_str::<String>(&input[..end]).ok().map(|s| (s, end, true));
+            }
+        }
+        // A chunk can end within an escape or a Unicode surrogate pair.
+        // At most 12 bytes of a trailing escape need to be held for the next chunk.
+        for end in (1..=input.len()).rev().take(13) {
+            if !input.is_char_boundary(end) { continue; }
+            let candidate = format!("{}\"", &input[..end]);
+            if let Ok(s) = serde_json::from_str::<String>(&candidate) { return Some((s, input.len(), false)); }
+        }
+        None
+    }
+    let mut rest = raw.trim_start().strip_prefix('{')?.trim_start();
+    let mut path = String::new();
+    loop {
+        let (key, consumed, complete) = string(rest)?;
+        if !complete { return None; }
+        rest = rest[consumed..].trim_start().strip_prefix(':')?.trim_start();
+        let (value, consumed, complete) = string(rest)?;
+        match key.as_str() {
+            "path" => { path = value; }
+            "content" => return Some(if path.is_empty() { value } else { format!("{path}\n\n{value}") }),
+            _ => {}
+        }
+        if !complete { return None; }
+        rest = rest[consumed..].trim_start().strip_prefix(',')?.trim_start();
+    }
+}
+
 fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     Frame::default().fill(TEXT_BLOCK).corner_radius(5).inner_margin(8).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1018,10 +1127,7 @@ fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
                 });
             });
             ui.add_space(3.0);
-            // Wrap long command lines instead of clipping them in a horizontal scroll area.
-            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0)).wrap());
-            });
+            ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0)).wrap());
         });
     });
 }
@@ -1096,6 +1202,29 @@ mod activity_tests {
         assert!(chat.messages[3].subagent.as_ref().unwrap().result.is_none());
         chat.interrupt_pending_activities();
         assert!(!chat.messages[3].subagent.as_ref().unwrap().result.as_ref().unwrap().success);
+    }
+
+    #[test]
+    fn tool_streams_are_routed_and_reused_by_id() {
+        let mut chat = session();
+        chat.tool_draft(10, "write_", "{");
+        chat.tool_draft(11, "list_files", "{}");
+        chat.tool_draft(10, "file", "\"path\":\"x\"}");
+        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.messages[0].tool.as_ref().unwrap().name, "write_file");
+        chat.start_tool(10, "Write x".into(), "x".into());
+        chat.active_tool(10).unwrap().live_output.push_str("output");
+        assert_eq!(chat.messages.len(), 2);
+        assert!(chat.messages[0].expanded);
+        assert!(!chat.messages[0].tool.as_ref().unwrap().draft);
+        assert_eq!(chat.messages[0].tool.as_ref().unwrap().live_output, "output");
+        assert!(chat.messages[1].tool.as_ref().unwrap().live_output.is_empty());
+    }
+
+    #[test]
+    fn partial_write_preview_decodes_source_text() {
+        assert_eq!(write_preview(r#"{"path":"a.rs","content":"fn main() {\n"#).as_deref(), Some("a.rs\n\nfn main() {\n"));
+        assert_eq!(write_preview(r#"{"content":"hello\u00"#).as_deref(), Some("hello"));
     }
 
     #[test]

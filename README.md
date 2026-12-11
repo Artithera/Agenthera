@@ -172,7 +172,7 @@ This cycle continues until the model produces its final response, the task is st
 
 File operations validate relative paths and reject traversal outside the workspace. Writes require approval unless the relevant automatic policy permits them. Parent directories must already exist for direct file writes.
 
-Commands use the current user's permissions and are not sandboxed. Tool calls are assembled and validated before execution; incomplete streamed calls do not execute.
+Commands use the current user's permissions and are not sandboxed. Tool call names and arguments stream into activity cards as generated, including decoded file write previews. Actual file writes and commands execute only after complete arguments have been assembled, validated and approved. Directory results and command stdout and stderr are published as they arrive, within output limits. Incomplete streamed calls do not execute. Expanded activities have a bounded scroll area that follows incoming text.
 
 ## Auto Review
 

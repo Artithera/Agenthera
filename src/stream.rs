@@ -96,7 +96,7 @@ fn append(target: &mut String, value: &Value) {
 }
 
 impl Decoder {
-    fn event(&mut self, data: &str, publish: &mut impl FnMut(bool, &str)) -> Result<(), String> {
+    fn event(&mut self, data: &str, publish: &mut impl FnMut(bool, &str), tool_delta: &mut impl FnMut(usize, &str, &str)) -> Result<(), String> {
         if data.trim() == "[DONE]" { self.done = true; return Ok(()); }
         let v: Value = serde_json::from_str(data).map_err(|e| format!("Invalid stream JSON: {e}"))?;
         if let Some(error) = v.get("error") { return Err(format!("Model stream error: {error}")); }
@@ -119,6 +119,8 @@ impl Decoder {
                 append(&mut call.id, &part["id"]);
                 append(&mut call.name, &part["function"]["name"]);
                 append(&mut call.arguments, &part["function"]["arguments"]);
+                tool_delta(index, part["function"]["name"].as_str().unwrap_or(""),
+                    part["function"]["arguments"].as_str().unwrap_or(""));
             }
         }
         Ok(())
@@ -149,7 +151,14 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
 
 pub fn read(
     reader: impl Read, event_stream: bool, cancel: &AtomicBool,
-    mut publish: impl FnMut(bool, &str),
+    publish: impl FnMut(bool, &str),
+) -> Result<Completion, String> {
+    read_with_tools(reader, event_stream, cancel, publish, |_, _, _| {})
+}
+
+pub fn read_with_tools(
+    reader: impl Read, event_stream: bool, cancel: &AtomicBool,
+    mut publish: impl FnMut(bool, &str), mut tool_delta: impl FnMut(usize, &str, &str),
 ) -> Result<Completion, String> {
     let mut reader = BufReader::new(reader.take(LIMIT + 1));
     if !event_stream {
@@ -184,13 +193,13 @@ pub fn read(
         bytes += n as u64;
         if bytes > LIMIT { return Err("Model stream exceeded size limit.".into()); }
         if n == 0 {
-            if !data.is_empty() { decoder.event(&data, &mut publish)?; }
+            if !data.is_empty() { decoder.event(&data, &mut publish, &mut tool_delta)?; }
             break;
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             if !data.is_empty() {
-                decoder.event(&data, &mut publish)?;
+                decoder.event(&data, &mut publish, &mut tool_delta)?;
                 data.clear();
                 if decoder.done { break; }
             }
@@ -236,6 +245,22 @@ mod tests {
         assert_eq!(result.calls[0]["function"]["name"], "read_file");
         assert_eq!(result.calls[0]["function"]["arguments"], "{\"path\":\"main.rs\"}");
     }
+    #[test]
+    fn publishes_tool_fragments_before_validating_complete_call() {
+        let source = stream(&[
+            delta(json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"write_file","arguments":"{\"path\":"}}]})),
+            delta(json!({"tool_calls":[{"index":0,"function":{"arguments":"\"main.rs\"}"}}]})),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ], true);
+        let mut fragments = Vec::new();
+        let result = read_with_tools(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{},
+            |i,n,a| fragments.push((i,n.to_owned(),a.to_owned()))).unwrap();
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0], (0, "write_file".into(), "{\"path\":".into()));
+        assert_eq!(fragments[1].2, "\"main.rs\"}");
+        assert_eq!(result.calls[0]["function"]["arguments"], "{\"path\":\"main.rs\"}");
+    }
+
     #[test]
     fn rejects_incomplete_or_cancelled_streams() {
         let source = stream(&[delta(json!({"content":"partial"}))], false);
