@@ -55,18 +55,19 @@ impl StreamMeter {
     }
 }
 
-fn deserialize_role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
-    match String::deserialize(d)?.as_str() {
-        "user" => Ok("user"), "assistant" => Ok("assistant"), "reasoning" => Ok("reasoning"),
-        "progress" => Ok("progress"), "tool" => Ok("tool"), "subagent" => Ok("subagent"),
-        "error" => Ok("error"), _ => Err(serde::de::Error::custom("Unknown conversation message role")),
+// History is deserialized from temporary buffers, so roles must own their data.
+fn deserialize_role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let role = String::deserialize(d)?;
+    match role.as_str() {
+        "user" | "assistant" | "reasoning" | "progress" | "tool" | "subagent" | "error" => Ok(role),
+        _ => Err(serde::de::Error::custom("Unknown conversation message role")),
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Message {
     #[serde(deserialize_with = "deserialize_role")]
-    role: &'static str,
+    role: String,
     text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool, meter: StreamMeter,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -90,7 +91,7 @@ struct SubagentResult {
     completion_tokens: Option<u64>,
 }
 impl Message {
-    fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None, subagent: None, expanded: false, meter: StreamMeter::default() } }
+    fn new(role: &str, text: String) -> Self { Self { role: role.to_owned(), text, tool: None, subagent: None, expanded: false, meter: StreamMeter::default() } }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct RunHistory {
@@ -118,7 +119,7 @@ impl Session {
         if interrupted {
             if let Some(index) = self.run.partial_answer.take() {
                 if let Some(message) = self.messages.get_mut(index) {
-                    if message.role == "assistant" { message.role = "progress"; }
+                    if message.role == "assistant" { message.role = "progress".into(); }
                 }
             }
             self.interrupt_pending_activities();
@@ -153,7 +154,7 @@ impl Session {
             let mut meter = StreamMeter::default();
             meter.add(name.len() + arguments.len(), at);
             self.push_activity(Message {
-                role: "tool", text: arguments.to_owned(), subagent: None, expanded: true, meter,
+                role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter,
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
                     name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default() }),
             });
@@ -174,7 +175,7 @@ impl Session {
             message.expanded = true;
         } else {
             self.push_activity(Message {
-                role: "tool", text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
+                role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
                     output: None, success: false, review: None, output_meter: StreamMeter::default() }),
             });
@@ -188,7 +189,7 @@ impl Session {
 
     fn start_subagent(&mut self, id: u64, title: String, detail: String) {
         self.push_activity(Message {
-            role: "subagent", text: detail, tool: None, expanded: true, meter: StreamMeter::default(),
+            role: "subagent".into(), text: detail, tool: None, expanded: true, meter: StreamMeter::default(),
             subagent: Some(SubagentCard { id, title, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None }),
         });
     }
@@ -532,7 +533,7 @@ impl Agenthera {
                 self.status = "Stopped / error".into();
                 self.failed = true;
                 if let Some(message) = self.live_answer.take().and_then(|i| chat.messages.get_mut(i)) {
-                    message.role = "progress";
+                    message.role = "progress".into();
                 }
                 chat.messages.push(Message::new("error", error));
             }
@@ -587,13 +588,13 @@ impl Agenthera {
                 }
                 Event::RoundTools => {
                     if let Some(index) = self.live_answer.take() {
-                        self.sessions[self.selected].messages[index].role = "progress";
+                        self.sessions[self.selected].messages[index].role = "progress".into();
                     }
                     self.live_reasoning = None;
                 }
                 Event::ToolDraft { id, name, arguments, at } => {
                     if let Some(index) = self.live_answer.take() {
-                        self.sessions[self.selected].messages[index].role = "progress";
+                        self.sessions[self.selected].messages[index].role = "progress".into();
                     }
                     self.sessions[self.selected].tool_draft(id, &name, &arguments, at);
                     if !self.cancel.load(Ordering::Relaxed) { self.status = "Generating tool arguments".into(); }
@@ -714,7 +715,7 @@ impl Agenthera {
                                     }
                                     if ui.button("Copy transcript").clicked() {
                                         let transcript = session.messages.iter().map(|m| format!("{}: {}",
-                                            match m.role { "user" => "You", "assistant" | "progress" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", "subagent" => "Subagent", _ => "Error" },
+                                            match m.role.as_str() { "user" => "You", "assistant" | "progress" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", "subagent" => "Subagent", _ => "Error" },
                                             m.text)).collect::<Vec<_>>().join("\n\n");
                                         ui.ctx().copy_text(transcript);
                                         ui.close();
@@ -972,7 +973,7 @@ impl Agenthera {
                                         });
                                     });
                                 });
-                            } else if matches!(message.role, "tool" | "reasoning" | "subagent") {
+                            } else if matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
                                 let card_width = if writing { width } else { (width * 0.82).max(width.min(240.0)) };
                                 centered(ui, card_width, |ui| {
@@ -1698,6 +1699,20 @@ impl Drop for Agenthera {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn session_history_deserializes_from_owned_reader() {
+        let chat = session();
+        let bytes = serde_json::to_vec(&chat).unwrap();
+        let restored: Session = serde_json::from_reader(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(restored.id, chat.id);
+        let mut value = serde_json::to_value(&chat).unwrap();
+        value["messages"] = json!([Message::new("assistant", "saved reply".into())]);
+        let restored: Session = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(restored.messages[0].role, "assistant");
+        value["messages"][0]["role"] = json!("invalid");
+        assert!(serde_json::from_value::<Session>(value).is_err());
+    }
 
     #[test]
     fn conversation_history_roundtrip_preserves_content_and_metrics() {
