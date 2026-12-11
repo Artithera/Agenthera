@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Artithera and Agenthera contributors.
 // Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
 
+mod settings;
+
 use crate::agent::{self, Config, Event};
 use crate::runtime::{self, Runtime};
 use crate::history::{self, History};
@@ -734,7 +736,7 @@ impl Agenthera {
                     .and_then(|n| n.to_str()).unwrap_or("Workspace");
                 ui.label(RichText::new(project).strong());
                 ui.label(RichText::new(&self.config.workspace).color(MUTED).size(11.0)).on_hover_text(&self.config.workspace);
-                if ui.button("Change workspace").clicked() { self.settings = true; }
+                if ui.button("Change workspace").clicked() { self.settings_tab = 3; self.settings = true; }
                 section(ui, "CONVERSATIONS");
                 ui.add(egui::TextEdit::singleline(&mut self.history_search).hint_text("Search conversations…").desired_width(f32::INFINITY));
                 if !self.history_notice.is_empty() { ui.label(RichText::new(&self.history_notice).color(RED).size(11.0)); }
@@ -795,7 +797,7 @@ impl Agenthera {
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     muted(ui, "Agenthera  /  0.2.0");
                     ui.separator();
-                    if ui.button("Model & workspace settings").clicked() { self.settings = true; }
+                    if ui.button("Model & workspace settings").clicked() { self.settings_tab = 0; self.settings = true; }
                     card().show(ui, |ui| {
                         ui.label(RichText::new("Local workspace").strong().color(PURPLE));
                         muted(ui, "Your model. Your files.");
@@ -1170,262 +1172,6 @@ impl Agenthera {
         });
     }
 
-    fn settings(&mut self, ctx: &egui::Context) {
-        let mut open = self.settings;
-        let busy = self.busy() || self.inference_gate.load(Ordering::Acquire);
-        let active = self.runtime.active();
-        egui::Window::new("Settings").open(&mut open).collapsible(false)
-            .default_width(620.0).default_height(540.0).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, name) in ["Models", "Inference", "Agent", "Workspace", "Runtime logs", "Profile", "About"].iter().enumerate() {
-                        ui.selectable_value(&mut self.settings_tab, i, *name);
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
-                    match self.settings_tab {
-                        0 => {
-                            section(ui, "MODEL PROVIDER");
-                            ui.add_enabled_ui(!active && !busy, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut self.config.managed, true, "Managed llama.cpp");
-                                    ui.selectable_value(&mut self.config.managed, false, "External server");
-                                });
-                            });
-                            if self.config.managed {
-                                card().show(ui, |ui| {
-                                    ui.label(RichText::new(&self.runtime.status).strong()
-                                        .color(if self.runtime.connection.is_some() { GREEN } else { TEXT }));
-                                    if active && self.runtime.connection.is_none() { ui.spinner(); }
-                                    if let Some(c) = &self.runtime.connection { muted(ui, &c.endpoint); }
-                                    ui.horizontal(|ui| {
-                                        if ui.add_enabled(!busy && !active && !self.runtime_settings.model_path.is_empty(),
-                                            egui::Button::new("Load model").fill(BUTTON)).clicked() {
-                                            self.runtime.load(self.runtime_settings.clone());
-                                        }
-                                        if ui.add_enabled(!busy && active, egui::Button::new("Unload / cancel")).clicked() {
-                                            self.runtime.unload();
-                                        }
-                                    });
-                                });
-                                ui.add_enabled_ui(!busy && !active, |ui| {
-                                    muted(ui, format!("Application root: {}", runtime::app_root().display()));
-                                    ui.label("llama-server executable");
-                                    ui.add(egui::TextEdit::singleline(&mut self.runtime_settings.executable).desired_width(f32::INFINITY));
-                                    muted(ui, format!("Resolved: {}", runtime::resolve(&self.runtime_settings.executable).display()));
-                                    ui.hyperlink_to("Official llama.cpp binaries", "https://github.com/ggml-org/llama.cpp/releases");
-                                    muted(ui, "Install the runtime in the root runtime directory. Keep its libraries beside the executable.");
-                                    if ui.button("Restore default paths").clicked() {
-                                        self.runtime_settings.executable = runtime::default_executable();
-                                        self.runtime_settings.model_dir = "models".into();
-                                        self.runtime_settings.model_path.clear();
-                                        self.runtime_settings.projector_path.clear();
-                                        self.models = runtime::models("models").unwrap_or_default();
-                                    }
-                                    ui.label("Model library directory");
-                                    ui.horizontal(|ui| {
-                                        ui.text_edit_singleline(&mut self.runtime_settings.model_dir);
-                                        if ui.button("Scan").clicked() {
-                                            match runtime::models(&self.runtime_settings.model_dir) {
-                                                Ok(models) => { self.settings_notice = format!("Found {} GGUF files.", models.len()); self.models = models; }
-                                                Err(e) => { self.models.clear(); self.settings_notice = e; }
-                                            }
-                                        }
-                                    });
-                                    muted(ui, format!("Resolved: {}", runtime::resolve(&self.runtime_settings.model_dir).display()));
-                                    if !self.models.is_empty() {
-                                        egui::ComboBox::from_id_salt("model_library")
-                                            .selected_text(if self.runtime_settings.model_path.is_empty() { "Select a discovered GGUF" } else {
-                                                Path::new(&self.runtime_settings.model_path).file_name()
-                                                    .and_then(|p| p.to_str()).unwrap_or("Selected model")
-                                            }).width(480.0).show_ui(ui, |ui| {
-                                                for path in &self.models {
-                                                    let label = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-                                                    ui.selectable_value(&mut self.runtime_settings.model_path, path.clone(), label).on_hover_text(path);
-                                                }
-                                            });
-                                    }
-                                    ui.label("GGUF model path");
-                                    ui.add(egui::TextEdit::singleline(&mut self.runtime_settings.model_path).desired_width(f32::INFINITY));
-                                    ui.label("Vision projector path (optional)");
-                                    ui.add(egui::TextEdit::singleline(&mut self.runtime_settings.projector_path).hint_text("Matching mmproj GGUF for screenshot input").desired_width(f32::INFINITY));
-                                    section(ui, "MODEL LOAD PARAMETERS");
-                                    ui.horizontal(|ui| {
-                                        ui.label("Context tokens");
-                                        ui.add(egui::DragValue::new(&mut self.runtime_settings.context).range(512..=262144).speed(256));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("GPU layers");
-                                        ui.add(egui::DragValue::new(&mut self.runtime_settings.gpu_layers).range(0..=999));
-                                        muted(ui, "0 = CPU, 99 = most/all layers");
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("CPU threads");
-                                        ui.add(egui::DragValue::new(&mut self.runtime_settings.threads).range(1..=256));
-                                        ui.label("Batch");
-                                        ui.add(egui::DragValue::new(&mut self.runtime_settings.batch).range(32..=4096).speed(32));
-                                    });
-                                    ui.checkbox(&mut self.runtime_settings.flash, "Force flash attention (supported builds only)");
-                                });
-                                muted(ui, "Unload before changing model or hardware settings.");
-                            } else {
-                                ui.add_enabled_ui(!busy, |ui| {
-                                    ui.label("OpenAI compatible HTTP base URL");
-                                    ui.add(egui::TextEdit::singleline(&mut self.config.endpoint).desired_width(f32::INFINITY));
-                                    ui.label("Model ID");
-                                    ui.text_edit_singleline(&mut self.config.model);
-                                    ui.checkbox(&mut self.config.vision, "Send screenshot images to this vision model");
-                                    ui.horizontal(|ui| { ui.label("Model context capacity"); ui.add(egui::DragValue::new(&mut self.config.context_capacity).range(512..=262144).speed(256)); });
-                                    muted(ui, "Match the external server context window. Managed models use the loaded runtime capacity automatically.");
-                                    muted(ui, "Optional API key: AGENTHERA_API_KEY environment variable.");
-                                });
-                            }
-                        }
-                        1 => {
-                            section(ui, "SAMPLING PARAMETERS");
-                            ui.add_enabled_ui(!busy, |ui| {
-                                ui.add(egui::Slider::new(&mut self.config.temperature, 0.0..=2.0).text("Temperature"));
-                                ui.add(egui::Slider::new(&mut self.config.top_p, 0.0..=1.0).text("Top P"));
-                                ui.add_enabled_ui(self.config.managed, |ui| {
-                                    ui.add(egui::Slider::new(&mut self.config.top_k, 0..=200).text("Top K"));
-                                    ui.add(egui::Slider::new(&mut self.config.min_p, 0.0..=1.0).text("Min P"));
-                                    ui.add(egui::Slider::new(&mut self.config.repeat_penalty, 0.8..=2.0).text("Repeat penalty"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Maximum output tokens");
-                                    let unlimited = self.config.max_tokens == -1;
-                                    if unlimited {
-                                        ui.label("-1 (Unlimited)");
-                                        if ui.button("Set limit").clicked() { self.config.max_tokens = Config::default().max_tokens; }
-                                    } else {
-                                        ui.add(egui::DragValue::new(&mut self.config.max_tokens).range(1..=32768).speed(128));
-                                        if ui.button("Unlimited (-1)").clicked() { self.config.max_tokens = -1; }
-                                    }
-                                });
-                                muted(ui, "Unlimited removes the configured output cap; each request is still bounded by remaining context. Context compacts at 95% or earlier to reserve output space.");
-                                if ui.button("Reset sampling").clicked() {
-                                    let defaults = Config::default();
-                                    self.config.temperature = defaults.temperature; self.config.top_p = defaults.top_p;
-                                    self.config.top_k = defaults.top_k; self.config.min_p = defaults.min_p;
-                                    self.config.repeat_penalty = defaults.repeat_penalty; self.config.max_tokens = defaults.max_tokens;
-                                }
-                            });
-                        }
-                        2 => {
-                            section(ui, "AGENT BEHAVIOR");
-                            ui.add_enabled_ui(!busy, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("Maximum tool rounds");
-                                    ui.add(egui::DragValue::new(&mut self.config.max_rounds).range(1..=128));
-                                    ui.label("Parallel file tools");
-                                    ui.add(egui::DragValue::new(&mut self.config.max_parallel_tools).range(1..=8));
-                                });
-                                ui.checkbox(&mut self.config.batch_tool_calls, "Batch multiple tool calls per model response");
-                                muted(ui, "Off: finish each write before generating the next. On: independent tools may be generated together and executed concurrently.");
-                                ui.horizontal(|ui| {
-                                    ui.label("Model inactivity timeout (seconds)");
-                                    ui.add(egui::DragValue::new(&mut self.config.timeout_secs).range(30..=3600));
-                                    ui.label("Command timeout (seconds)");
-                                    ui.add(egui::DragValue::new(&mut self.config.command_timeout_secs).range(10..=3600));
-                                });
-                                muted(ui, "The model timeout applies to idle network reads/writes, not total generation time. CLI review requests retain a separate bounded request deadline.");
-                                ui.label("Additional system instructions");
-                                ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
-                                section(ui, "COMMAND ISOLATION");
-                                ui.label(crate::sandbox::backend_label());
-                                ui.checkbox(&mut self.config.sandbox_workspace_writes, "Allow commands to modify the selected workspace");
-                                muted(ui, "OS isolation is mandatory. Network and host home access are disabled. Missing or failed sandbox backends never run commands directly on the host. Windows requires Windows Sandbox and its CLI; install portable tools inside the workspace or use guest system tools.");
-                                section(ui, "TOOL APPROVAL");
-                                ui.checkbox(&mut self.config.auto_approve_workspace, "Automatically approve workspace tools");
-                                muted(ui, "Trust the selected project for file operations and isolated commands without a separate reviewer. Commands may modify or delete workspace contents when workspace writes are enabled. Sensitive direct file access and semantic proposal approval remain protected.");
-                                ui.add_enabled_ui(!self.config.auto_approve_workspace, |ui| {
-                                ui.checkbox(&mut self.config.review.enabled, "Auto Review");
-                                muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Only deterministically eligible commands can be automatically approved. Unknown, high and critical risk commands require confirmation.");
-                                ui.add_enabled_ui(self.config.review.enabled, |ui| {
-                                    ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
-                                    ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept low risk CLI reviewer verdicts");
-                                    ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve trusted Rust project commands");
-                                    muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code inside the sandbox and may modify the selected workspace.");
-                                });
-                                if !self.config.review.enabled {
-                                    muted(ui, "Manual mode: all file writes and terminal commands require approval.");
-                                }
-                                });
-                            });
-                        }
-                        3 => {
-                            section(ui, "PROJECT");
-                            ui.add_enabled_ui(!busy, |ui| {
-                                ui.label("Workspace directory");
-                                ui.add(egui::TextEdit::singleline(&mut self.config.workspace).desired_width(f32::INFINITY));
-                                if primary(ui, "Refresh workspace").clicked() { self.refresh_files(); }
-                                section(ui, "WORKSPACE AGENT MEMORY");
-                                ui.checkbox(&mut self.config.workspace_memory, "Use persistent workspace objectives and memory");
-                                muted(ui, "Created on the first chat turn: .agenthera/agent.toml (editable objective, instructions and notes) and agent-memory.json (local task checkpoints). Memory is not shared with scoped semantic jobs. The ledger stores short task objectives and action records, not raw tool output.");
-                            });
-                        }
-                        4 => {
-                            ui.label(RichText::new(&self.runtime.status).strong());
-                            for line in &self.runtime.logs {
-                                ui.add(egui::Label::new(RichText::new(line).monospace().size(11.0)).wrap());
-                            }
-                        }
-                        5 => {
-                            section(ui, "USER PROFILE");
-                            self.profile.show(ui, 64.0);
-                            ui.label("Profile picture (PNG, JPEG or WebP)");
-                            ui.add(egui::TextEdit::singleline(&mut self.profile_path).hint_text("Local image file path").desired_width(f32::INFINITY));
-                            ui.horizontal(|ui| {
-                                if ui.button("Import picture").clicked() {
-                                    self.settings_notice = match self.profile.import(ui.ctx(), self.profile_path.trim().trim_matches('"')) {
-                                        Ok(()) => "Profile picture saved locally.".into(), Err(error) => error,
-                                    };
-                                }
-                                if ui.button("Remove picture").clicked() {
-                                    self.settings_notice = match self.profile.remove() { Ok(()) => "Profile picture removed.".into(), Err(error) => error };
-                                }
-                            });
-                            muted(ui, "Pictures are resized locally and stored beside application settings. They are not sent to the model.");
-                            section(ui, "AGENTHERA");
-                            crate::profile::bot(ui, 64.0);
-                        }
-                        _ => {
-                            ui.heading("Agenthera");
-                            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                            ui.separator();
-                            ui.label("Copyright (c) 2026 Artithera and Agenthera contributors.");
-                            ui.label("Originally developed as Agenthera by Artithera.");
-                            ui.label("https://github.com/Artithera/Agenthera");
-                            if ui.button("Copy original project URL").clicked() {
-                                ui.ctx().copy_text("https://github.com/Artithera/Agenthera".into());
-                            }
-                            ui.label("GNU Affero General Public License, version 3 only, with Section 7 additional terms.");
-                            ui.label("This program comes with no warranty. You may redistribute and modify it under the applicable license terms.");
-                            ui.collapsing("Copyright and attribution", |ui| {
-                                ui.label(include_str!("../NOTICE.md"));
-                            });
-                            ui.collapsing("Additional license terms", |ui| {
-                                ui.label(include_str!("../LICENSE-TERMS.md"));
-                            });
-                            ui.collapsing("GNU AGPL v3 license", |ui| {
-                                ui.label(include_str!("../LICENSE"));
-                            });
-                        }
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Save settings").fill(BUTTON)).clicked() {
-                        self.settings_notice = match runtime::save_preferences(&self.config, &self.runtime_settings) {
-                            Ok(()) => "Settings saved.".into(),
-                            Err(e) => format!("Unable to save settings: {e}"),
-                        };
-                    }
-                    muted(ui, &self.settings_notice);
-                });
-            });
-        self.settings = open;
-    }
 
     fn approval(&mut self, ctx: &egui::Context) {
         let mut decision = None;
@@ -1908,13 +1654,13 @@ impl eframe::App for Agenthera {
         ctx.request_repaint_after(Duration::from_millis(interval));
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.header(ui);
         self.sidebar(ui);
         self.inspector(ui);
         self.conversation(ui);
-        if self.settings { self.settings(&ctx); }
+        if self.settings && self.approval.is_none() { self.settings(&ctx, frame); }
         self.approval(&ctx);
         self.conversation_dialogs(&ctx);
         self.semantic.editor(&ctx);

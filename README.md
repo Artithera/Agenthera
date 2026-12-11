@@ -48,6 +48,8 @@ Agenthera uses a dark native interface with embedded Roboto typography and monoc
 
 New tool activities expand automatically while older completed tool activities collapse. Concurrent active tool cards remain expanded. Reasoning activities follow an independent expansion state, remaining expanded when commands execute. Subagent cards have their own expansion state, separate from tools and reasoning. Older activities can be reopened manually.
 
+Open **Settings** to configure Agenthera over the current chat. Choose a section in the sidebar and scroll its controls independently. **Browse** opens a native file or folder picker for the workspace, model library, model, vision projector, server executable or profile image. Paths also accept manual entry. **Save settings** keeps preferences for the next launch. Press **Esc** or use the close button to return to the chat.
+
 Markdown is rendered in chat messages. The single editable composer applies formatting as text is entered while preserving the original Markdown characters for selection, cursor movement, editing and clipboard operations. Code and terminal output use fixed width fonts. File previews display numbered logical source lines and scroll horizontally for long lines. Copying source does not include line numbers. Write previews occupy the full conversation width with a 300 logical pixel content cap and automatically follow streamed text.
 
 ## Getting started

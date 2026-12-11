@@ -11,6 +11,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/Artithera/Agenthera"
 
 [dependencies]
+rfd = "0.16"
 base64 = "0.22"
 percent-encoding = "2"
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard"] }
