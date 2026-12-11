@@ -10,14 +10,17 @@ Install stable Rust and run:
 
 On Windows the release executable is target/release/agenthera.exe. Linux builds require the native windowing and OpenGL development libraries appropriate to your distribution.
 
-## Connect a model
+## Load a local model
 
-1. Load a model with tool calling support in LM Studio or another OpenAI compatible local server.
-2. Start its HTTP server (LM Studio commonly uses http://127.0.0.1:1234/v1).
-3. Open Agenthera Settings and enter the exact model ID, endpoint and project directory.
-4. Submit a programming task. Approve file modifications and terminal commands individually.
+1. Download a matching CPU or GPU llama.cpp binary distribution from the [official releases](https://github.com/ggml-org/llama.cpp/releases). Extract the complete archive, including required libraries.
+2. Open Settings → Models and select the path to llama-server (llama-server.exe on Windows). Alternatively place the extracted runtime in the runtime directory beside the Agenthera executable.
+3. Enter your GGUF model path or scan a model directory. Set context size, GPU layers, threads and batch size.
+4. Click Load model. Agenthera starts and owns the local llama.cpp process, checks readiness and displays runtime logs. Click Unload to stop the process and release memory. It also stops when Agenthera closes.
+5. Set your project directory and submit a programming task.
 
-An optional API key can be supplied in the AGENTHERA_API_KEY environment variable. This build supports HTTP only. Use a trusted local model server; the application sends conversation and tool results to the configured endpoint.
+Managed mode uses a random loopback port and a generated API key. It enables Jinja tool calling and does not enable server side tools. Use a recent llama.cpp build with support for the selected model and arguments. A CPU or GPU build is selected by choosing its executable. External HTTP providers remain optional. Settings can be saved locally, excluding the generated API key. Inference and agent behavior have their own settings tabs.
+
+Right click a conversation to rename, pin, duplicate, copy its transcript or delete it after confirmation.
 
 ## Architecture
 
@@ -30,7 +33,7 @@ The agent can list directories, read text, request file writes and request execu
 
 ## Current limitations
 
-This initial implementation uses session memory, not durable chat history; responses are displayed after each completed task rather than streamed token by token. The workspace browser shows its root directory. The model must support native OpenAI style tool calls. Cancellation of an in-flight HTTP request is cooperative and may wait for its timeout. File path checks are not an OS sandbox and do not eliminate filesystem race conditions. Approved commands run with the user's permissions; stopping a process does not guarantee that its descendants stop. File write approvals show the full proposed content, not a diff. No bundled inference engine or model is included.
+This initial implementation uses session memory, not durable chat history; responses are displayed after each completed task rather than streamed token by token. The workspace browser shows its root directory. The model must support native OpenAI style tool calls. Cancellation of an in-flight HTTP request is cooperative and may wait for its timeout. File path checks are not an OS sandbox and do not eliminate filesystem race conditions. Approved commands run with the user's permissions; stopping a process does not guarantee that its descendants stop. File write approvals show the full proposed content, not a diff. The llama.cpp executable and GGUF models must be supplied separately; no external model server needs to be started manually in managed mode.
 
 ## Checks
 

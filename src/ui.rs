@@ -1,4 +1,5 @@
 use crate::agent::{self, Config, Event};
+use crate::runtime::{self, Runtime};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, Vec2};
 use serde_json::json;
 use std::{path::Path, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::{Duration, Instant}};
@@ -23,6 +24,11 @@ struct Approval { title: String, detail: String, reply: mpsc::Sender<bool> }
 
 pub struct Agenthera {
     config: Config,
+    runtime: Runtime,
+    runtime_settings: runtime::Settings,
+    models: Vec<String>,
+    settings_tab: usize,
+    settings_notice: String,
     sessions: Vec<Session>,
     selected: usize,
     rename: Option<(usize, String)>,
@@ -81,12 +87,15 @@ impl Agenthera {
         style.text_styles.insert(egui::TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
         style.text_styles.insert(egui::TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
         cc.egui_ctx.set_style(style);
+        let (prefs, notice) = match runtime::load_preferences() {
+            Ok(prefs) => (prefs, String::new()),
+            Err(e) => (runtime::Preferences::default(), e),
+        };
         let mut app = Self {
-            config: Config {
-                endpoint: "http://127.0.0.1:1234/v1".into(),
-                model: "local-model".into(),
-                workspace: std::env::current_dir().unwrap_or_default().display().to_string(),
-            },
+            config: prefs.agent,
+            runtime_settings: prefs.runtime,
+            runtime: Runtime::default(),
+            models: Vec::new(), settings_tab: 0, settings_notice: notice,
             sessions: vec![session()], selected: 0, rename: None, delete: None, draft: String::new(),
             settings: false, right_tab: 0, activities: Vec::new(), files: Vec::new(), rx: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
@@ -130,6 +139,18 @@ impl Agenthera {
 
     fn start(&mut self) {
         if self.busy() || self.rename.is_some() || self.delete.is_some() || self.draft.trim().is_empty() { return; }
+        let mut config = self.config.clone();
+        if config.managed {
+            let Some(connection) = &self.runtime.connection else {
+                self.settings = true;
+                self.settings_tab = 0;
+                self.settings_notice = "Load a GGUF model before starting a task.".into();
+                return;
+            };
+            config.endpoint = connection.endpoint.clone();
+            config.model = connection.model.clone();
+            config.api_key = Some(connection.key.clone());
+        }
         let text = std::mem::take(&mut self.draft);
         let session = &mut self.sessions[self.selected];
         if session.messages.is_empty() && !session.custom_title { session.title = text.chars().take(36).collect(); }
@@ -142,7 +163,7 @@ impl Agenthera {
         self.cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        agent::launch(self.config.clone(), history, tx, self.cancel.clone());
+        agent::launch(config, history, tx, self.cancel.clone());
     }
 
     fn stop(&mut self) {
@@ -200,7 +221,14 @@ impl Agenthera {
                     muted(ui, format!("{} tokens", self.tokens));
                     ui.label(RichText::new(if self.busy() { "● Active" } else { "● Idle" })
                         .color(if self.busy() { GREEN } else { MUTED }).size(12.0));
-                    if ui.button(&self.config.model).clicked() { self.settings = true; }
+                    let model_label = if self.config.managed {
+                        if self.runtime.connection.is_some() {
+                            Path::new(&self.runtime_settings.model_path).file_name().and_then(|n| n.to_str()).unwrap_or("Loaded model")
+                        } else { "Load model" }
+                    } else { &self.config.model };
+                    if ui.button(model_label.chars().take(34).collect::<String>()).on_hover_text(&self.runtime.status).clicked() {
+                        self.settings_tab = 0; self.settings = true;
+                    }
                 });
             });
         });
@@ -275,7 +303,7 @@ impl Agenthera {
                     });
                 }
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    muted(ui, "Agenthera  /  0.1.0");
+                    muted(ui, "Agenthera  /  0.2.0");
                     ui.separator();
                     if ui.button("Model & workspace settings").clicked() { self.settings = true; }
                     card().show(ui, |ui| {
@@ -490,27 +518,163 @@ impl Agenthera {
 
     fn settings(&mut self, ctx: &egui::Context) {
         let mut open = self.settings;
-        let mut refresh = false;
         let busy = self.busy();
+        let active = self.runtime.active();
         egui::Window::new("Settings").open(&mut open).collapsible(false)
-            .default_width(480.0).show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    section(ui, "MODEL PROVIDER");
-                    ui.label("OpenAI compatible base URL");
-                    ui.add(egui::TextEdit::singleline(&mut self.config.endpoint).desired_width(f32::INFINITY));
-                    muted(ui, "Use LM Studio, llama.cpp server or another local tool capable endpoint.");
-                    ui.label("Model ID");
-                    ui.add(egui::TextEdit::singleline(&mut self.config.model).desired_width(f32::INFINITY));
-                    section(ui, "PROJECT");
-                    ui.label("Workspace directory");
-                    ui.add(egui::TextEdit::singleline(&mut self.config.workspace).desired_width(f32::INFINITY));
-                    if primary(ui, "Apply workspace").clicked() { refresh = true; }
-                    muted(ui, "HTTP only. Use a trusted local model server. Optional key: AGENTHERA_API_KEY.");
+            .default_width(620.0).default_height(540.0).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, name) in ["Models", "Inference", "Agent", "Workspace", "Runtime logs"].iter().enumerate() {
+                        ui.selectable_value(&mut self.settings_tab, i, *name);
+                    }
                 });
-                if busy { muted(ui, "Settings are locked while the agent runs."); }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                    match self.settings_tab {
+                        0 => {
+                            section(ui, "MODEL PROVIDER");
+                            ui.add_enabled_ui(!active && !busy, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut self.config.managed, true, "Managed llama.cpp");
+                                    ui.selectable_value(&mut self.config.managed, false, "External server");
+                                });
+                            });
+                            if self.config.managed {
+                                card().show(ui, |ui| {
+                                    ui.label(RichText::new(&self.runtime.status).strong()
+                                        .color(if self.runtime.connection.is_some() { GREEN } else { TEXT }));
+                                    if active && self.runtime.connection.is_none() { ui.spinner(); }
+                                    if let Some(c) = &self.runtime.connection { muted(ui, &c.endpoint); }
+                                    ui.horizontal(|ui| {
+                                        if ui.add_enabled(!busy && !active && !self.runtime_settings.model_path.is_empty(),
+                                            egui::Button::new("Load model").fill(BUTTON)).clicked() {
+                                            self.runtime.load(self.runtime_settings.clone());
+                                        }
+                                        if ui.add_enabled(!busy && active, egui::Button::new("Unload / cancel")).clicked() {
+                                            self.runtime.unload();
+                                        }
+                                    });
+                                });
+                                ui.add_enabled_ui(!busy && !active, |ui| {
+                                    ui.label("llama-server executable");
+                                    ui.text_edit_singleline(&mut self.runtime_settings.executable);
+                                    ui.hyperlink_to("Official llama.cpp binaries", "https://github.com/ggml-org/llama.cpp/releases");
+                                    muted(ui, "Select the executable from your CPU or CUDA runtime. Keep its DLLs beside it.");
+                                    ui.label("Model library directory");
+                                    ui.horizontal(|ui| {
+                                        ui.text_edit_singleline(&mut self.runtime_settings.model_dir);
+                                        if ui.button("Scan").clicked() {
+                                            match runtime::models(&self.runtime_settings.model_dir) {
+                                                Ok(models) => { self.settings_notice = format!("Found {} GGUF files.", models.len()); self.models = models; }
+                                                Err(e) => { self.models.clear(); self.settings_notice = e; }
+                                            }
+                                        }
+                                    });
+                                    if !self.models.is_empty() {
+                                        egui::ComboBox::from_id_salt("model_library")
+                                            .selected_text("Select a discovered GGUF").width(480.0).show_ui(ui, |ui| {
+                                                for path in &self.models {
+                                                    let label = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+                                                    ui.selectable_value(&mut self.runtime_settings.model_path, path.clone(), label).on_hover_text(path);
+                                                }
+                                            });
+                                    }
+                                    ui.label("GGUF model path");
+                                    ui.add(egui::TextEdit::singleline(&mut self.runtime_settings.model_path).desired_width(f32::INFINITY));
+                                    section(ui, "MODEL LOAD PARAMETERS");
+                                    ui.horizontal(|ui| {
+                                        ui.label("Context tokens");
+                                        ui.add(egui::DragValue::new(&mut self.runtime_settings.context).range(512..=262144).speed(256));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("GPU layers");
+                                        ui.add(egui::DragValue::new(&mut self.runtime_settings.gpu_layers).range(0..=999));
+                                        muted(ui, "0 = CPU, 99 = most/all layers");
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("CPU threads");
+                                        ui.add(egui::DragValue::new(&mut self.runtime_settings.threads).range(1..=256));
+                                        ui.label("Batch");
+                                        ui.add(egui::DragValue::new(&mut self.runtime_settings.batch).range(32..=4096).speed(32));
+                                    });
+                                    ui.checkbox(&mut self.runtime_settings.flash, "Force flash attention (supported builds only)");
+                                });
+                                muted(ui, "Unload before changing model or hardware settings.");
+                            } else {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    ui.label("OpenAI compatible HTTP base URL");
+                                    ui.add(egui::TextEdit::singleline(&mut self.config.endpoint).desired_width(f32::INFINITY));
+                                    ui.label("Model ID");
+                                    ui.text_edit_singleline(&mut self.config.model);
+                                    muted(ui, "Optional API key: AGENTHERA_API_KEY environment variable.");
+                                });
+                            }
+                        }
+                        1 => {
+                            section(ui, "SAMPLING PARAMETERS");
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.add(egui::Slider::new(&mut self.config.temperature, 0.0..=2.0).text("Temperature"));
+                                ui.add(egui::Slider::new(&mut self.config.top_p, 0.0..=1.0).text("Top P"));
+                                ui.add_enabled_ui(self.config.managed, |ui| {
+                                    ui.add(egui::Slider::new(&mut self.config.top_k, 0..=200).text("Top K"));
+                                    ui.add(egui::Slider::new(&mut self.config.min_p, 0.0..=1.0).text("Min P"));
+                                    ui.add(egui::Slider::new(&mut self.config.repeat_penalty, 0.8..=2.0).text("Repeat penalty"));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Maximum output tokens");
+                                    ui.add(egui::DragValue::new(&mut self.config.max_tokens).range(1..=32768).speed(128));
+                                });
+                                if ui.button("Reset sampling").clicked() {
+                                    let defaults = Config::default();
+                                    self.config.temperature = defaults.temperature; self.config.top_p = defaults.top_p;
+                                    self.config.top_k = defaults.top_k; self.config.min_p = defaults.min_p;
+                                    self.config.repeat_penalty = defaults.repeat_penalty; self.config.max_tokens = defaults.max_tokens;
+                                }
+                            });
+                        }
+                        2 => {
+                            section(ui, "AGENT BEHAVIOR");
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Maximum tool rounds");
+                                    ui.add(egui::DragValue::new(&mut self.config.max_rounds).range(1..=128));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Request timeout (seconds)");
+                                    ui.add(egui::DragValue::new(&mut self.config.timeout_secs).range(30..=3600));
+                                });
+                                ui.label("Additional system instructions");
+                                ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
+                                muted(ui, "File writes and terminal commands always require approval.");
+                            });
+                        }
+                        3 => {
+                            section(ui, "PROJECT");
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.label("Workspace directory");
+                                ui.add(egui::TextEdit::singleline(&mut self.config.workspace).desired_width(f32::INFINITY));
+                                if primary(ui, "Refresh workspace").clicked() { self.refresh_files(); }
+                            });
+                        }
+                        _ => {
+                            ui.label(RichText::new(&self.runtime.status).strong());
+                            for line in &self.runtime.logs {
+                                ui.add(egui::Label::new(RichText::new(line).monospace().size(11.0)).wrap());
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Save settings").fill(BUTTON)).clicked() {
+                        self.settings_notice = match runtime::save_preferences(&self.config, &self.runtime_settings) {
+                            Ok(()) => "Settings saved.".into(),
+                            Err(e) => format!("Unable to save settings: {e}"),
+                        };
+                    }
+                    muted(ui, &self.settings_notice);
+                });
             });
         self.settings = open;
-        if refresh { self.refresh_files(); }
     }
 
     fn approval(&mut self, ctx: &egui::Context) {
@@ -562,6 +726,7 @@ fn render_message(ui: &mut egui::Ui, text: &str) {
 impl eframe::App for Agenthera {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
+        self.runtime.poll();
         self.header(ctx);
         self.sidebar(ctx);
         self.inspector(ctx);
@@ -569,7 +734,7 @@ impl eframe::App for Agenthera {
         if self.settings { self.settings(ctx); }
         self.approval(ctx);
         self.conversation_dialogs(ctx);
-        if self.busy() { ctx.request_repaint_after(Duration::from_millis(100)); }
+        if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(100)); }
     }
 }
 
