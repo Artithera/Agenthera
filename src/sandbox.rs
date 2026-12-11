@@ -280,18 +280,14 @@ mod windows {
         let s = crate::history::new_id();
         format!("{}-{}-{}-{}-{}", &s[..8], &s[8..12], &s[12..16], &s[16..20], &s[20..])
     }
-    fn relay_file(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
-        if dir.canonicalize().ok().as_deref() != Some(dir) { return Err("Sandbox relay redirected.".into()); }
-        let path = dir.join(name);
-        let m = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if redirected(&m) || !m.is_file() || !single_link(&path, &m)? || path.canonicalize().ok().as_deref() != Some(path.as_path()) {
-            return Err("Invalid sandbox output file.".into());
-        }
-        let file = fs::File::open(&path).map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        file.take((OUTPUT_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        bytes.truncate(OUTPUT_LIMIT);
-        Ok(bytes)
+    // Pin the output file handles before giving the guest access to the relay.
+    // Never reopen guest-selected paths. A renamed/replaced relay file cannot
+    // redirect reads to unrelated host files. Limit retained output per stream.
+    fn relay_read(file: &mut fs::File, bytes: &mut Vec<u8>) -> Result<(), String> {
+        file.seek(SeekFrom::Start(bytes.len() as u64)).map_err(|e| e.to_string())?;
+        let limit = OUTPUT_LIMIT.saturating_sub(bytes.len());
+        file.take(limit as u64).read_to_end(bytes).map_err(|e| e.to_string())?;
+        Ok(())
     }
     // Fixed guest bootstrap. It never interprets model arguments as PowerShell
     // source. The VM writes only bounded output into a dedicated relay folder.
@@ -308,7 +304,11 @@ mod windows {
         let request = serde_json::json!({"program": plan.program, "cwd": cwd, "arguments": plan.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")});
         fs::write(control.join("run.ps1"), SCRIPT).map_err(|e| e.to_string())?;
         fs::write(control.join("request.json"), serde_json::to_vec(&request).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        for name in ["stdout.bin", "stderr.bin"] { fs::write(results.join(name), []).map_err(|e| e.to_string())?; }
+        let mut output_files = [
+            fs::OpenOptions::new().read(true).write(true).create_new(true).open(results.join("stdout.bin")).map_err(|e| e.to_string())?,
+            fs::OpenOptions::new().read(true).write(true).create_new(true).open(results.join("stderr.bin")).map_err(|e| e.to_string())?,
+        ];
+        let mut output = [Vec::new(), Vec::new()];
         let xml = config(plan, &control, &results)?;
         let mut vm = Vm { launcher: plan.launcher.clone(), id: session_id(), stopped: false };
         let _ = tx.send(Event::Activity(format!("Starting isolated Windows Sandbox session {}", vm.id)));
@@ -324,20 +324,15 @@ mod windows {
                 r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\AgentheraControl\run.ps1"]).spawn()
                 .map_err(|e| format!("Cannot execute inside Windows Sandbox: {e}"))?;
             let began = Instant::now();
-            let mut offsets = [0usize; 2];
             let exit = loop {
                 if cancel.load(Ordering::Relaxed) || began.elapsed() >= remaining {
                     let _ = child.kill(); let _ = child.wait();
                     return Err("Sandbox command cancelled or timed out.".into());
                 }
-                for (i, name) in ["stdout.bin", "stderr.bin"].iter().enumerate() {
-                    // Do not trust guest files or their lengths. A relay read
-                    // failure is ignored until final validation after VM stop.
-                    if let Ok(bytes) = relay_file(&results, name) {
-                        if bytes.len() > offsets[i] {
-                            let part = &bytes[offsets[i]..]; offsets[i] = bytes.len();
-                            let _ = tx.send(Event::ToolOutput { id, text: String::from_utf8_lossy(part).into_owned(), at: Instant::now() });
-                        }
+                for i in 0..2 {
+                    let before = output[i].len();
+                    if relay_read(&mut output_files[i], &mut output[i]).is_ok() && output[i].len() > before {
+                        let _ = tx.send(Event::ToolOutput { id, text: String::from_utf8_lossy(&output[i][before..]).into_owned(), at: Instant::now() });
                     }
                 }
                 match child.try_wait() {
@@ -351,11 +346,13 @@ mod windows {
         let stopped = vm.stop();
         if let Err(error) = stopped { return Err(format!("{error}\nThe sandbox relay is retained at {}. No further host command was executed.", agent::display_path(&relay))); }
         let result = operation.and_then(|exit| {
-            let stdout = relay_file(&results, "stdout.bin")?;
-            let stderr = relay_file(&results, "stderr.bin")?;
+            for i in 0..2 { relay_read(&mut output_files[i], &mut output[i])?; }
+            let stdout = &output[0];
+            let stderr = &output[1];
             Ok(format!("Exit: {exit}\nIsolation: {}\nWorking directory: {}\nstdout:\n{}\nstderr:\n{}", plan.description(),
-                agent::display_path(&plan.cwd), String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+                agent::display_path(&plan.cwd), String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)))
         });
+        drop(output_files);
         // Do not recurse over guest-controlled output directories. Delete only
         // known regular files; leave unexpected contents for inspection.
         for (dir, names) in [(&control, &["run.ps1", "request.json"][..]), (&results, &["stdout.bin", "stderr.bin"][..])] {
@@ -401,7 +398,7 @@ mod tests {
     use super::*;
     #[test]
     fn workspace_preflight_rejects_hard_links() {
-        let dir = std::env::temp_dir().join(format!("agenthera-sandbox-test-{}", crate::history::new_id()));
+        let dir = std::env::current_dir().unwrap().join(format!("agenthera-sandbox-test-{}", crate::history::new_id()));
         let root = dir.join("workspace");
         fs::create_dir_all(&root).unwrap();
         fs::write(dir.join("external"), b"untouched").unwrap();
@@ -422,8 +419,8 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
         assert!(args.contains(&"--unshare-net".into()));
         assert!(args.contains(&"--die-with-parent".into()));
-        assert!(args.windows(3).any(|a| a == ["--bind", "/tmp/project", "/workspace"]));
-        assert!(args.windows(2).any(|a| a == ["--chdir", "/workspace/src"]));
+        assert!(args.windows(3).any(|a| a[0] == "--bind" && a[1] == "/tmp/project" && a[2] == "/workspace"));
+        assert!(args.windows(2).any(|a| a[0] == "--chdir" && a[1] == "/workspace/src"));
         assert!(!args.iter().any(|a| a == "--share-net" || a == "--unshare-user-try"));
     }
 }
