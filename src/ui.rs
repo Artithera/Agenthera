@@ -292,6 +292,9 @@ pub struct Agenthera {
     models: Vec<String>,
     settings_tab: usize,
     settings_notice: String,
+    settings_search: String,
+    log_filter: String,
+    chat_settings: runtime::ChatSettings,
     profile: crate::profile::Profile,
     profile_path: String,
     sessions: Vec<Session>,
@@ -414,6 +417,7 @@ impl Agenthera {
             semantic: crate::semantic::Engine::new(inference_gate.clone()), inference_gate,
             runtime: Runtime::default(),
             models: Vec::new(), settings_tab: 0, settings_notice: notice,
+            settings_search: String::new(), log_filter: String::new(), chat_settings: prefs.chat,
             profile: crate::profile::Profile::load(&cc.egui_ctx), profile_path: String::new(),
             sessions, selected, history, history_dirty, history_index_dirty, history_due: Instant::now(), history_notice, history_search: String::new(),
             rename: None, delete: None, draft: String::new(),
@@ -877,7 +881,7 @@ impl Agenthera {
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     muted(ui, "Agenthera  /  0.2.0");
                     ui.separator();
-                    if ui.button("Model & workspace settings").clicked() { self.settings_tab = 0; self.settings = true; }
+                    if ui.add_sized([ui.available_width(), 34.], egui::Button::new("Settings")).clicked() { self.settings = true; }
                 });
             });
     }
@@ -1080,8 +1084,8 @@ impl Agenthera {
                 ui.label(RichText::new(count).color(Color32::WHITE).size(12.0))
                     .on_hover_text(format!("Latest inference request: {} of {} context tokens; {} compactions this turn. Not cumulative task usage.", self.context_used, capacity, self.compactions));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    send = ui.add_enabled(can_send, Self::composer_button("Enter", can_send))
-                        .on_hover_text("Enter to send; Shift + Enter for a new line").clicked() || (can_send && send_key);
+                    send = ui.add_enabled(can_send, Self::composer_button(if self.chat_settings.ctrl_enter { "Send" } else { "Enter" }, can_send))
+                        .on_hover_text(if self.chat_settings.ctrl_enter { "Ctrl + Enter to send. Enter adds a line." } else { "Enter to send. Shift + Enter adds a line." }).clicked() || (can_send && send_key);
                     let can_eject = self.config.managed && self.runtime.active() && !semantic_busy;
                     if ui.add_enabled(can_eject, Self::composer_button("Eject", can_eject))
                         .on_hover_text("Stop the task and unload the local model").clicked() {
@@ -1102,6 +1106,8 @@ impl Agenthera {
     }
 
     fn conversation(&mut self, ui: &mut egui::Ui) {
+        let chat = self.chat_settings;
+        let avatar = if chat.avatars { 32.0 } else { 0.0 };
         egui::CentralPanel::default_margins().frame(panel(BG)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("</>").color(PURPLE).size(20.0).strong());
@@ -1112,7 +1118,7 @@ impl Agenthera {
             });
             ui.separator();
             egui::Panel::bottom("composer").resizable(false).frame(Frame::default().fill(BG).inner_margin(6)).show(ui, |ui| {
-                centered(ui, 880.0, |ui| {
+                centered(ui, f32::from(chat.width), |ui| {
                     Frame::default().fill(CARD).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1127,9 +1133,9 @@ impl Agenthera {
                                 let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
                                     .hint_text("Describe what you want the agent to build, debug or improve…")
                                     .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE)
-                                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
+                                    .return_key(egui::KeyboardShortcut::new(if chat.ctrl_enter { egui::Modifiers::NONE } else { egui::Modifiers::SHIFT }, egui::Key::Enter))
                                     .layouter(&mut layouter));
-                                send_key = input.has_focus() && ui.input(|i| i.modifiers == egui::Modifiers::NONE && i.key_pressed(egui::Key::Enter));
+                                send_key = input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && send_modifiers(chat.ctrl_enter, i.modifiers));
                                 if input.changed() { self.mark_history(self.selected, false); }
                             });
                         });
@@ -1140,8 +1146,8 @@ impl Agenthera {
             let chat_id = self.sessions[self.selected].id.clone();
             let mut expansion_changed = false;
             egui::ScrollArea::vertical().id_salt(("chat", &chat_id)).auto_shrink([false, false])
-                .stick_to_bottom(true).show(ui, |ui| {
-                centered(ui, 880.0, |ui| {
+                .stick_to_bottom(chat.follow).show(ui, |ui| {
+                centered(ui, f32::from(chat.width), |ui| {
                     if self.sessions[self.selected].messages.is_empty() {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
@@ -1159,13 +1165,13 @@ impl Agenthera {
                             }
                         }
                     }
+                    ui.style_mut().text_styles.insert(egui::TextStyle::Body, FontId::proportional(f32::from(chat.text_size)));
                     let width = ui.available_width();
                     for (i, message) in self.sessions[self.selected].messages.iter_mut().enumerate() {
                         let expanded = message.expanded;
-                        ui.add_space(10.0);
+                        ui.add_space(f32::from(chat.spacing));
                         ui.push_id(i, |ui| {
                             if message.role == "user" {
-                                let avatar = 32.0;
                                 let spacing = ui.spacing().item_spacing.x;
                                 let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
                                 let bubble = message_bubble_width(ui, &message.text, max_bubble);
@@ -1179,7 +1185,7 @@ impl Agenthera {
                                             render_message(ui, &mut self.markdown, &message.text);
                                         });
                                     });
-                                    self.profile.show(ui, avatar);
+                                    if chat.avatars { self.profile.show(ui, avatar); }
                                 });
                             } else if matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
@@ -1323,7 +1329,6 @@ impl Agenthera {
                                     });
                                 });
                             } else {
-                                let avatar = 32.0;
                                 let spacing = ui.spacing().item_spacing.x;
                                 let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
                                 let assistant = matches!(message.role.as_str(), "assistant" | "progress");
@@ -1331,7 +1336,7 @@ impl Agenthera {
                                 let bubble = message_bubble_width(ui, &message.text, max_bubble)
                                     .max(message_bubble_width(ui, label, max_bubble).max(112.0).min(max_bubble));
                                 ui.horizontal_top(|ui| {
-                                    crate::profile::bot(ui, avatar);
+                                    if chat.avatars { crate::profile::bot(ui, avatar); }
                                     ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
                                         ui.set_width(bubble);
                                         ui.set_max_width(bubble);
@@ -1395,6 +1400,11 @@ fn centered(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui)) 
             add(ui);
         });
     });
+}
+
+fn send_modifiers(ctrl_enter: bool, modifiers: egui::Modifiers) -> bool {
+    if ctrl_enter { modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd }
+    else { modifiers.is_none() }
 }
 
 fn message_bubble_width(ui: &egui::Ui, text: &str, maximum: f32) -> f32 {
@@ -2310,6 +2320,16 @@ mod activity_tests {
         meter.exact = Some(4);
         assert_eq!(meter.label(false).as_deref(), Some("4 tok · 4.0 tok/s"));
         assert!(StreamMeter::default().label(false).is_none());
+    }
+
+    #[test]
+    fn composer_shortcuts_keep_newlines_separate_from_send() {
+        use egui::Modifiers as M;
+        assert!(send_modifiers(false, M::NONE));
+        assert!(!send_modifiers(false, M::SHIFT));
+        assert!(!send_modifiers(true, M::NONE));
+        assert!(send_modifiers(true, M::CTRL | M::COMMAND));
+        assert!(!send_modifiers(true, M::SHIFT | M::CTRL));
     }
 
     #[test]

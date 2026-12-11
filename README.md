@@ -42,7 +42,7 @@ Already running a model server? Skip the runtime installation and [configure the
 
 ## Your first task
 
-1. For local inference, put a GGUF file in `models/`. In **Settings → Models**, choose **Local · llama.cpp**, select **Scan library**, choose the model and select **Load model**.
+1. For local inference, put a GGUF file in `models/`. In **Settings → Models**, choose **Local · llama.cpp**, select **Scan library** and choose the model. Adjust hardware and context in **Inference** before selecting **Load model** in **Models**.
 2. In **Settings → Workspace**, choose a project folder you trust. Save your settings.
 3. Ask the agent to inspect the project before making changes.
 
@@ -52,6 +52,12 @@ Expand a `read_file` card to compare the answer with the source. If the model on
 
 > [!IMPORTANT]
 > Workspace tools are approved automatically by default. Writes and sandboxed commands can change or delete project files. For manual review, turn off **Automatically approve workspace tools** and leave **Auto Review** off in **Settings → Agent**. Commands require [Windows Sandbox or Bubblewrap](https://github.com/Artithera/Agenthera/wiki/Command-Isolation). Browser previews run outside that sandbox and require approval.
+
+## Customize Agenthera
+
+Use **Find settings** to locate a section by topic, such as GPU, approval or font size. **Appearance** previews chat text size, width, spacing and profile pictures. You can also turn off automatic scrolling or choose **Ctrl + Enter** to send. Select **Save settings** to keep changes after restart.
+
+In **Inference**, the Focused, Balanced and Creative presets change only temperature and Top P. **Runtime logs** lets you filter and copy matching entries. Check copied logs for private details before sharing.
 
 ## Documentation
 
