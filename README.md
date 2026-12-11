@@ -24,6 +24,10 @@ Managed mode uses a random loopback port and a generated API key. It enables Jin
 
 Right click a conversation to rename, pin, duplicate, copy its transcript or delete it after confirmation.
 
+## Conversation interface
+
+The chat and composer share a centered, responsive column. User messages align right, assistant messages align left, and tool calls and model exposed reasoning appear in expandable centered cards. Tool cards include submitted arguments, actual results and completion status. The composer supports Markdown source editing and a rendered Preview tab; chat messages render CommonMark with tables, lists, headings, emphasis and code blocks. Reasoning appears only when the provider exposes it as a field or explicit think tags. Responses and reasoning currently arrive per completed model request, not token by token.
+
 ## Auto Review
 
 Open Settings → Agent → Tool approval and enable Auto Review. Read-only workspace tools remain automatic after path validation. Optional automatic workspace edits are restricted to ordinary source and documentation files; configuration files, scripts, hidden paths and sensitive names require approval. Optional Rust CLI automation permits exact version, check, build, test, clippy and formatting-check commands, not arbitrary shells or flags. Both permissions are off by default. Review decisions appear in Activity and Logs. Save settings to retain your preferences.

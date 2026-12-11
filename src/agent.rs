@@ -50,6 +50,9 @@ impl Default for Config {
 
 pub enum Event {
     Activity(String),
+    Reasoning(String),
+    ToolStarted { title: String, detail: String },
+    ToolFinished { detail: String, success: bool },
     Tokens(u64),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
     Done(Result<String, String>),
@@ -154,12 +157,18 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
         }
         let msg = data["choices"][0]["message"].clone();
         if !msg.is_object() { return Err("Missing assistant message in model response.".into()); }
+        let (reasoning, answer) = response_text(&msg);
+        if !reasoning.trim().is_empty() {
+            let _ = tx.send(Event::Reasoning(reasoning));
+        }
         let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
         if calls.is_empty() {
-            return msg["content"].as_str().filter(|s| !s.trim().is_empty())
-                .map(str::to_owned).ok_or_else(|| "Model returned no text or tool calls.".into());
+            return if answer.trim().is_empty() { Err("Model returned no answer or tool calls.".into()) } else { Ok(answer) };
         }
         if calls.len() > 16 { return Err("Model exceeded the per-request tool limit.".into()); }
+        if !answer.trim().is_empty() {
+            let _ = tx.send(Event::Reasoning(answer.clone()));
+        }
         messages.push(json!({"role":"assistant","content":msg["content"],"tool_calls":calls}));
         for call in calls {
             check_cancel(cancel)?;
@@ -170,16 +179,59 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
                 v if v.is_object() => Ok(v.clone()),
                 _ => Err("Invalid tool arguments.".into()),
             };
+            let (title, detail) = tool_description(name, args.as_ref().ok());
+            let _ = tx.send(Event::ToolStarted { title, detail });
             status(tx, format!("Running {name}"));
             let outcome = args.and_then(|a| execute(&root, name, &a, config.review, tx, cancel));
-            let result = match outcome {
-                Ok(s) => { status(tx, format!("Finished {name}")); s }
-                Err(e) => { status(tx, format!("{name}: {e}")); format!("Error: {e}") }
+            let (result, success) = match outcome {
+                Ok(s) => {
+                    let success = name != "run_command" || s.lines().next().is_some_and(|line|
+                        line == "Exit: exit code: 0" || line == "Exit: exit status: 0");
+                    status(tx, if success { format!("Finished {name}") } else { format!("{name} returned a nonzero exit status") });
+                    (s, success)
+                }
+                Err(e) => { status(tx, format!("{name}: {e}")); (format!("Error: {e}"), false) }
             };
+            let _ = tx.send(Event::ToolFinished { detail: result.clone(), success });
             messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
         }
     }
     Err("Maximum agent rounds reached. Start a follow-up task to continue.".into())
+}
+
+fn response_text(msg: &Value) -> (String, String) {
+    let mut reasoning = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str())
+        .unwrap_or("").to_owned();
+    let mut answer = msg["content"].as_str().unwrap_or("").to_owned();
+    // Some local models return explicit think tags rather than a separate field.
+    if let Some(rest) = answer.trim_start().strip_prefix("<think>") {
+        if let Some((thought, text)) = rest.split_once("</think>") {
+            if reasoning.is_empty() { reasoning = thought.trim().to_owned(); }
+            answer = text.trim_start().to_owned();
+        }
+    }
+    (reasoning, answer)
+}
+
+fn tool_description(name: &str, args: Option<&Value>) -> (String, String) {
+    let Some(args) = args else { return (name.to_owned(), "Invalid tool arguments".into()); };
+    let (title, detail) = match name {
+        "list_files" | "read_file" | "write_file" => {
+            let path = args["path"].as_str().unwrap_or("?");
+            let action = match name { "list_files" => "List", "read_file" => "Read", _ => "Write" };
+            (format!("{action} {path}"), if name == "write_file" {
+                format!("{}\n\n{}", path, args["content"].as_str().unwrap_or(""))
+            } else { path.to_owned() })
+        }
+        "run_command" => {
+            let program = args["program"].as_str().unwrap_or("?");
+            let argv = args["args"].as_array().map(|a| a.iter().filter_map(Value::as_str)
+                .map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            (format!("Run {program}"), format!("{program} {argv}"))
+        }
+        _ => (name.to_owned(), args.to_string()),
+    };
+    (title, detail)
 }
 
 fn argument<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -373,6 +425,13 @@ fn command(root: &Path, program: &str, args: &[String], cancel: &AtomicBool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separates_exposed_reasoning() {
+        assert_eq!(response_text(&json!({"content":"<think>plan</think>answer"})), ("plan".into(), "answer".into()));
+        assert_eq!(response_text(&json!({"reasoning_content":"plan","content":"answer"})), ("plan".into(), "answer".into()));
+        assert_eq!(response_text(&json!({"content":"normal text"})), (String::new(), "normal text".into()));
+    }
 
     #[test]
     fn rejects_escaping_paths() {

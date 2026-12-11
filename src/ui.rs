@@ -2,6 +2,7 @@ use crate::agent::{self, Config, Event};
 use crate::runtime::{self, Runtime};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, Vec2};
 use serde_json::json;
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use std::{path::Path, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::{Duration, Instant}};
 
 const BG: Color32 = Color32::from_rgb(14, 15, 19);
@@ -16,7 +17,12 @@ const GREEN: Color32 = Color32::from_rgb(83, 211, 147);
 const RED: Color32 = Color32::from_rgb(244, 118, 128);
 
 #[derive(Clone)]
-struct Message { role: &'static str, text: String }
+struct Message { role: &'static str, text: String, tool: Option<ToolCard> }
+#[derive(Clone)]
+struct ToolCard { title: String, output: Option<String>, success: bool }
+impl Message {
+    fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None } }
+}
 #[derive(Clone)]
 struct Session { title: String, messages: Vec<Message>, pinned: bool, custom_title: bool }
 enum ConversationAction { Select(usize), Rename(usize), Pin(usize), Duplicate(usize), Delete(usize) }
@@ -34,6 +40,8 @@ pub struct Agenthera {
     rename: Option<(usize, String)>,
     delete: Option<usize>,
     draft: String,
+    markdown: CommonMarkCache,
+    preview: bool,
     settings: bool,
     right_tab: usize,
     activities: Vec<String>,
@@ -97,6 +105,7 @@ impl Agenthera {
             runtime: Runtime::default(),
             models: Vec::new(), settings_tab: 0, settings_notice: notice,
             sessions: vec![session()], selected: 0, rename: None, delete: None, draft: String::new(),
+            markdown: CommonMarkCache::default(), preview: false,
             settings: false, right_tab: 0, activities: Vec::new(), files: Vec::new(), rx: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
             elapsed: Duration::ZERO, tokens: 0, status: "Ready".into(), failed: false,
@@ -160,7 +169,8 @@ impl Agenthera {
         let text = std::mem::take(&mut self.draft);
         let session = &mut self.sessions[self.selected];
         if session.messages.is_empty() && !session.custom_title { session.title = text.chars().take(36).collect(); }
-        session.messages.push(Message { role: "user", text });
+        session.messages.push(Message::new("user", text));
+        self.preview = false;
         let history = session.messages.iter().filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| json!({"role":m.role,"content":m.text})).collect();
         self.reset_activity();
@@ -186,7 +196,7 @@ impl Agenthera {
             Ok(text) => { self.status = "Completed".into(); ("assistant", text) }
             Err(error) => { self.status = "Stopped / error".into(); self.failed = true; ("error", error) }
         };
-        self.sessions[self.selected].messages.push(Message { role, text });
+        self.sessions[self.selected].messages.push(Message::new(role, text));
         self.refresh_files();
     }
 
@@ -202,6 +212,21 @@ impl Agenthera {
             match event {
                 Event::Activity(s) => { self.status = s.clone(); self.activities.push(s); }
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
+                Event::Reasoning(text) => {
+                    self.sessions[self.selected].messages.push(Message::new("reasoning", text));
+                }
+                Event::ToolStarted { title, detail } => {
+                    self.sessions[self.selected].messages.push(Message {
+                        role: "tool", text: detail, tool: Some(ToolCard { title, output: None, success: false }),
+                    });
+                }
+                Event::ToolFinished { detail, success } => {
+                    if let Some(tool) = self.sessions[self.selected].messages.iter_mut().rev()
+                        .filter_map(|m| m.tool.as_mut()).find(|t| t.output.is_none()) {
+                        tool.output = Some(detail);
+                        tool.success = success;
+                    }
+                }
                 Event::Approval { title, detail, reply } => {
                     if self.cancel.load(Ordering::Relaxed) { let _ = reply.send(false); }
                     else {
@@ -281,7 +306,7 @@ impl Agenthera {
                                     }
                                     if ui.button("Copy transcript").clicked() {
                                         let transcript = session.messages.iter().map(|m| format!("{}: {}",
-                                            match m.role { "user" => "You", "assistant" => "Agenthera", _ => "Error" },
+                                            match m.role { "user" => "You", "assistant" => "Agenthera", "reasoning" => "Reasoning / progress", "tool" => "Tool", _ => "Error" },
                                             m.text)).collect::<Vec<_>>().join("\n\n");
                                         ui.ctx().copy_text(transcript);
                                         ui.close_menu();
@@ -455,69 +480,121 @@ impl Agenthera {
                 });
             });
             ui.separator();
-            egui::TopBottomPanel::bottom("composer").frame(panel(BG)).show_inside(ui, |ui| {
-                card().show(ui, |ui| {
-                    let busy = self.busy();
-                    let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
-                        .hint_text("Describe what you want the agent to build, debug or improve…")
-                        .desired_rows(3).desired_width(f32::INFINITY).frame(false));
-                    let send_key = input.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
-                    ui.horizontal(|ui| {
-                        muted(ui, if self.config.review.enabled { "Auto Review  •  Ctrl + Enter" } else { "Manual approval  •  Ctrl + Enter" });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if busy {
-                                if ui.button("Stop").clicked() { self.stop(); }
-                            } else if primary(ui, "Send  →").clicked() || send_key {
-                                self.start();
-                            }
+            egui::TopBottomPanel::bottom("composer").frame(Frame::default().fill(BG).inner_margin(6)).show_inside(ui, |ui| {
+                centered(ui, 880.0, |ui| {
+                    card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let busy = self.busy();
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.preview, false, "Write");
+                            ui.selectable_value(&mut self.preview, true, "Preview");
+                            muted(ui, "Markdown");
+                        });
+                        let mut send_key = false;
+                        if self.preview {
+                            egui::ScrollArea::vertical().id_salt("draft_preview").max_height(140.0).show(ui, |ui| {
+                                if self.draft.trim().is_empty() { muted(ui, "Nothing to preview."); }
+                                else { render_message(ui, &mut self.markdown, &self.draft); }
+                            });
+                        } else {
+                            egui::ScrollArea::vertical().id_salt("draft_edit").max_height(160.0).show(ui, |ui| {
+                                let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
+                                    .hint_text("Describe what you want the agent to build, debug or improve…")
+                                    .desired_rows(3).desired_width(f32::INFINITY).frame(false));
+                                send_key = input.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            muted(ui, if self.config.review.enabled { "Auto Review  •  Ctrl + Enter" } else { "Manual approval  •  Ctrl + Enter" });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if busy {
+                                    if ui.button("Stop").clicked() { self.stop(); }
+                                } else if primary(ui, "Send  →").clicked() || send_key {
+                                    self.start();
+                                }
+                            });
                         });
                     });
                 });
             });
-            egui::ScrollArea::vertical().id_salt("chat").stick_to_bottom(true).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if self.sessions[self.selected].messages.is_empty() {
-                    ui.add_space(40.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("A").size(48.0).color(PURPLE).strong());
-                        ui.heading("What are we building?");
-                        muted(ui, "Give Agenthera a task in your current workspace.");
-                    });
-                    ui.add_space(24.0);
-                    for prompt in ["Inspect this project and explain its architecture.",
-                        "Find bugs and propose a focused fix.",
-                        "Implement a feature and verify it with tests."] {
-                        if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(prompt)).clicked() {
-                            self.draft = prompt.into();
+            egui::ScrollArea::vertical().id_salt(("chat", self.selected)).auto_shrink([false, false])
+                .stick_to_bottom(true).show(ui, |ui| {
+                centered(ui, 880.0, |ui| {
+                    if self.sessions[self.selected].messages.is_empty() {
+                        ui.add_space(40.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("A").size(48.0).color(PURPLE).strong());
+                            ui.heading("What are we building?");
+                            muted(ui, "Give Agenthera a task in your current workspace.");
+                        });
+                        ui.add_space(24.0);
+                        for prompt in ["Inspect this project and explain its architecture.",
+                            "Find bugs and propose a focused fix.",
+                            "Implement a feature and verify it with tests."] {
+                            if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(prompt)).clicked() {
+                                self.draft = prompt.into();
+                                self.preview = false;
+                            }
                         }
                     }
-                }
-                for message in &self.sessions[self.selected].messages {
-                    let (label, color) = match message.role {
-                        "user" => ("You", TEXT),
-                        "assistant" => ("Agenthera", PURPLE),
-                        _ => ("Task error", RED),
-                    };
-                    ui.add_space(8.0);
-                    if message.role == "user" {
-                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                            ui.allocate_ui_with_layout(Vec2::new(ui.available_width() * 0.85, 0.0),
-                                Layout::top_down(Align::LEFT), |ui| {
-                                    card().show(ui, |ui| {
-                                        ui.label(RichText::new(label).strong().color(color));
-                                        ui.add(egui::Label::new(&message.text).wrap());
+                    let width = ui.available_width();
+                    for (i, message) in self.sessions[self.selected].messages.iter().enumerate() {
+                        ui.add_space(10.0);
+                        ui.push_id(i, |ui| {
+                            if message.role == "user" {
+                                let bubble = (width * 0.76).max(width.min(240.0));
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space((width - bubble - ui.spacing().item_spacing.x).max(0.0));
+                                    ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                                        ui.set_width(bubble);
+                                        card().show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(RichText::new("You").strong().color(TEXT));
+                                            render_message(ui, &mut self.markdown, &message.text);
+                                        });
                                     });
                                 });
+                            } else if message.role == "tool" || message.role == "reasoning" {
+                                centered(ui, (width * 0.82).max(width.min(240.0)), |ui| {
+                                    card().inner_margin(9).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        if let Some(tool) = &message.tool {
+                                            let (status, color) = match &tool.output {
+                                                None => ("Running", PURPLE),
+                                                Some(_) if tool.success => ("Completed", GREEN),
+                                                Some(_) => ("Failed", RED),
+                                            };
+                                            egui::CollapsingHeader::new(RichText::new(format!("{}  ·  {}", tool.title, status)).color(color))
+                                                .default_open(false).show(ui, |ui| {
+                                                    muted(ui, "Arguments");
+                                                    plain_output(ui, "arguments", &message.text);
+                                                    if let Some(output) = &tool.output {
+                                                        muted(ui, "Result");
+                                                        plain_output(ui, "result", output);
+                                                    }
+                                                });
+                                        } else {
+                                            egui::CollapsingHeader::new(RichText::new("Reasoning / progress").color(MUTED))
+                                                .default_open(false).show(ui, |ui| render_message(ui, &mut self.markdown, &message.text));
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.label(RichText::new(if message.role == "assistant" { "Agenthera" } else { "Task error" })
+                                    .strong().color(if message.role == "assistant" { PURPLE } else { RED }));
+                                render_message(ui, &mut self.markdown, &message.text);
+                            }
                         });
-                    } else {
-                        ui.label(RichText::new(label).strong().color(color));
-                        render_message(ui, &message.text);
                     }
-                }
-                if self.busy() {
+                    if self.busy() {
+                        ui.add_space(12.0);
+                        ui.vertical_centered(|ui| {
+                            ui.spinner();
+                            muted(ui, &self.status);
+                        });
+                    }
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| { ui.spinner(); muted(ui, &self.status); });
-                }
+                });
             });
         });
     }
@@ -727,28 +804,31 @@ impl Agenthera {
     }
 }
 
-fn render_message(ui: &mut egui::Ui, text: &str) {
-    let fence = "\u{60}\u{60}\u{60}";
-    for (i, part) in text.split(fence).enumerate() {
-        if part.is_empty() { continue; }
-        if i % 2 == 0 {
-            ui.add(egui::Label::new(part.trim()).wrap());
-        } else {
-            let (language, code) = part.split_once('\n').unwrap_or(("", part));
-            card().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    muted(ui, if language.trim().is_empty() { "Code" } else { language.trim() });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Copy").clicked() { ui.ctx().copy_text(code.to_owned()); }
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    ui.label(RichText::new(code.trim_end()).monospace().size(12.0));
-                });
-            });
-        }
-    }
+fn centered(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let available = ui.available_width();
+    let width = available.min(max_width).max(1.0);
+    ui.horizontal_top(|ui| {
+        let spacing = ui.spacing().item_spacing.x;
+        ui.add_space(((available - width) * 0.5 - spacing).max(0.0));
+        ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            add(ui);
+        });
+    });
+}
+
+fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
+    CommonMarkViewer::new().show(ui, cache, text);
+}
+
+fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
+    ui.push_id(id, |ui| {
+        if ui.small_button("Copy").clicked() { ui.ctx().copy_text(text.to_owned()); }
+        egui::ScrollArea::both().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.label(RichText::new(text).monospace().size(12.0));
+        });
+    });
 }
 
 impl eframe::App for Agenthera {
