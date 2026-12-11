@@ -746,7 +746,8 @@ impl Agenthera {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Settings").clicked() { self.settings = true; }
                     ui.separator();
-                    muted(ui, format!("{} tokens", self.tokens));
+                    ui.label(RichText::new(format!("{} processed tokens", self.tokens)).color(MUTED).size(12.0))
+                        .on_hover_text("Cumulative server-reported input and output tokens across this task, including repeated context and review subagent requests. This is not the current context window usage.");
                     ui.label(RichText::new(if self.busy() { "Active" } else { "Idle" })
                         .color(if self.busy() { GREEN } else { MUTED }).size(12.0));
                 });
@@ -962,7 +963,7 @@ impl Agenthera {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         muted(ui, format!("Elapsed  {}m {:02}s", elapsed / 60, elapsed % 60));
-                        muted(ui, format!("Tokens  {}", self.tokens));
+                        muted(ui, format!("Processed tokens  {}", self.tokens));
                     });
                     if self.busy() && ui.button("Stop task").clicked() { self.stop(); }
                 });
@@ -1034,7 +1035,7 @@ impl Agenthera {
                     else { self.config.context_capacity as u64 };
                 let count = format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity);
                 ui.label(RichText::new(count).color(Color32::WHITE).size(12.0))
-                    .on_hover_text(format!("{} context tokens used of {}; {} compactions this turn.", self.context_used, capacity, self.compactions));
+                    .on_hover_text(format!("Latest inference request: {} of {} context tokens; {} compactions this turn. Not cumulative task usage.", self.context_used, capacity, self.compactions));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     send = ui.add_enabled(can_send, Self::composer_button("Enter", can_send))
                         .on_hover_text("Enter to send; Shift + Enter for a new line").clicked() || (can_send && send_key);
