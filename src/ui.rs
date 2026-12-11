@@ -50,7 +50,7 @@ pub struct Agenthera {
     delete: Option<usize>,
     draft: String,
     markdown: CommonMarkCache,
-    preview: bool,
+    composer: crate::composer::Composer,
     settings: bool,
     right_tab: usize,
     activities: Vec<String>,
@@ -93,6 +93,12 @@ impl Agenthera {
             include_bytes!("../assets/fonts/Roboto-Regular.ttf"),
         )));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "Roboto".into());
+        fonts.font_data.insert("Roboto Bold".into(), Arc::new(egui::FontData::from_static(
+            include_bytes!("../assets/fonts/Roboto-Bold.ttf"),
+        )));
+        let mut bold_fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        bold_fallback.insert(0, "Roboto Bold".into());
+        fonts.families.insert(crate::composer::bold_family(), bold_fallback);
         // Keep the fixed width font for source code and terminal output.
         fonts.families.entry(FontFamily::Monospace).or_default().push("Roboto".into());
         cc.egui_ctx.set_fonts(fonts);
@@ -125,7 +131,7 @@ impl Agenthera {
             runtime: Runtime::default(),
             models: Vec::new(), settings_tab: 0, settings_notice: notice,
             sessions: vec![session()], selected: 0, rename: None, delete: None, draft: String::new(),
-            markdown: CommonMarkCache::default(), preview: false,
+            markdown: CommonMarkCache::default(), composer: crate::composer::Composer::default(),
             settings: false, right_tab: 0, activities: Vec::new(), files: Vec::new(), rx: None,
             live_answer: None, live_reasoning: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
@@ -191,7 +197,6 @@ impl Agenthera {
         let session = &mut self.sessions[self.selected];
         if session.messages.is_empty() && !session.custom_title { session.title = text.chars().take(36).collect(); }
         session.messages.push(Message::new("user", text));
-        self.preview = false;
         let history = session.messages.iter().filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| json!({"role":m.role,"content":m.text})).collect();
         self.reset_activity();
@@ -543,25 +548,18 @@ impl Agenthera {
                     card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let busy = self.busy();
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.preview, false, "Write");
-                            ui.selectable_value(&mut self.preview, true, "Preview");
-                            muted(ui, "Markdown");
-                        });
                         let mut send_key = false;
-                        if self.preview {
-                            egui::ScrollArea::vertical().id_salt("draft_preview").max_height(140.0).show(ui, |ui| {
-                                if self.draft.trim().is_empty() { muted(ui, "Nothing to preview."); }
-                                else { render_message(ui, &mut self.markdown, &self.draft); }
-                            });
-                        } else {
-                            egui::ScrollArea::vertical().id_salt("draft_edit").max_height(160.0).show(ui, |ui| {
-                                let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
-                                    .hint_text("Describe what you want the agent to build, debug or improve…")
-                                    .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE));
-                                send_key = input.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
-                            });
-                        }
+                        egui::ScrollArea::vertical().id_salt("draft_edit").max_height(180.0).show(ui, |ui| {
+                            let composer = &mut self.composer;
+                            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
+                                composer.layout(ui, buf.as_str(), width)
+                            };
+                            let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
+                                .hint_text("Describe what you want the agent to build, debug or improve…")
+                                .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE)
+                                .layouter(&mut layouter));
+                            send_key = input.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+                        });
                         ui.horizontal(|ui| {
                             muted(ui, if self.config.review.enabled { "Auto Review  •  Ctrl + Enter" } else { "Manual approval  •  Ctrl + Enter" });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -591,7 +589,6 @@ impl Agenthera {
                             "Implement a feature and verify it with tests."] {
                             if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(prompt)).clicked() {
                                 self.draft = prompt.into();
-                                self.preview = false;
                             }
                         }
                     }

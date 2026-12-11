@@ -5,6 +5,7 @@ mod runtime;
 mod review;
 mod stream;
 mod ui;
+mod composer;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
