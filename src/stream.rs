@@ -20,13 +20,12 @@ struct Text {
     phase: Phase,
     pending: String,
     answer: String,
-    reasoning: String,
     native_reasoning: bool,
 }
 impl Text {
     fn emit(&mut self, reasoning: bool, s: &str, publish: &mut impl FnMut(bool, &str)) {
         if s.is_empty() { return; }
-        if reasoning { self.reasoning.push_str(s); } else { self.answer.push_str(s); }
+        if !reasoning { self.answer.push_str(s); }
         publish(reasoning, s);
     }
     fn native(&mut self, s: &str, publish: &mut impl FnMut(bool, &str)) {
@@ -145,8 +144,30 @@ impl Decoder {
             if !args.is_object() { return Err("Tool arguments must be a JSON object.".into()); }
             Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
         }).collect::<Result<Vec<_>, String>>()?;
+        let calls = validate_calls(calls)?;
         Ok(Completion { answer: self.text.answer, calls, usage: self.usage, length_limited: false })
     }
+}
+
+// Validate the entire batch before the agent can execute its first action.
+fn validate_calls(mut calls: Vec<Value>) -> Result<Vec<Value>, String> {
+    if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
+    let mut ids = std::collections::HashSet::new();
+    for call in &mut calls {
+        let id = call["id"].as_str().filter(|s| !s.trim().is_empty()).ok_or("Tool call has no ID")?;
+        if !ids.insert(id.to_owned()) { return Err("Duplicate tool call ID".into()); }
+        if call["type"].as_str() != Some("function") || call["function"]["name"].as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err("Invalid tool call type or name".into());
+        }
+        let args = match &call["function"]["arguments"] {
+            Value::String(s) => serde_json::from_str::<Value>(s).map_err(|e| format!("Invalid tool arguments: {e}"))?,
+            v if v.is_object() => v.clone(),
+            _ => return Err("Missing tool arguments".into()),
+        };
+        if !args.is_object() { return Err("Tool arguments must be a JSON object.".into()); }
+        call["function"]["arguments"] = Value::String(args.to_string());
+    }
+    Ok(calls)
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
@@ -178,14 +199,19 @@ pub fn read_with_tools(
         let mut text = Text::default();
         if let Some(s) = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()) { text.native(s, &mut publish); }
         if let Some(s) = msg["content"].as_str() { text.content(s, true, &mut publish); }
-        let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        let calls = match msg.get("tool_calls") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(calls)) => calls.clone(),
+            _ => return Err("Invalid tool call list".into()),
+        };
         if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
         if choice["finish_reason"].as_str() == Some("length") {
             return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), length_limited: true });
         }
-        if !calls.is_empty() && choice["finish_reason"].as_str() == Some("content_filter") {
+        if !calls.is_empty() && !matches!(choice["finish_reason"].as_str(), Some("tool_calls" | "stop")) {
             return Err("Incomplete tool calls were not executed.".into());
         }
+        let calls = validate_calls(calls)?;
         return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), length_limited: false });
     }
     let mut decoder = Decoder::default();
@@ -266,6 +292,19 @@ mod tests {
         assert_eq!(fragments[0], (0, "write_file".into(), "{\"path\":".into()));
         assert_eq!(fragments[1].2, "\"main.rs\"}");
         assert_eq!(result.calls[0]["function"]["arguments"], "{\"path\":\"main.rs\"}");
+    }
+
+    #[test]
+    fn validates_nonstreaming_tool_batches_before_execution() {
+        let call = json!({"id":"a","type":"function","function":{"name":"read_file","arguments":{"path":"main.rs"}}});
+        let response = |calls: Vec<Value>, reason: &str| json!({"choices":[{"finish_reason":reason,"message":{"tool_calls":calls}}]}).to_string();
+        let cancel = AtomicBool::new(false);
+        let valid = response(vec![call.clone()], "tool_calls");
+        let result = read(valid.as_bytes(), false, &cancel, |_,_|{}).unwrap();
+        assert_eq!(result.calls[0]["function"]["arguments"], "{\"path\":\"main.rs\"}");
+        for (calls, reason) in [(vec![call.clone(), call.clone()], "tool_calls"), (vec![call.clone()], "content_filter"), (vec![json!({"id":"bad","type":"function","function":{"name":"read_file","arguments":"[]"}})], "tool_calls")] {
+            assert!(read(response(calls, reason).as_bytes(), false, &cancel, |_,_|{}).is_err());
+        }
     }
 
     #[test]

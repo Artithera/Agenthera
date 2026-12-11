@@ -65,7 +65,7 @@ fn parse(text: &str) -> Result<Verdict, String> {
 // Reuse the loaded model, but never its messages, system prompt, tools or KV state.
 pub fn spawn(
     config: &Config, root: &Path, program: &str, args: &[String],
-    objective: &str, cwd: &Path, local: &Assessment, cancel: &AtomicBool, id: u64, events: mpsc::Sender<Event>,
+    objective: &str, cwd: &Path, local: &Assessment, cancel: &AtomicBool, id: u64, events: mpsc::SyncSender<Event>,
 ) -> Result<ResultData, String> {
     if cancel.load(Ordering::Relaxed) { return Err("Task cancelled.".into()); }
     let payload = json!({

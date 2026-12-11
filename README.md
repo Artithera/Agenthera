@@ -280,6 +280,7 @@ Settings are accessible through six tabs.
 | Maximum output tokens | 2048 |
 | Maximum tool rounds | 24 |
 | Model request timeout | 300 seconds |
+| Command timeout | 300 seconds (configurable, 10 to 3600 seconds) |
 
 These are starting values, not universal recommendations. Reduce GPU layers, context or batch size if a model exceeds available memory. Set GPU layers to 0 for CPU inference. Flash attention requires a compatible runtime and model.
 

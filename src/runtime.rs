@@ -132,7 +132,15 @@ pub fn models(dir: &str) -> Result<Vec<String>, String> {
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten().take(2000) {
             let path = entry.path();
             let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() && depth < 3 { dirs.push((path, depth + 1)); }
+            if kind.is_dir() && depth < 3 {
+                // Bound pending directories as well as visited directories.
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if fs::symlink_metadata(&path).map_or(true, |m| m.file_attributes() & 0x400 != 0) { continue; }
+                }
+                if visited + dirs.len() < 256 { dirs.push((path, depth + 1)); }
+            }
             else if kind.is_file() && path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
                 let stored = app.as_ref().and_then(|root| path.strip_prefix(root).ok()).unwrap_or(&path);
                 results.push(stored.display().to_string());

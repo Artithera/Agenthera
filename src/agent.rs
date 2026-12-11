@@ -36,6 +36,7 @@ pub struct Config {
     pub max_tokens: u32,
     pub max_rounds: usize,
     pub timeout_secs: u64,
+    pub command_timeout_secs: u64,
     pub instructions: String,
     pub review: review::Settings,
 }
@@ -48,7 +49,7 @@ impl Default for Config {
             workspace: std::env::current_dir().unwrap_or_default().display().to_string(),
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05,
-            max_tokens: 2048, max_rounds: 24, timeout_secs: 300,
+            max_tokens: 2048, max_rounds: 24, timeout_secs: 300, command_timeout_secs: 300,
             instructions: String::new(), review: review::Settings::default(),
         }
     }
@@ -68,6 +69,7 @@ pub enum Event {
     SubagentDelta { id: u64, reasoning: bool, text: String },
     SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64> },
     Tokens(u64),
+    WorkspaceChanged(Option<PathBuf>),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
     Done(Result<String, String>),
 }
@@ -75,7 +77,7 @@ pub enum Event {
 pub fn launch(
     config: Config,
     history: Vec<Value>,
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::SyncSender<Event>,
     cancel: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
@@ -84,7 +86,7 @@ pub fn launch(
     });
 }
 
-fn status(tx: &mpsc::Sender<Event>, s: impl Into<String>) {
+fn status(tx: &mpsc::SyncSender<Event>, s: impl Into<String>) {
     let _ = tx.send(Event::Activity(s.into()));
 }
 
@@ -113,7 +115,7 @@ fn tools() -> Vec<Value> {
     ]
 }
 
-fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &AtomicBool)
+fn run(config: &Config, history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool)
     -> Result<String, String>
 {
     let root = fs::canonicalize(&config.workspace).map_err(|e| format!("Workspace: {e}"))?;
@@ -364,7 +366,7 @@ fn resolve_program(root: &Path, cwd: &Path, program: &str) -> Result<PathBuf, St
     Ok(resolved)
 }
 
-fn approve(tx: &mpsc::Sender<Event>, cancel: &AtomicBool, title: String, detail: String)
+fn approve(tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, title: String, detail: String)
     -> Result<(), String>
 {
     let (reply, rx) = mpsc::channel();
@@ -381,7 +383,7 @@ fn approve(tx: &mpsc::Sender<Event>, cancel: &AtomicBool, title: String, detail:
 }
 
 fn reviewed_approval(
-    decision: Decision, tx: &mpsc::Sender<Event>, cancel: &AtomicBool,
+    decision: Decision, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool,
     title: String, detail: String,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
@@ -399,7 +401,7 @@ fn reviewed_approval(
     }
 }
 
-fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &str, tx: &mpsc::Sender<Event>, cancel: &AtomicBool, activity_id: u64)
+fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &str, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, activity_id: u64)
     -> Result<String, String>
 {
     check_cancel(cancel)?;
@@ -409,7 +411,9 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let path = existing(root, argument(args, "path")?)?;
             if review_settings.enabled { status(tx, "Auto Review approved directory listing: workspace path validated"); }
             let mut entries = Vec::new();
-            for item in fs::read_dir(path).map_err(|e| e.to_string())?.take(250) {
+            let mut truncated = false;
+            for (index, item) in fs::read_dir(path).map_err(|e| e.to_string())?.take(251).enumerate() {
+                if index == 250 { truncated = true; break; }
                 let item = item.map_err(|e| e.to_string())?;
                 let kind = item.file_type().map_err(|e| e.to_string())?;
                 check_cancel(cancel)?;
@@ -419,6 +423,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 entries.push(entry);
             }
             entries.sort();
+            if truncated { entries.push("[Directory listing truncated after 250 entries]".into()); }
             Ok(entries.join("\n"))
         }
         "read_file" => {
@@ -434,9 +439,14 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 else { String::from_utf8(buf).map_err(|_| "File is not UTF-8 text.")? };
             if truncated { text.push_str("\n[Output truncated]"); }
             // Publish the validated text without splitting UTF-8 code points.
-            for line in text.split_inclusive('\n') {
+            let mut start = 0;
+            while start < text.len() {
                 check_cancel(cancel)?;
-                let _ = tx.send(Event::ToolOutput { id: activity_id, text: line.to_owned() });
+                let mut end = (start + 4096).min(text.len());
+                while !text.is_char_boundary(end) { end -= 1; }
+                tx.send(Event::ToolOutput { id: activity_id, text: text[start..end].to_owned() })
+                    .map_err(|_| "UI closed.")?;
+                start = end;
             }
             Ok(text)
         }
@@ -460,9 +470,8 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             check_cancel(cancel)?;
             let checked_target = writable(root, path)?;
             if checked_target != target { return Err("File target changed after review.".into()); }
-            let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true)
-                .open(&target).map_err(|e| e.to_string())?;
-            file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+            write_atomic(&target, content.as_bytes())?;
+            let _ = tx.send(Event::WorkspaceChanged(Some(target)));
             Ok(format!("Wrote {} bytes to {path}", content.len()))
         }
         "run_command" => {
@@ -531,13 +540,41 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 || resolved.canonicalize().ok().as_deref() != Some(identity.as_path()) {
                 return Err("Command directory or executable changed after review; submit a new command.".into());
             }
-            command(&cwd, &resolved, &args, cancel, tx, activity_id)
+            let outcome = command(&cwd, &resolved, &args, config.command_timeout_secs, cancel, tx, activity_id);
+            let _ = tx.send(Event::WorkspaceChanged(None));
+            outcome
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
 
-fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::Sender<Event>, id: u64, label: &'static str) -> mpsc::Receiver<String> {
+// Stage a complete replacement in the same directory. A failed write must not
+// truncate the existing source file; replacing also avoids modifying hard links.
+fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().ok_or("Missing target parent")?;
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let temp = parent.join(format!(".agenthera-write-{suffix}.tmp"));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        match fs::symlink_metadata(target) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => file.set_permissions(metadata.permissions())?,
+            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target is no longer a regular file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e),
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, target)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temp); }
+    result.map_err(|e| format!("Atomic file replacement failed: {e}"))
+}
+
+fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncSender<Event>, id: u64, label: &'static str) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut result = Vec::new();
@@ -588,7 +625,7 @@ fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::Sender<Event>, i
     rx
 }
 
-fn command(root: &Path, program: &Path, args: &[String], cancel: &AtomicBool, tx: &mpsc::Sender<Event>, id: u64)
+fn command(root: &Path, program: &Path, args: &[String], timeout_secs: u64, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64)
     -> Result<String, String>
 {
     let mut cmd = Command::new(program);
@@ -604,12 +641,18 @@ fn command(root: &Path, program: &Path, args: &[String], cancel: &AtomicBool, tx
     let stderr = capture(child.stderr.take().ok_or("Missing stderr.")?, tx.clone(), id, "stderr");
     let start = Instant::now();
     let exit = loop {
-        if cancel.load(Ordering::Relaxed) || start.elapsed() >= Duration::from_secs(90) {
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if cancelled || start.elapsed() >= Duration::from_secs(timeout_secs.clamp(10, 3600)) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Command cancelled or timed out. Child process stopped; descendants may survive.".into());
+            return Err(if cancelled { "Command cancelled; child stopped. Descendants may survive.".into() }
+                else { format!("Command timed out after {} seconds; child stopped. Descendants may survive.", timeout_secs.clamp(10, 3600)) });
         }
-        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? { break exit; }
+        match child.try_wait() {
+            Ok(Some(exit)) => break exit,
+            Ok(None) => {},
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
+        }
         thread::sleep(Duration::from_millis(50));
     };
     Ok(format!("Exit: {exit}\nWorking directory: {}\nExecutable: {}\nstdout:\n{}\nstderr:\n{}",
@@ -621,6 +664,20 @@ fn command(root: &Path, program: &Path, args: &[String], cancel: &AtomicBool, tx
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_write_creates_and_replaces_source() {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("agenthera-write-test-{nonce:?}"));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("source.rs");
+        write_atomic(&target, b"old").unwrap();
+        write_atomic(&target, b"new content").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new content");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rejects_escaping_paths() {

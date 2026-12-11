@@ -105,7 +105,8 @@ fn installed_program_in(root: &Path, program: &str, dirs: impl IntoIterator<Item
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if path.metadata().ok()?.permissions().mode() & 0o111 == 0 { continue; }
+            let Ok(metadata) = path.metadata() else { continue; };
+            if metadata.permissions().mode() & 0o111 == 0 { continue; }
         }
         // Rustup proxies, BusyBox and other multicall tools dispatch by the
         // original executable name. Validate the canonical target but invoke

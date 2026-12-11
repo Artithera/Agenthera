@@ -14,7 +14,7 @@ struct Entry { path: PathBuf, name: String, directory: bool, link: bool }
 pub struct WorkspaceTree {
     root: Option<PathBuf>,
     error: Option<String>,
-    children: HashMap<PathBuf, Result<Vec<Entry>, String>>,
+    children: HashMap<PathBuf, Result<Arc<Vec<Entry>>, String>>,
     expand: HashSet<PathBuf>,
     watcher: Option<RecommendedWatcher>,
     changes: Option<mpsc::Receiver<notify::Result<notify::Event>>>,
@@ -22,7 +22,7 @@ pub struct WorkspaceTree {
     watch_error: Option<String>,
 }
 
-fn entries(path: &Path) -> Result<Vec<Entry>, String> {
+fn entries(path: &Path) -> Result<Arc<Vec<Entry>>, String> {
     let mut result = Vec::new();
     for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -36,8 +36,8 @@ fn entries(path: &Path) -> Result<Vec<Entry>, String> {
         result.push(Entry { path: entry.path(), name: entry.file_name().to_string_lossy().into_owned(),
             directory: ty.is_dir() && !link, link });
     }
-    result.sort_by(|a,b| b.directory.cmp(&a.directory).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
-    Ok(result)
+    result.sort_by_cached_key(|entry| (!entry.directory, entry.name.to_lowercase(), entry.name.clone()));
+    Ok(Arc::new(result))
 }
 
 impl WorkspaceTree {
@@ -91,9 +91,19 @@ impl WorkspaceTree {
         }
     }
 
+    pub fn tool_changed(&mut self, path: Option<&Path>) {
+        let Some(root) = self.root.clone() else { return; };
+        if let Some(path) = path.filter(|p| p.starts_with(&root)) {
+            if let Some(parent) = path.parent() { self.children.remove(parent); }
+            self.expand_created(&root, path);
+        } else if self.watcher.is_none() || self.watch_error.is_some() {
+            self.children.clear();
+        }
+    }
+
     pub fn poll(&mut self) {
         let Some(root) = self.root.clone() else { return; };
-        let events: Vec<_> = self.changes.as_ref().map(|rx| rx.try_iter().take(2048).collect()).unwrap_or_default();
+        let events: Vec<_> = self.changes.as_ref().map(|rx| rx.try_iter().take(256).collect()).unwrap_or_default();
         if self.overflow.swap(false, Ordering::Relaxed) { self.children.clear(); }
         for event in events {
             let event = match event {
@@ -135,12 +145,12 @@ impl WorkspaceTree {
             match children {
                 Ok(children) if children.is_empty() => { ui.weak("Empty folder"); }
                 Ok(children) => {
-                    for entry in children {
+                    for entry in children.iter() {
                         if entry.directory {
                             self.directory(ui, root, &entry.path, &entry.name, false);
                         } else {
                             let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
-                            let label = if entry.link { format!("{} [link]", entry.name) } else { entry.name };
+                            let label = if entry.link { format!("{} [link]", entry.name) } else { entry.name.clone() };
                             let response = ui.label(label).on_hover_text(relative.display().to_string());
                             response.context_menu(|ui| {
                                 if ui.button("Copy relative path").clicked() {

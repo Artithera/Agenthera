@@ -294,7 +294,7 @@ impl Agenthera {
         self.status = "Contacting model".into();
         self.started = Some(Instant::now());
         self.cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1024);
         self.rx = Some(rx);
         self.live_answer = None;
         self.live_reasoning = None;
@@ -302,6 +302,7 @@ impl Agenthera {
     }
 
     fn stop(&mut self) {
+        if !self.busy() { return; }
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(approval) = self.approval.take() { let _ = approval.reply.send(false); }
         self.status = "Stopping".into();
@@ -330,11 +331,12 @@ impl Agenthera {
         }
         chat.interrupt_pending_activities();
         self.live_reasoning = None;
-        self.refresh_files();
     }
 
     fn drain(&mut self) {
-        loop {
+        let started = Instant::now();
+        for _ in 0..512 {
+            if started.elapsed() >= Duration::from_millis(8) { break; }
             let event = match self.rx.as_ref().map(|r| r.try_recv()) {
                 Some(Ok(e)) => e,
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
@@ -343,7 +345,12 @@ impl Agenthera {
                 _ => break,
             };
             match event {
-                Event::Activity(s) => { self.status = s.clone(); self.activities.push(s); }
+                Event::Activity(s) => {
+                    if !self.cancel.load(Ordering::Relaxed) { self.status = s.clone(); }
+                    self.activities.push(s);
+                    if self.activities.len() > 2048 { self.activities.drain(..1024); }
+                }
+                Event::WorkspaceChanged(path) => self.files.tool_changed(path.as_deref()),
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
                 Event::RoundStarted => {
                     self.live_answer = None;
@@ -403,9 +410,8 @@ impl Agenthera {
                         tool.output = Some(detail);
                         tool.success = success;
                         tool.draft = false;
-                        if success { tool.live_output.clear(); }
+                        if success { tool.live_output = String::new(); }
                     }
-                    self.refresh_files();
                 }
                 Event::Approval { title, detail, reply } => {
                     if self.cancel.load(Ordering::Relaxed) { let _ = reply.send(false); }
@@ -949,6 +955,8 @@ impl Agenthera {
                                 ui.horizontal(|ui| {
                                     ui.label("Request timeout (seconds)");
                                     ui.add(egui::DragValue::new(&mut self.config.timeout_secs).range(30..=3600));
+                                    ui.label("Command timeout (seconds)");
+                                    ui.add(egui::DragValue::new(&mut self.config.command_timeout_secs).range(10..=3600));
                                 });
                                 ui.label("Additional system instructions");
                                 ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
@@ -1184,6 +1192,7 @@ fn highlighted_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<
                 });
                 ui.add(egui::Label::new(job).wrap());
             } else {
+                let mut job = egui::text::LayoutJob::default();
                 for line in text.split_inclusive('\n') {
                     let lower = line.trim_start().to_ascii_lowercase();
                     let color = if lower.starts_with("error") || lower.starts_with("fatal") || lower.starts_with("failed") { RED }
@@ -1191,8 +1200,9 @@ fn highlighted_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<
                         else if lower.starts_with("finished") || lower.starts_with("success") || lower.starts_with("exit: exit code: 0") || lower.starts_with("exit: exit status: 0") { GREEN }
                         else if lower.starts_with("compiling") || lower.starts_with("running") || lower.starts_with("checking") { PURPLE }
                         else { TEXT };
-                    ui.add(egui::Label::new(RichText::new(line.trim_end_matches('\n')).monospace().size(13.0).color(color)).wrap());
+                    job.append(line, 0.0, egui::text::TextFormat { font_id: FontId::monospace(13.0), color, ..Default::default() });
                 }
+                ui.add(egui::Label::new(job).wrap());
             }
         });
     });
@@ -1203,8 +1213,8 @@ impl eframe::App for Agenthera {
         self.drain();
         self.runtime.poll();
         self.files.poll();
-        ctx.request_repaint_after(Duration::from_millis(250));
-        if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(if self.busy() { 33 } else { 100 })); }
+        let interval = if self.busy() { 33 } else if self.runtime.active() && self.runtime.connection.is_none() { 100 } else { 250 };
+        ctx.request_repaint_after(Duration::from_millis(interval));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1216,7 +1226,6 @@ impl eframe::App for Agenthera {
         if self.settings { self.settings(&ctx); }
         self.approval(&ctx);
         self.conversation_dialogs(&ctx);
-        if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(if self.busy() { 33 } else { 100 })); }
     }
 }
 
