@@ -1616,9 +1616,9 @@ fn render_edit_preview(ui: &mut egui::Ui, preview: &EditPreview, patch: bool) {
                 let state = if complete { "" } else { " · Streaming" };
                 ui.label(RichText::new(format!("{sign} {} lines · {label}{state}", source_line_count(text))).color(color));
                 if !text.is_empty() {
-                    // Wrap long source rows inside the card rather than letting
-                    // nested horizontal scroll areas compete with the activity.
-                    render_output(ui, id, text, Some(preview.path.as_deref().unwrap_or("")), true, true);
+                    // Keep one visual row per source line, including while
+                    // replacement text is streaming. Long rows scroll sideways.
+                    file_output(ui, id, text, preview.path.as_deref());
                 } else if !complete {
                     muted(ui, "Waiting for source text…");
                 } else if added { muted(ui, "Empty replacement (deletion)"); }
@@ -1930,14 +1930,14 @@ fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
 }
 
 fn highlighted_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>) {
-    render_output(ui, id, text, language, false, false);
+    render_output(ui, id, text, language, false);
 }
 
 fn file_output(ui: &mut egui::Ui, id: &str, text: &str, path: Option<&str>) {
-    render_output(ui, id, text, Some(path.unwrap_or("")), true, false);
+    render_output(ui, id, text, Some(path.unwrap_or("")), true);
 }
 
-fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>, numbered: bool, wrap_source: bool) {
+fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>, numbered: bool) {
     ui.push_id(id, |ui| {
         Frame::default().fill(TEXT_BLOCK).corner_radius(5).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1960,7 +1960,7 @@ fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>
                     data.insert_temp(key, (text.to_owned(), language.to_owned(), job.clone()));
                     job
                 });
-                if numbered && !wrap_source {
+                if numbered {
                     // Keep source rows aligned with line numbers; long lines scroll horizontally.
                     egui::ScrollArea::horizontal().id_salt("source_horizontal").auto_shrink([false, true]).show(ui, |ui| {
                         ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
@@ -2292,6 +2292,19 @@ mod activity_tests {
         assert!(footer.unwrap().contains("next byte offset: 3"));
         let preview = write_preview(r#"{"path":"site.css","content":"a\n\nb"#).unwrap();
         assert_eq!(source_line_count(preview.content.as_deref().unwrap()), 3);
+    }
+
+    #[test]
+    fn anchored_edit_preview_counts_long_source_lines_without_visual_wrapping() {
+        let long = format!("const text = \"{}\";", "a".repeat(1024));
+        let replacement = format!("{long}\n\nreturn text;");
+        let args = json!({"path":"app.js","revision":"revision","edits":[{"start":"12:abcdef12","new_text":replacement}]});
+        let preview = partial_edit_preview(&args.to_string()).unwrap();
+        let source = preview.fragments[0].new.as_deref().unwrap();
+        assert_eq!(source_line_count(source), 3);
+        let job = highlighted_job(source, "app.js", true);
+        assert_eq!(job.text, format!("1 │ {long}\n2 │ \n3 │ return text;"));
+        assert_eq!(job.text.lines().count(), source_line_count(source));
     }
 
     #[test]
