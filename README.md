@@ -2,9 +2,9 @@
 
 # Agenthera
 
-**A local first, native Rust workspace for autonomous software engineering.**
+**A native Rust environment for local AI agents and semantic computing.**
 
-Connect a language model to your project, delegate programming tasks, and inspect its reasoning, file operations, command execution and verification results in one desktop application.
+Connect a language model to your workspace, delegate software engineering tasks, and attach persistent intelligence to files and folders. Agenthera combines interactive agents with a native Semantic Engine that reacts to changes, evaluates objectives and proposes improvements independently of chat.
 
 [![Rust checks](https://github.com/Artithera/Agenthera/actions/workflows/ci.yml/badge.svg)](https://github.com/Artithera/Agenthera/actions/workflows/ci.yml)
 ![Version](https://img.shields.io/badge/version-0.2.0-7255d5)
@@ -12,40 +12,43 @@ Connect a language model to your project, delegate programming tasks, and inspec
 ![Runtime](https://img.shields.io/badge/inference-llama.cpp-30343b)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-7255d5)](LICENSE)
 
-[Getting started](#getting-started) · [Features](#features) · [Auto Review](#auto-review) · [Configuration](#configuration) · [Architecture](#architecture)
+[Getting started](#getting-started) · [Features](#features) · [Semantic Engine](#semantic-engine) · [Auto Review](#auto-review) · [Configuration](#configuration) · [Architecture](#architecture)
 
 </div>
 
 ## Overview
 
-Agenthera combines a native desktop interface, local language model inference and an autonomous programming agent. Rather than simply generating code in a chat, the agent can inspect a workspace, create or modify files, execute commands, examine their results and continue working toward the user's objective.
+Agenthera combines a native desktop interface, local model inference and two complementary ways to work. The interactive agent inspects a workspace, creates and modifies files, executes commands and verifies their results. The Semantic Engine attaches natural language objectives and behavior to the filesystem itself, allowing rules to be invoked manually, triggered by content changes or scheduled at recurring intervals.
 
 The application is designed around local execution, explicit model management, resource efficiency and user control. Managed inference runs through llama.cpp on the same machine, without requiring a hosted AI service or a separate model server to be started manually.
 
-Agenthera is in active development. The current implementation provides the core agent workflow, not a complete IDE or a general operating system sandbox.
+Agenthera is in active development. The current implementation includes interactive agent workflows and an initial persistent semantic computing subsystem. It is not a complete IDE or a general operating system sandbox.
 
 ## Features
 
 | Area | Capabilities |
 | --- | --- |
 | Agentic programming | Workspace inspection, file creation and modification, terminal commands and iterative verification |
+| Semantic computing | Persistent file, folder and workspace rules, inherited behavior, reactive variables, reusable operations and scheduled tasks |
+| Semantic Activity | Separate execution history, live output, task management and reviewable edit proposals |
+| Concurrent tools | Bounded parallel file operations with dependency detection and serialized approvals |
 | Local inference | Managed llama.cpp lifecycle, GGUF library, CPU and GPU configuration, load and unload controls |
 | External inference | OpenAI compatible HTTP endpoint and configurable model ID |
-| Streaming | Incremental assistant responses and model exposed reasoning through server sent events |
+| Streaming | Incremental responses, reasoning, decoded file previews, source highlighting and command output |
 | Auto Review | Independent LLM subagent, local risk assessment, configurable automatic approval and manual confirmation |
 | Chat | Responsive centered layout, Markdown messages, live formatted composer, native clipboard |
-| Activities | Expandable tool arguments, command results, review findings and completion status |
+| Activities | Expandable cards with live line counts, numbered source, token counts, streaming speed and tool results |
 | Conversations | Create, rename, pin, duplicate, copy transcript and delete |
 | Observability | Inline activity cards, expandable workspace directory tree, run logs, runtime logs, elapsed time and reported token usage |
 | Configuration | Sampling parameters, model load settings, workspace, additional system instructions and saved preferences |
 
 ### Conversation interface
 
-Agenthera uses a dark native interface with embedded Roboto typography and monochrome emoji font fallbacks. User messages align right, assistant messages align left, and reasoning, tool and subagent activities appear in the center of the conversation. The right sidebar contains Files and Logs only.
+Agenthera uses a dark native interface with embedded Roboto typography and monochrome emoji font fallbacks. User messages align right, assistant messages align left, and reasoning, tool and subagent activities appear in the center of the conversation. The right sidebar contains Files, Logs and Semantic. Semantic Activity is independent of the selected conversation.
 
-New tool activities expand automatically while older tool activities collapse. Reasoning activities follow an independent expansion state, remaining expanded when commands execute. Subagent cards have their own expansion state, separate from tools and reasoning. Older activities can be reopened manually.
+New tool activities expand automatically while older completed tool activities collapse. Concurrent active tool cards remain expanded. Reasoning activities follow an independent expansion state, remaining expanded when commands execute. Subagent cards have their own expansion state, separate from tools and reasoning. Older activities can be reopened manually.
 
-Markdown is rendered in chat messages. The single editable composer applies formatting as text is entered while preserving the original Markdown characters for selection, cursor movement, editing and clipboard operations. Code and terminal output use fixed width fonts.
+Markdown is rendered in chat messages. The single editable composer applies formatting as text is entered while preserving the original Markdown characters for selection, cursor movement, editing and clipboard operations. Code and terminal output use fixed width fonts. File previews display numbered logical source lines and scroll horizontally for long lines. Copying source does not include line numbers. Write previews occupy the full conversation width with a 300 logical pixel content cap and automatically follow streamed text.
 
 ## Getting started
 
@@ -196,7 +199,163 @@ To run an existing compiled binary directly:
 
 Use the actual binary name, and omit .exe on Unix. Do not include the project directory twice or attempt to persist a directory change through cd. Resolution failures report the exact searched path and working directory. Explicit executable paths remain subject to manual approval under the CLI review policy.
 
-Commands use the current user's permissions and are not sandboxed. Tool call names and arguments stream into activity cards as generated, including decoded file write previews. Actual file writes and commands execute only after complete arguments have been assembled, validated and approved. Independent file operations in the same model response run concurrently (four by default, configurable from one to eight under Agent settings). Conflicting paths, directory listings affected by writes, unresolved paths and commands preserve execution order. Manual approval prompts remain serialized; unrelated workers can proceed while approval is pending. The model receives results in original call order before its next request. Single-slot inference still generates tool arguments sequentially. Directory results and command stdout and stderr are published as they arrive, within output limits. Incomplete streamed calls do not execute. Expanded activities use a viewport responsive scroll area up to 1200 logical pixels tall (110% of viewport height, clamped to 480–1200 pixels) and follow incoming text. Activity headers show cumulative output tokens and average streaming tokens per second, measured from the first to last received fragment. A ~ prefix indicates an estimate (four UTF-8 bytes per token), and tool output is labeled text. Review cards use exact completion usage when reported by the server. Markdown code fences and streamed source previews use syntax highlighting. File read and write cards show logical line counts and numbered source previews; syntax selection uses file names and extensions, with CSS fallback support and partial-line highlighting. Terminal status lines are color coded. If the output token limit interrupts a generation, incomplete calls are discarded and the agent retries the unfinished step up to three times with a larger bounded output budget. Inference settings offer Unlimited (-1), which removes the agent's per-generation token cap (managed llama.cpp receives -1; external providers receive no max_tokens field). Server and model context limits, request timeouts, stream size limits, and independent CLI review budgets still apply.
+Commands use the current user's permissions and are not sandboxed.
+
+### Concurrent tool execution
+
+Independent file operations from the same model response execute concurrently, using four workers by default and a configurable limit of one to eight. Conflicting file paths, directory listings affected by writes, unresolved paths and commands act as ordering barriers. Manual approval prompts are serialized while unrelated authorized workers can continue. Results are returned to the model in original call order.
+
+The managed inference runtime still generates arguments sequentially using a shared inference slot. Parallel file execution does not allocate additional model copies.
+
+### Streaming and file reliability
+
+Tool names and arguments stream into activity cards as they are generated. Actual writes and commands execute only after complete arguments are assembled, validated and approved. Reads, directory results and command output stream within their respective limits.
+
+| Limit | Value |
+| --- | ---: |
+| Direct file write | 512 KiB per file |
+| Direct file read preview | 64 KiB |
+| Command capture | 32 KiB per output stream |
+| Model response | 32 MiB |
+| Tool calls per model request | 16 |
+| Write activity content height | 300 logical pixels |
+| Other activity content height | 480 to 1200 logical pixels, depending on viewport |
+
+File writes use a temporary file in the destination directory and atomic replacement. Missing parent directories are created after approval. Transient Windows sharing violations receive up to five retries without deleting the original file. Interrupted or invalid tool generations retain their decoded preview and may retry up to three times. Incomplete calls are never executed.
+
+File read and write cards display logical source line counts, individual line numbers and syntax highlighting based on filenames and extensions, including a CSS fallback. Partial source lines are highlighted during generation. Activity headers show estimated output tokens and average streaming speed; the ~ prefix denotes an estimate, while tool output is labeled text. Review cards use exact completion token usage when supplied by the model server.
+
+Inference settings offer **Unlimited (-1)** to remove the agent's output token cap. Managed llama.cpp receives -1; external providers receive no max_tokens field. Output limits imposed by the model or server, context capacity, request timeouts and independent CLI review budgets still apply.
+
+## Semantic Engine
+
+The Semantic Engine makes intelligence a persistent property of the workspace rather than something accessed exclusively through conversation. A rule associates a file, folder or workspace with a natural language objective, reusable operation, persistent behavior and execution trigger.
+
+### Getting started with semantic rules
+
+1. Load or configure a model and select a workspace.
+2. Right click a file, folder or workspace root in the Files explorer and choose **Semantic rules…**.
+3. Choose an operation and describe the objective and behavior.
+4. Select a trigger and optional additional context paths or variable dependencies.
+5. Save the rule. Open the Semantic tab and select **Run** to test it.
+6. Review results and enable automatic triggers when ready.
+
+Rules persist across application launches. Automatic triggers are paused by default on startup and whenever rules change. Enable them explicitly after reviewing the configuration.
+
+### Semantic operations
+
+| Operation | Purpose |
+| --- | --- |
+| Understand | Explain responsibilities, relationships and behavior |
+| Improve | Identify improvements and propose focused changes |
+| Optimize | Investigate performance and resource costs |
+| Simplify | Reduce complexity while preserving behavior |
+| Investigate | Trace causes, compare hypotheses and report evidence |
+| Validate | Check source evidence against an objective |
+| Transform | Propose the requested change without unrelated edits |
+
+Operations reuse the existing agent, streaming decoder, model settings and scoped file tools. They provide different reasoning objectives rather than separate model implementations.
+
+### Rules, inheritance and triggers
+
+Enabled ancestor folder rules contribute their persistent behavior to descendant rules when inheritance is enabled. Ancestor behaviors are ordered from the workspace root toward the selected scope. The selected rule retains its own objective, operation and permissions.
+
+| Trigger | Behavior |
+| --- | --- |
+| Manual | Run only when explicitly requested |
+| On change | Reevaluate after relevant file content or variable values change |
+| Interval | Execute at a configured recurring interval |
+| Change or interval | Combine both automatic trigger types |
+
+The scheduler uses filesystem notifications, periodic checks and BLAKE3 content fingerprints. The initial change scan establishes a baseline. Unchanged fingerprints do not enqueue duplicate change tasks, and a rule cannot have multiple unresolved jobs simultaneously. Variable dependency cycles are rejected. Automatic edits cannot recursively trigger an uncontrolled rewrite chain because changes require explicit approval and the scheduler consumes its own approved modifications.
+
+### Portable TOML configuration
+
+Rules are stored inside the selected workspace, not in global application preferences:
+
+~~~text
+workspace/
+├── .agenthera/
+│   ├── semantic.toml
+│   ├── semantic-state.json
+│   └── semantic.lock
+└── src/
+~~~
+
+The configuration uses TOML 1.1 compatible serialization through the toml 1.2.3 crate. Example:
+
+~~~toml
+version = 1
+
+[[rules]]
+id = "workspace-behavior"
+scope = "."
+directory = true
+enabled = true
+inherit = true
+operation = "understand"
+objective = "Understand the project architecture."
+behavior = "Preserve existing behavior. Prefer simple, efficient Rust."
+trigger = "manual"
+propose_edits = false
+
+[[rules]]
+id = "architecture-summary"
+scope = "src"
+directory = true
+enabled = true
+inherit = true
+operation = "understand"
+objective = "Summarize module responsibilities and dependencies."
+trigger = "change"
+variable = "architecture"
+propose_edits = false
+
+[[rules]]
+id = "source-validation"
+scope = "src"
+directory = true
+enabled = true
+inherit = true
+operation = "validate"
+objective = "Identify inconsistencies with the current architecture."
+trigger = "change_or_interval"
+interval_seconds = 3600
+uses = ["architecture"]
+propose_edits = false
+~~~
+
+The first rule supplies inherited behavior. The second produces a named semantic variable from source content. The third consumes that variable and can reevaluate when its value or relevant source changes. Paths are relative to the workspace and use forward slashes. Variable names must be unique, and their producers must be read only.
+
+The TOML file is portable and can be committed to version control. The state file contains execution history, variables and potentially complete original and proposed source contents; keep it private and exclude it from version control where appropriate. The lock prevents simultaneous Semantic Engine instances from managing the same workspace state.
+
+### Scoped permissions and transactional changes
+
+Semantic tasks are read only by default. Additional watch paths grant read access, not write access. Hidden, generated, sensitive and redirected paths are excluded. Shell commands and external actions are unavailable to semantic tasks.
+
+Enabling staged edits permits proposals for existing UTF-8 files inside the rule scope. Proposed changes remain in memory during inference and are persisted for review when the task finishes. No source file changes until the user selects **Approve and apply**.
+
+The transaction process checks the original contents, records a persistent write ahead journal, replaces each file atomically and attempts rollback if a failure occurs. Startup recovery restores incomplete transactions where possible without overwriting unrelated external changes. Conflicts are retained for inspection. Multiple file replacements are recoverable but are not a single operating system atomic operation.
+
+### Semantic Activity
+
+The dedicated panel shows rules, reactive variables, queued and running jobs, live model output, estimated tokens per second, reported token usage, elapsed time, context bytes, file read bytes and persistent execution history. Tasks can be run, cancelled, retried, approved or rejected independently of chat.
+
+The scheduler runs on a background worker while Agenthera is open. It shares the inference slot with chat to avoid duplicate model allocations. Independent scoped file operations still use the existing concurrent tool scheduler.
+
+| Semantic resource | Limit |
+| --- | ---: |
+| Rules per workspace | 128 |
+| Files per context scan | 512 |
+| Total content hashing per scan | 16 MiB |
+| Initial retrieved context | 24,000 bytes, with per file excerpts |
+| Individual semantic source file | 64 KiB |
+| Files per edit proposal | 16 |
+| Retained jobs | 128, subject to unresolved jobs |
+| Persistent state | 64 MiB |
+| Interval | 60 to 31,536,000 seconds |
+
+The initial Semantic Engine does not provide a background system service, simultaneous model inference, direct creation or deletion of files in proposals, command execution, or operating system CPU, GPU and RAM telemetry. Interrupted inference can be retried explicitly rather than automatically replayed.
 
 ## Auto Review
 
@@ -258,7 +417,7 @@ Settings are accessible through six tabs.
 | --- | --- |
 | Models | Provider, runtime executable, model directory, GGUF selection, context, GPU layers, CPU threads, batch and flash attention |
 | Inference | Temperature, top P, top K, min P, repetition penalty and output token limit |
-| Agent | Round limit, request timeout, additional system instructions and approval settings |
+| Agent | Round limit, parallel file workers, request and command timeouts, additional instructions and approval settings |
 | Workspace | Project directory and workspace refresh |
 | Runtime logs | Managed llama.cpp process status and diagnostic output |
 | About | Copyright, origin attribution, license and additional terms |
@@ -320,6 +479,10 @@ flowchart LR
     P --> T[Workspace and CLI tools]
     R --> P
     T -->|Execution results| A
+    UI <-->|Rules and activity| S[Semantic scheduler]
+    S <-->|Persistent rules and jobs| D[TOML and JSON state]
+    S -->|Scoped agent jobs| A
+    S -->|Approved proposals| X[Transaction and recovery]
     UI --> M[Runtime manager]
     M -->|Starts and stops| L
 ~~~
@@ -336,7 +499,8 @@ Managed llama.cpp binds to loopback on a dynamically allocated port, uses a gene
 | src/ui.rs | Conversation interface, settings, activity timeline and dialogs |
 | src/composer.rs | Source preserving live Markdown formatting |
 | src/workspace_tree.rs | Lazy expandable workspace directory explorer |
-| src/agent.rs | Agent loop, tools, approval handling and command execution |
+| src/agent.rs | Agent loop, dependency aware tool execution, approvals and command execution |
+| src/semantic.rs | Persistent rules, context hashing, scheduling, variables, scoped proposals and transaction recovery |
 | src/stream.rs | Incremental response decoding and tool call assembly |
 | src/runtime.rs | GGUF discovery, preferences and managed inference process |
 | src/review.rs | Deterministic permission and CLI risk policy |
@@ -350,7 +514,10 @@ Managed llama.cpp binds to loopback on a dynamically allocated port, uses a gene
 | Desktop rendering | eframe / egui with Glow |
 | Inference | llama.cpp |
 | HTTP | ureq |
-| Serialization | serde and serde_json |
+| Serialization | serde, serde_json and toml 1.2.3 |
+| Content fingerprints | BLAKE3 |
+| Workspace state locking | fs2 |
+| Source syntax highlighting | syntect |
 | Markdown | egui_commonmark and pulldown-cmark |
 | Runtime authentication randomness | getrandom |
 | Concurrency | Standard library threads, channels and atomic cancellation |
@@ -373,7 +540,7 @@ cargo test
 cargo check
 ~~~
 
-The [Rust checks workflow](https://github.com/Artithera/Agenthera/actions/workflows/ci.yml) runs these checks on Windows and Linux with an updated stable Rust toolchain. Tests cover workspace path validation, tool schemas, runtime paths, streamed tool assembly, reasoning separation, activity expansion, Markdown formatting and review policy behavior.
+The [Rust checks workflow](https://github.com/Artithera/Agenthera/actions/workflows/ci.yml) runs these checks on Windows and Linux with an updated stable Rust toolchain. Regression tests cover workspace path validation, automatic parent directory creation, concurrent tool ordering, streamed tool assembly, reasoning separation, activity expansion, source line counts, CSS highlighting, Markdown formatting, review policy, semantic inheritance, TOML serialization, variable cycle rejection and transaction recovery. Refer to the workflow for actual build and test results.
 
 ### Runtime maintenance
 
@@ -395,7 +562,8 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 
 ## Current limitations
 
-- Conversations are not yet persisted between application launches.
+- Conversations are not yet persisted between application launches; semantic rules and execution history are persistent.
+- Semantic automatic triggers run only while the application is open and explicitly enabled. Chat and semantic jobs share one model inference slot.
 - The workspace tree loads folders on expansion and refreshes from native filesystem notifications, tool completion and manual refresh. Newly created directories and parent folders of new files expand automatically, except generated build and dependency cache paths. Directory links are not followed. Some filesystems may not support reliable notifications.
 - Direct file operations support UTF-8 text with bounded file sizes and output. Write approvals show complete proposed contents rather than a diff.
 - Reasoning is displayed only when the inference provider exposes it in response fields or explicit think tags.
@@ -415,6 +583,9 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 | Runtime fails to load | Inspect Runtime logs and verify the executable, dependent libraries, model compatibility and available memory. |
 | GPU memory exhausted | Reduce GPU layers, context tokens or batch size; use CPU inference if necessary. |
 | Tool calls do not work | Choose a model and runtime that support native OpenAI style tool calling. |
+| Long file generation fails | Inspect the activity error, increase request timeout or context if appropriate, and request smaller independent files. Incomplete tool arguments are not written. |
+| Semantic rule does not run | Check model readiness, rule enablement, trigger enablement, scope limits and existing unresolved jobs. |
+| Semantic proposal conflicts | Inspect the original and current source; reject or rerun the rule rather than overwriting external changes. |
 | Auto Review requests approval | Inspect the risk findings and reviewer justification; confirm that the relevant permission is enabled. |
 | Build fails | Update stable Rust, check the compiler error and inspect the CI workflow. |
 | Runtime installer cannot find a binary | Use ResolveOnly or specify an upstream build tag with Release. |
@@ -443,19 +614,8 @@ Consult each dependency and model's license before redistribution.
 
 <div align="center">
 
-**Local inference. Autonomous execution. User control.**
+**Local inference. Persistent intelligence. User control.**
 
 [Agenthera on GitHub](https://github.com/Artithera/Agenthera)
 
 </div>
-
-
-## Semantic Engine
-
-Right click a file, folder or workspace root in Files and choose **Semantic rules**. Set an operation, objective, inherited behavior, trigger and optional read-only dependencies. The Semantic tab shows independent jobs, streaming output, approximate generation speed, token usage, context and read byte counts, variables and durable execution history. Rules are stored in `.agenthera/semantic.toml`; job history and pending edit contents are stored locally in `.agenthera/semantic-state.json` (exclude this file from version control if source contents are private). A workspace lock prevents two Semantic Engine instances from writing the same state.
-
-Manual, content change, interval and combined triggers are supported. Automatic triggers require explicit enablement every application session and after editing or externally changing TOML. The scheduler uses filesystem notifications with periodic hash checks and bounded BLAKE3 fingerprints. Variables are read-only operation results with named dependencies; cyclic dependencies are rejected. Ancestor behaviors inherit into descendant rules. Each rule has an explicit file or directory scope; additional context paths are read-only. Context is bounded to 512 files, 16 MiB hashing, and a 24 KiB initial prompt. Chat and Semantic Engine share one inference slot to avoid competing for local model memory; independent file operations still use the existing concurrent tool scheduler.
-
-Semantic runs cannot execute commands, read hidden/sensitive paths or follow redirected paths. Edit-enabled rules stage up to 16 existing UTF-8 files, with a complete before/after review and explicit approval. No autonomous direct mutations occur. Applying a proposal validates original content, persists a write-ahead journal, atomically replaces each file and attempts rollback on failure or interrupted startup without overwriting unrelated changes. Multi-file transactions are recoverable, not OS-level atomic; external processes can still race with filesystem operations. New file creation and deletion are not supported by semantic proposals yet. A cancelled or interrupted inference is not replayed automatically. The scheduler runs while the app is open; the managed model must be available. Resource metrics measure context and file bytes rather than OS CPU/GPU/RAM telemetry.
-
-File activity line counts preserve decoded source even when a generation is rejected; numbered source lines scroll horizontally rather than wrapping. Direct chat writes support up to 512 KiB per file (read previews remain bounded at 64 KiB), with limited retries for malformed or interrupted streamed tool calls and transient Windows sharing violations. Incomplete tool arguments are never executed. Semantic staged proposals retain their separate 64 KiB limit.
