@@ -38,7 +38,7 @@ Agenthera is in active development. The current implementation includes interact
 | Auto Review | Independent LLM subagent, local risk assessment, configurable automatic approval and manual confirmation |
 | Chat | Responsive centered layout, Markdown messages, live formatted composer, native clipboard |
 | Activities | Expandable cards with live line counts, numbered source, token counts, streaming speed and tool results |
-| Conversations | Create, rename, pin, duplicate, copy transcript and delete |
+| Conversations | Persistent local chat history, saved drafts, title search, create, rename, pin, duplicate, copy transcript and delete |
 | Observability | Inline activity cards, expandable workspace directory tree, run logs, runtime logs, elapsed time and reported token usage |
 | Configuration | Sampling parameters, model load settings, workspace, additional system instructions and saved preferences |
 
@@ -466,7 +466,18 @@ Use **Save settings** to retain model paths, sampling parameters, workspace and 
 - Windows: %LOCALAPPDATA%\Agenthera\settings.json
 - Linux: $XDG_CONFIG_HOME/Agenthera/settings.json, or ~/.config/Agenthera/settings.json
 
-The generated managed runtime key is excluded from saved preferences. Conversation history currently remains in memory.
+The generated managed runtime key is excluded from saved preferences.
+
+### Persistent conversation history
+
+Conversations are stored locally in the application's data directory beside settings, under `conversations/`. Each conversation has its own JSON snapshot, with a versioned `index.json` recording order and selection. No model key is stored in conversation history.
+
+- Windows: `%LOCALAPPDATA%\Agenthera\conversations\`
+- Linux: `$XDG_CONFIG_HOME/Agenthera/conversations/` or `~/.config/Agenthera/conversations/`
+
+Agenthera restores messages, reasoning, file and command activities, review verdicts, token and timing metrics, drafts, pins, titles, expansion state and the last selected conversation. The sidebar supports title search and sorts pinned and recently updated conversations. Renaming, pinning, duplicating and deleting conversations update the saved history. Successful writes replace only changed conversation snapshots during autosave; a background worker serializes updates and the index is committed atomically. Streaming checkpoints occur approximately every two seconds, with immediate checkpoints requested for major actions and a final flush on normal exit. A storage lock prevents concurrent writers from different application instances.
+
+After an unexpected exit, unfinished tools and partial responses are marked interrupted rather than automatically replayed. Completed chats can be continued using their saved user and assistant messages. Tool activity records remain available for inspection, but are not automatically replayed into inference context. Invalid or corrupted history is reported instead of overwritten. History contains conversation text and potentially sensitive source code and command output; keep the directory private. Deletion removes the conversation snapshot during normal save, not a guaranteed forensic erase. A crash before the index commit may leave an unreferenced snapshot on disk.
 
 ## Architecture
 
@@ -498,6 +509,7 @@ Managed llama.cpp binds to loopback on a dynamically allocated port, uses a gene
 | --- | --- |
 | src/main.rs | Application entry point and native window |
 | src/ui.rs | Conversation interface, settings, activity timeline and dialogs |
+| src/history.rs | Local conversation snapshots, index, autosave worker and storage locking |
 | src/composer.rs | Source preserving live Markdown formatting |
 | src/workspace_tree.rs | Lazy expandable workspace directory explorer |
 | src/agent.rs | Agent loop, dependency aware tool execution, approvals and command execution |
@@ -563,7 +575,7 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 
 ## Current limitations
 
-- Conversations are not yet persisted between application launches; semantic rules and execution history are persistent.
+- Conversation history is stored locally, with autosave checkpoints. Abrupt termination may lose changes since the last successful checkpoint. Conversations are loaded into memory on startup; there is not yet lazy paging for very large archives.
 - Semantic automatic triggers run only while the application is open and explicitly enabled. Chat and semantic jobs share one model inference slot.
 - The workspace tree loads folders on expansion and refreshes from native filesystem notifications, tool completion and manual refresh. Newly created directories and parent folders of new files expand automatically, except generated build and dependency cache paths. Directory links are not followed. Some filesystems may not support reliable notifications.
 - Direct file operations support UTF-8 text with bounded file sizes and output. Write approvals show complete proposed contents rather than a diff.
@@ -585,6 +597,7 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 | GPU memory exhausted | Reduce GPU layers, context tokens or batch size; use CPU inference if necessary. |
 | Tool calls do not work | Choose a model and runtime that support native OpenAI style tool calling. |
 | Long file generation fails | Inspect the activity error, increase the inactivity timeout for stalled inference or model context if appropriate, and request smaller independent files. Incomplete tool arguments are not written. |
+| Chat history cannot save | Check the application data directory, disk space and whether another Agenthera instance has locked the history. Corrupt history is preserved rather than replaced. |
 | Semantic rule does not run | Check model readiness, rule enablement, trigger enablement, scope limits and existing unresolved jobs. |
 | Semantic proposal conflicts | Inspect the original and current source; reject or rerun the rule rather than overwriting external changes. |
 | Auto Review requests approval | Inspect the risk findings and reviewer justification; confirm that the relevant permission is enabled. |

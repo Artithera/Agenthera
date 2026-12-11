@@ -3,6 +3,9 @@
 
 use crate::agent::{self, Config, Event};
 use crate::runtime::{self, Runtime};
+use crate::history::{self, History};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, Vec2};
 use serde_json::json;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -24,38 +27,61 @@ const RED: Color32 = Color32::from_rgb(244, 118, 128);
 
 // Per-card streaming metrics. OpenAI-compatible streams expose text fragments,
 // not token boundaries; byte-based counts are estimates unless usage is reported.
-#[derive(Clone, Default)]
-struct StreamMeter { bytes: u64, first: Option<Instant>, last: Option<Instant>, exact: Option<u64> }
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct StreamMeter {
+    bytes: u64,
+    #[serde(skip)]
+    first: Option<Instant>,
+    #[serde(skip)]
+    last: Option<Instant>,
+    #[serde(default)]
+    duration: Duration,
+    exact: Option<u64>,
+}
 impl StreamMeter {
     fn add(&mut self, bytes: usize, at: Instant) {
         if bytes == 0 { return; }
         self.bytes = self.bytes.saturating_add(bytes as u64);
         self.first = Some(self.first.map_or(at, |t| t.min(at)));
         self.last = Some(self.last.map_or(at, |t| t.max(at)));
+        self.duration = self.first.zip(self.last).map_or(Duration::ZERO, |(a, b)| b.saturating_duration_since(a));
     }
     fn label(&self, output: bool) -> Option<String> {
         if self.bytes == 0 && self.exact.is_none() { return None; }
-        let seconds = self.first.zip(self.last).map_or(0.0, |(first, last)| last.saturating_duration_since(first).as_secs_f64());
+        let seconds = self.duration.as_secs_f64();
         let tokens = self.exact.unwrap_or_else(|| self.bytes.div_ceil(4));
         let rate = if seconds >= 0.1 { format!("{:.1} tok/s", tokens as f64 / seconds) } else { "— tok/s".into() };
         Some(format!("{}{} tok · {}{}", if self.exact.is_some() { "" } else { "~" }, tokens, rate, if output { " (text)" } else { "" }))
     }
 }
 
-#[derive(Clone)]
-struct Message { role: &'static str, text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool, meter: StreamMeter }
-#[derive(Clone)]
+fn deserialize_role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "user" => Ok("user"), "assistant" => Ok("assistant"), "reasoning" => Ok("reasoning"),
+        "progress" => Ok("progress"), "tool" => Ok("tool"), "subagent" => Ok("subagent"),
+        "error" => Ok("error"), _ => Err(serde::de::Error::custom("Unknown conversation message role")),
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Message {
+    #[serde(deserialize_with = "deserialize_role")]
+    role: &'static str,
+    text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool, meter: StreamMeter,
+}
+#[derive(Clone, Serialize, Deserialize)]
 struct ToolCard { id: u64, title: String, name: String, draft: bool, live_output: String, output: Option<String>, success: bool, review: Option<String>, output_meter: StreamMeter }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SubagentCard {
     id: u64,
     title: String,
+    #[serde(skip, default = "Instant::now")]
     started: Instant,
     reasoning: String,
     response: String,
     result: Option<SubagentResult>,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SubagentResult {
     detail: String,
     success: bool,
@@ -66,9 +92,44 @@ struct SubagentResult {
 impl Message {
     fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None, subagent: None, expanded: false, meter: StreamMeter::default() } }
 }
-#[derive(Clone)]
-struct Session { title: String, messages: Vec<Message>, pinned: bool, custom_title: bool }
+#[derive(Clone, Serialize, Deserialize)]
+struct RunHistory {
+    activities: Vec<String>, elapsed: Duration, tokens: u64, status: String, failed: bool,
+    running: bool, partial_answer: Option<usize>,
+}
+impl Default for RunHistory {
+    fn default() -> Self { Self { activities: Vec::new(), elapsed: Duration::ZERO, tokens: 0,
+        status: "Ready".into(), failed: false, running: false, partial_answer: None } }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Session {
+    pub(crate) id: String,
+    title: String, messages: Vec<Message>, pinned: bool, custom_title: bool,
+    created: u64, updated: u64, draft: String, run: RunHistory,
+}
 impl Session {
+    // Persisted activities have process-local IDs. Never resume or match an
+    // old incomplete call after restart; only its display state is restored.
+    fn recover(&mut self) -> bool {
+        let interrupted = self.run.running || self.messages.iter().any(|m|
+            m.tool.as_ref().is_some_and(|t| t.output.is_none()) ||
+            m.subagent.as_ref().is_some_and(|a| a.result.is_none()));
+        if interrupted {
+            if let Some(index) = self.run.partial_answer.take() {
+                if let Some(message) = self.messages.get_mut(index) {
+                    if message.role == "assistant" { message.role = "progress"; }
+                }
+            }
+            self.interrupt_pending_activities();
+            self.run.running = false;
+            self.run.failed = true;
+            self.run.status = "Interrupted by application exit".into();
+            self.messages.push(Message::new("error", "The previous task was interrupted. Its saved output is available; unfinished operations were not resumed automatically. Inspect the workspace before retrying.".into()));
+        }
+        interrupted
+    }
+
     fn push_activity(&mut self, mut message: Message) {
         for previous in &mut self.messages {
             if previous.role == message.role && !previous.tool.as_ref().is_some_and(|t| t.output.is_none()) {
@@ -80,7 +141,7 @@ impl Session {
     }
 
     fn tool_draft(&mut self, id: u64, name: &str, arguments: &str, at: Instant) {
-        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id)) {
+        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none())) {
             let tool = message.tool.as_mut().unwrap();
             if tool.draft {
                 tool.name.push_str(name);
@@ -105,7 +166,7 @@ impl Session {
                 message.expanded = false;
             }
         }
-        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id)) {
+        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none())) {
             let tool = message.tool.as_mut().unwrap();
             tool.draft = false;
             tool.title = title;
@@ -157,7 +218,7 @@ impl Session {
                 if agent.result.is_none() {
                     agent.result = Some(SubagentResult {
                         detail: "Task ended before the subagent reported a result.".into(),
-                        success: false, elapsed: agent.started.elapsed(), tokens: None, completion_tokens: None,
+                        success: false, elapsed: agent.started.elapsed().max(message.meter.duration), tokens: None, completion_tokens: None,
                     });
                 }
             }
@@ -178,6 +239,12 @@ pub struct Agenthera {
     settings_notice: String,
     sessions: Vec<Session>,
     selected: usize,
+    history: Option<History>,
+    history_dirty: HashSet<String>,
+    history_index_dirty: bool,
+    history_due: Instant,
+    history_notice: String,
+    history_search: String,
     rename: Option<(usize, String)>,
     delete: Option<usize>,
     draft: String,
@@ -199,7 +266,11 @@ pub struct Agenthera {
     failed: bool,
 }
 
-fn session() -> Session { Session { title: "New conversation".into(), messages: Vec::new(), pinned: false, custom_title: false } }
+pub(crate) fn session() -> Session {
+    let now = history::timestamp();
+    Session { id: history::new_id(), title: "New conversation".into(), messages: Vec::new(),
+        pinned: false, custom_title: false, created: now, updated: now, draft: String::new(), run: RunHistory::default() }
+}
 fn panel(color: Color32) -> Frame { Frame::default().fill(color).inner_margin(14) }
 fn card() -> Frame {
     Frame::default().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))
@@ -259,13 +330,30 @@ impl Agenthera {
             Err(e) => (runtime::Preferences::default(), e),
         };
         let inference_gate = Arc::new(AtomicBool::new(false));
+        let (history, mut sessions, selected_id, history_notice) = match History::open() {
+            Ok((store, sessions, selected)) => (Some(store), sessions, selected, String::new()),
+            Err(error) => (None, Vec::new(), None, format!("Chat saving unavailable: {error}. Existing history was not overwritten.")),
+        };
+        let mut history_dirty = HashSet::new();
+        for chat in &mut sessions {
+            if chat.recover() { history_dirty.insert(chat.id.clone()); }
+        }
+        let mut history_index_dirty = false;
+        if sessions.is_empty() {
+            let chat = session();
+            history_dirty.insert(chat.id.clone());
+            sessions.push(chat);
+            history_index_dirty = true;
+        }
+        let selected = selected_id.as_ref().and_then(|id| sessions.iter().position(|s| &s.id == id)).unwrap_or(0);
         let mut app = Self {
             config: prefs.agent,
             runtime_settings: prefs.runtime,
             semantic: crate::semantic::Engine::new(inference_gate.clone()), inference_gate,
             runtime: Runtime::default(),
             models: Vec::new(), settings_tab: 0, settings_notice: notice,
-            sessions: vec![session()], selected: 0, rename: None, delete: None, draft: String::new(),
+            sessions, selected, history, history_dirty, history_index_dirty, history_due: Instant::now(), history_notice, history_search: String::new(),
+            rename: None, delete: None, draft: String::new(),
             markdown: CommonMarkCache::default(), composer: crate::composer::Composer::default(),
             settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None,
             live_answer: None, live_reasoning: None,
@@ -278,18 +366,95 @@ impl Agenthera {
         if let Ok(models) = runtime::models(&app.runtime_settings.model_dir) {
             app.models = models;
         }
+        app.restore_current();
         app.refresh_files();
         app
     }
 
     fn busy(&self) -> bool { self.rx.is_some() }
 
+    fn mark_history(&mut self, index: usize, immediate: bool) {
+        if let Some(chat) = self.sessions.get_mut(index) {
+            chat.updated = history::timestamp();
+            self.history_dirty.insert(chat.id.clone());
+        }
+        if immediate { self.history_due = Instant::now(); }
+    }
+
+    fn capture_current(&mut self) {
+        let running = self.busy();
+        let elapsed = self.started.map(|t| t.elapsed()).unwrap_or(self.elapsed);
+        let chat = &mut self.sessions[self.selected];
+        chat.draft.clone_from(&self.draft);
+        chat.run = RunHistory { activities: self.activities.clone(), elapsed, tokens: self.tokens,
+            status: self.status.clone(), failed: self.failed, running, partial_answer: self.live_answer };
+    }
+
+    fn restore_current(&mut self) {
+        let chat = &self.sessions[self.selected];
+        self.draft.clone_from(&chat.draft);
+        self.activities.clone_from(&chat.run.activities);
+        self.elapsed = chat.run.elapsed;
+        self.tokens = chat.run.tokens;
+        self.status.clone_from(&chat.run.status);
+        self.failed = chat.run.failed;
+        self.started = None;
+        self.live_answer = None;
+        self.live_reasoning = None;
+        self.markdown = CommonMarkCache::default();
+        self.composer = crate::composer::Composer::default();
+    }
+
+    fn history_batch(&mut self, all: bool) -> history::Batch {
+        self.capture_current();
+        history::Batch {
+            ids: self.sessions.iter().map(|s| s.id.clone()).collect(),
+            selected: self.sessions[self.selected].id.clone(),
+            chats: self.sessions.iter().filter(|s| all || self.history_dirty.contains(&s.id)).cloned().collect(),
+        }
+    }
+
+    fn checkpoint_history(&mut self) {
+        let result = self.history.as_mut().and_then(History::poll);
+        if let Some(result) = result {
+            match result {
+                Ok(()) => self.history_notice.clear(),
+                Err(error) => {
+                    self.history_notice = format!("Chat save failed: {error}. Retrying.");
+                    self.history_dirty.extend(self.sessions.iter().map(|s| s.id.clone()));
+                    self.history_index_dirty = true;
+                    self.history_due = Instant::now() + Duration::from_secs(5);
+                }
+            }
+        }
+        if self.history.as_ref().is_none_or(|store| store.busy()) ||
+            (self.history_dirty.is_empty() && !self.history_index_dirty) ||
+            Instant::now() < self.history_due { return; }
+        let batch = self.history_batch(false);
+        if let Some(store) = &mut self.history {
+            match store.submit(batch) {
+                Ok(()) => {
+                    self.history_dirty.clear();
+                    self.history_index_dirty = false;
+                    self.history_due = Instant::now() + Duration::from_secs(2);
+                }
+                Err(error) => {
+                    self.history_notice = format!("Chat save failed: {error}");
+                    self.history_due = Instant::now() + Duration::from_secs(5);
+                }
+            }
+        }
+    }
+
     fn new_session(&mut self) {
         if self.busy() { return; }
+        self.capture_current();
+        self.history_dirty.insert(self.sessions[self.selected].id.clone());
         self.sessions.push(session());
         self.selected = self.sessions.len() - 1;
-        self.draft.clear();
-        self.reset_activity();
+        self.restore_current();
+        self.history_index_dirty = true;
+        self.mark_history(self.selected, true);
     }
 
     fn reset_activity(&mut self) {
@@ -337,6 +502,8 @@ impl Agenthera {
         self.rx = Some(rx);
         self.live_answer = None;
         self.live_reasoning = None;
+        self.mark_history(self.selected, true);
+        self.checkpoint_history();
         agent::launch(config, history, tx, self.cancel.clone());
     }
 
@@ -345,6 +512,7 @@ impl Agenthera {
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(approval) = self.approval.take() { let _ = approval.reply.send(false); }
         self.status = "Stopping".into();
+        self.mark_history(self.selected, true);
     }
 
     fn finish(&mut self, result: Result<String, String>) {
@@ -371,10 +539,12 @@ impl Agenthera {
         }
         chat.interrupt_pending_activities();
         self.live_reasoning = None;
+        self.mark_history(self.selected, true);
     }
 
     fn drain(&mut self) {
         let started = Instant::now();
+        let mut received = false;
         for _ in 0..512 {
             if started.elapsed() >= Duration::from_millis(8) { break; }
             let event = match self.rx.as_ref().map(|r| r.try_recv()) {
@@ -384,6 +554,7 @@ impl Agenthera {
                 }
                 _ => break,
             };
+            received = true;
             match event {
                 Event::Activity(s) => {
                     if !self.cancel.load(Ordering::Relaxed) && self.approval.is_none() { self.status = s.clone(); }
@@ -469,6 +640,7 @@ impl Agenthera {
                 Event::Done(result) => { self.finish(result); break; }
             }
         }
+        if received { self.mark_history(self.selected, false); }
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -513,15 +685,19 @@ impl Agenthera {
                 ui.label(RichText::new(&self.config.workspace).color(MUTED).size(11.0)).on_hover_text(&self.config.workspace);
                 if ui.button("Change workspace").clicked() { self.settings = true; }
                 section(ui, "CONVERSATIONS");
-                egui::ScrollArea::vertical().id_salt("sessions").max_height(220.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.history_search).hint_text("Search conversations…").desired_width(f32::INFINITY));
+                if !self.history_notice.is_empty() { ui.label(RichText::new(&self.history_notice).color(RED).size(11.0)); }
+                egui::ScrollArea::vertical().id_salt("sessions").max_height((ui.ctx().content_rect().height() * 0.46).clamp(180.0, 520.0)).show(ui, |ui| {
                     let mut action = None;
                     let locked = self.busy() || self.rename.is_some() || self.delete.is_some();
                     let mut order: Vec<usize> = (0..self.sessions.len()).rev().collect();
-                    order.sort_by_key(|&i| !self.sessions[i].pinned);
+                    order.sort_by_key(|&i| (!self.sessions[i].pinned, std::cmp::Reverse(self.sessions[i].updated)));
+                    let query = self.history_search.trim().to_lowercase();
                     for i in order {
                         let session = &self.sessions[i];
+                        if !query.is_empty() && !session.title.to_lowercase().contains(&query) { continue; }
                         let title = if session.pinned { format!("★  {}", session.title) } else { session.title.clone() };
-                        ui.push_id(i, |ui| {
+                        ui.push_id(&session.id, |ui| {
                             let response = ui.add_enabled(!locked, egui::Button::new(title)
                                 .selected(i == self.selected).min_size(Vec2::new(ui.available_width(), 29.0)));
                             if response.clicked() { action = Some(ConversationAction::Select(i)); }
@@ -581,21 +757,31 @@ impl Agenthera {
         if self.busy() { return; }
         match action {
             ConversationAction::Select(i) => {
+                if i == self.selected { return; }
+                self.capture_current();
+                self.history_dirty.insert(self.sessions[self.selected].id.clone());
                 self.selected = i;
-                self.draft.clear();
-                self.reset_activity();
+                self.restore_current();
+                self.history_index_dirty = true;
+                self.history_due = Instant::now();
             }
             ConversationAction::Rename(i) => self.rename = Some((i, self.sessions[i].title.clone())),
-            ConversationAction::Pin(i) => self.sessions[i].pinned = !self.sessions[i].pinned,
+            ConversationAction::Pin(i) => { self.sessions[i].pinned = !self.sessions[i].pinned; self.mark_history(i, true); }
             ConversationAction::Duplicate(i) => {
+                self.capture_current();
+                self.history_dirty.insert(self.sessions[self.selected].id.clone());
                 let mut copy = self.sessions[i].clone();
+                copy.id = history::new_id();
+                copy.created = history::timestamp();
+                copy.updated = copy.created;
                 copy.title = format!("{} (copy)", copy.title);
                 copy.pinned = false;
                 copy.custom_title = true;
                 self.sessions.push(copy);
                 self.selected = self.sessions.len() - 1;
-                self.draft.clear();
-                self.reset_activity();
+                self.restore_current();
+                self.history_index_dirty = true;
+                self.mark_history(self.selected, true);
             }
             ConversationAction::Delete(i) => self.delete = Some(i),
         }
@@ -622,6 +808,7 @@ impl Agenthera {
                     if let Some(session) = self.sessions.get_mut(i) {
                         session.title = title.trim().chars().take(100).collect();
                         session.custom_title = true;
+                        self.mark_history(i, true);
                     }
                 }
             }
@@ -642,13 +829,19 @@ impl Agenthera {
                 });
             if cancel || confirm { self.delete = None; }
             if confirm && !self.busy() && i < self.sessions.len() {
-                self.sessions.remove(i);
-                if self.sessions.is_empty() { self.sessions.push(session()); }
+                self.capture_current();
+                let removed = self.sessions.remove(i);
+                self.history_dirty.remove(&removed.id);
+                if self.sessions.is_empty() {
+                    self.sessions.push(session());
+                    self.history_dirty.insert(self.sessions[0].id.clone());
+                }
                 if i == self.selected {
                     self.selected = i.min(self.sessions.len() - 1);
-                    self.draft.clear();
-                    self.reset_activity();
+                    self.restore_current();
                 } else if i < self.selected { self.selected -= 1; }
+                self.history_index_dirty = true;
+                self.history_due = Instant::now();
             }
         }
     }
@@ -724,6 +917,7 @@ impl Agenthera {
                                 .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE)
                                 .layouter(&mut layouter));
                             send_key = input.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+                            if input.changed() { self.mark_history(self.selected, false); }
                         });
                         ui.horizontal(|ui| {
                             muted(ui, if self.config.review.enabled { "Auto Review  •  Ctrl + Enter" } else { "Manual approval  •  Ctrl + Enter" });
@@ -738,7 +932,9 @@ impl Agenthera {
                     });
                 });
             });
-            egui::ScrollArea::vertical().id_salt(("chat", self.selected)).auto_shrink([false, false])
+            let chat_id = self.sessions[self.selected].id.clone();
+            let mut expansion_changed = false;
+            egui::ScrollArea::vertical().id_salt(("chat", &chat_id)).auto_shrink([false, false])
                 .stick_to_bottom(true).show(ui, |ui| {
                 centered(ui, 880.0, |ui| {
                     if self.sessions[self.selected].messages.is_empty() {
@@ -754,11 +950,13 @@ impl Agenthera {
                             "Implement a feature and verify it with tests."] {
                             if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(prompt)).clicked() {
                                 self.draft = prompt.into();
+                                self.mark_history(self.selected, false);
                             }
                         }
                     }
                     let width = ui.available_width();
                     for (i, message) in self.sessions[self.selected].messages.iter_mut().enumerate() {
+                        let expanded = message.expanded;
                         ui.add_space(10.0);
                         ui.push_id(i, |ui| {
                             if message.role == "user" {
@@ -876,6 +1074,7 @@ impl Agenthera {
                                 render_message(ui, &mut self.markdown, &message.text);
                             }
                         });
+                        expansion_changed |= message.expanded != expanded;
                     }
                     if self.busy() {
                         ui.add_space(12.0);
@@ -887,6 +1086,7 @@ impl Agenthera {
                     ui.add_space(12.0);
                 });
             });
+            if expansion_changed { self.mark_history(self.selected, false); }
         });
     }
 
@@ -1456,6 +1656,7 @@ fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>
 impl eframe::App for Agenthera {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
+        self.checkpoint_history();
         self.runtime.poll();
         self.files.poll();
         let mut connection = self.config.clone();
@@ -1483,12 +1684,60 @@ impl eframe::App for Agenthera {
 }
 
 impl Drop for Agenthera {
-    fn drop(&mut self) { self.stop(); }
+    fn drop(&mut self) {
+        self.stop();
+        // Flush the latest state, including any changes made while an earlier
+        // checkpoint was being written. An active run is recovered as interrupted.
+        if let Some(store) = self.history.take() {
+            let batch = self.history_batch(true);
+            if let Err(error) = store.close(batch) { eprintln!("Could not save conversation history on exit: {error}"); }
+        }
+    }
 }
 
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn conversation_history_roundtrip_preserves_content_and_metrics() {
+        let mut chat = session();
+        chat.title = "Persistent project".into(); chat.pinned = true; chat.custom_title = true;
+        chat.draft = "next step".into();
+        chat.messages.push(Message::new("user", "build it".into()));
+        chat.messages.push(Message::new("assistant", "done".into()));
+        let now = Instant::now();
+        chat.tool_draft(42, "write_file", r#"{"path":"a.rs","content":"fn main() {}"}"#, now);
+        chat.tool_draft(42, "", " ", now + Duration::from_secs(1));
+        chat.start_tool(42, "Write a.rs".into(), "a.rs\n\nfn main() {}".into());
+        let tool = chat.active_tool(42).unwrap();
+        tool.review = Some("Approved".into()); tool.output = Some("Wrote file".into()); tool.success = true;
+        let loaded: Session = serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
+        assert_eq!(loaded.id, chat.id);
+        assert_eq!(loaded.draft, "next step");
+        assert!(loaded.pinned && loaded.custom_title);
+        assert_eq!(loaded.messages[0].role, "user");
+        assert_eq!(loaded.messages[2].text, "a.rs\n\nfn main() {}");
+        assert_eq!(loaded.messages[2].meter.label(false), chat.messages[2].meter.label(false));
+        assert_eq!(loaded.messages[2].tool.as_ref().unwrap().output.as_deref(), Some("Wrote file"));
+    }
+
+    #[test]
+    fn interrupted_history_never_reuses_old_tool_ids() {
+        let mut chat = session();
+        chat.run.running = true;
+        chat.messages.push(Message::new("assistant", "partial response".into()));
+        chat.run.partial_answer = Some(0);
+        chat.tool_draft(1, "write_file", "{", Instant::now());
+        assert!(chat.recover());
+        assert_eq!(chat.messages[0].role, "progress");
+        assert!(!chat.run.running);
+        assert!(chat.messages[1].tool.as_ref().unwrap().output.is_some());
+        assert!(!chat.recover());
+        chat.tool_draft(1, "read_file", "{}", Instant::now());
+        assert_eq!(chat.messages.len(), 4);
+        assert_eq!(chat.messages[3].tool.as_ref().unwrap().name, "read_file");
+    }
 
     #[test]
     fn newest_activity_expands_independently_by_type() {

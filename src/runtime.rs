@@ -79,7 +79,7 @@ pub struct Preferences {
     pub runtime: Settings,
 }
 
-fn preferences_path() -> PathBuf {
+pub(crate) fn preferences_path() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
