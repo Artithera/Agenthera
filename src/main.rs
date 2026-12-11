@@ -3,6 +3,7 @@
 mod agent;
 mod runtime;
 mod review;
+mod review_agent;
 mod stream;
 mod ui;
 mod composer;

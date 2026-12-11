@@ -808,7 +808,7 @@ impl Agenthera {
                                 ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
                                 section(ui, "TOOL APPROVAL");
                                 ui.checkbox(&mut self.config.review.enabled, "Auto Review");
-                                muted(ui, "CLI commands are assessed for risk, scope, executable and side effects. High, critical and unknown risks always require approval.");
+                                muted(ui, "Each CLI command is assessed by a separate, tool-free LLM review agent using the loaded model. Automatic approval requires both its verdict and local policy to agree.");
                                 ui.add_enabled_ui(self.config.review.enabled, |ui| {
                                     ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
                                     ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically approve low risk CLI inspection");

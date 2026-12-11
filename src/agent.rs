@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use crate::review::{self, Decision};
-use crate::stream;
+use crate::{stream, review_agent};
 use std::{
     fs,
     io::{Read, Write},
@@ -127,6 +127,8 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
     if !config.instructions.trim().is_empty() {
         messages[0]["content"] = json!(format!("{}\n\nAdditional instructions:\n{}", messages[0]["content"].as_str().unwrap_or(""), config.instructions));
     }
+    let objective = history.iter().rev().find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str()).unwrap_or("").to_owned();
     messages.extend(history);
     let definitions = tools();
 
@@ -178,7 +180,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
             let (title, detail) = tool_description(name, args.as_ref().ok());
             let _ = tx.send(Event::ToolStarted { title, detail });
             status(tx, format!("Running {name}"));
-            let outcome = args.and_then(|a| execute(&root, name, &a, config.review, tx, cancel));
+            let outcome = args.and_then(|a| execute(&root, name, &a, config, &objective, tx, cancel));
             let (result, success) = match outcome {
                 Ok(s) => {
                     let success = name != "run_command" || s.lines().next().is_some_and(|line|
@@ -287,10 +289,11 @@ fn reviewed_approval(
     }
 }
 
-fn execute(root: &Path, name: &str, args: &Value, review_settings: review::Settings, tx: &mpsc::Sender<Event>, cancel: &AtomicBool)
+fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &str, tx: &mpsc::Sender<Event>, cancel: &AtomicBool)
     -> Result<String, String>
 {
     check_cancel(cancel)?;
+    let review_settings = config.review;
     match name {
         "list_files" => {
             let path = existing(root, argument(args, "path")?)?;
@@ -346,15 +349,30 @@ fn execute(root: &Path, name: &str, args: &Value, review_settings: review::Setti
                 .iter().map(|a| a.as_str().map(str::to_owned).ok_or("Arguments must be strings."))
                 .collect::<Result<_, _>>()?;
             let assessment = review::command(review_settings, root, program, &args);
-            let review_detail = format!("Risk: {}\nReason: {}\nDecision: {}{}",
+            let local_detail = format!("Local risk: {}\nLocal finding: {}{}",
                 assessment.risk.label(), assessment.reason,
-                if assessment.auto_approved { "Auto approved" } else { "Manual approval required" },
                 assessment.executable.as_ref().map(|p| format!("\nResolved executable: {p}")).unwrap_or_default());
+            let (auto_approved, agent_detail) = if review_settings.enabled {
+                status(tx, format!("Independent review agent assessing {program}"));
+                let _ = tx.send(Event::ToolReview(format!("{local_detail}\nReview agent: assessing command...")));
+                let result = review_agent::spawn(config, root, program, &args, objective, &assessment, cancel);
+                check_cancel(cancel)?;
+                match result {
+                    Ok(result) => {
+                        if let Some(n) = result.usage { let _ = tx.send(Event::Tokens(n)); }
+                        let verdict = result.verdict;
+                        let allowed = verdict.permits(&assessment);
+                        (allowed, format!("Reviewer risk: {}\nReviewer recommendation: {}\nReviewer reason: {}",
+                            verdict.risk.label(), if verdict.recommends_accept() { "Accept" } else { "Ask" }, verdict.reason))
+                    }
+                    Err(e) => (false, format!("Reviewer unavailable or inconclusive: {e}")),
+                }
+            } else { (false, "Review agent disabled (manual approval mode)".into()) };
+            let review_detail = format!("{local_detail}\n{agent_detail}\nFinal decision: {}",
+                if auto_approved { "Auto approved" } else { "Manual approval required" });
             let _ = tx.send(Event::ToolReview(review_detail.clone()));
-            status(tx, format!("CLI review [{risk}] {program}: {reason} ({decision})",
-                risk = assessment.risk.label(), reason = assessment.reason,
-                decision = if assessment.auto_approved { "Auto approved" } else { "Manual approval" }));
-            if !assessment.auto_approved {
+            status(tx, format!("CLI review {program}: {}", if auto_approved { "Auto approved" } else { "Manual approval required" }));
+            if !auto_approved {
                 approve(tx, cancel, format!("Run {program}"), format!(
                     "{review_detail}\n\nDirectory: {}\nExecutable: {program}\nArguments: {args:?}\n\n\
                     Commands run with your account permissions and are not sandboxed.", root.display()))?;
