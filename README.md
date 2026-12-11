@@ -328,6 +328,7 @@ Managed llama.cpp binds to loopback on a dynamically allocated port, uses a gene
 | Markdown | egui_commonmark and pulldown-cmark |
 | Runtime authentication randomness | getrandom |
 | Concurrency | Standard library threads, channels and atomic cancellation |
+| Filesystem notifications | notify |
 
 No browser based frontend, JavaScript runtime or webview is required.
 
@@ -369,7 +370,7 @@ Use the Release parameter to select an explicit upstream build tag. Previous run
 ## Current limitations
 
 - Conversations are not yet persisted between application launches.
-- The workspace tree loads folders on expansion and refreshes on request or task completion; directory links are not followed.
+- The workspace tree loads folders on expansion and refreshes from native filesystem notifications, tool completion and manual refresh. Newly created directories and parent folders of new files expand automatically, except generated build and dependency cache paths. Directory links are not followed. Some filesystems may not support reliable notifications.
 - Direct file operations support UTF-8 text with bounded file sizes and output. Write approvals show complete proposed contents rather than a diff.
 - Reasoning is displayed only when the inference provider exposes it in response fields or explicit think tags.
 - Providers returning ordinary JSON responses do not stream incrementally.

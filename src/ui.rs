@@ -10,7 +10,8 @@ use std::{path::Path, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::{
 
 const BG: Color32 = Color32::from_rgb(14, 15, 19);
 const SIDE: Color32 = Color32::from_rgb(19, 20, 25);
-const CARD: Color32 = Color32::from_rgb(25, 27, 34);
+const CARD: Color32 = Color32::from_rgb(28, 29, 35);
+const TEXT_BLOCK: Color32 = Color32::from_rgb(37, 38, 44);
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -164,7 +165,8 @@ impl Agenthera {
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = BG;
         style.visuals.window_fill = SIDE;
-        style.visuals.extreme_bg_color = BG;
+        style.visuals.extreme_bg_color = TEXT_BLOCK;
+        style.visuals.faint_bg_color = TEXT_BLOCK;
         style.visuals.override_text_color = Some(TEXT);
         style.visuals.widgets.inactive.bg_fill = CARD;
         style.visuals.widgets.inactive.weak_bg_fill = CARD;
@@ -353,6 +355,7 @@ impl Agenthera {
                         tool.output = Some(detail);
                         tool.success = success;
                     }
+                    self.refresh_files();
                 }
                 Event::Approval { title, detail, reply } => {
                     if self.cancel.load(Ordering::Relaxed) { let _ = reply.send(false); }
@@ -377,7 +380,7 @@ impl Agenthera {
                     if ui.button("Settings").clicked() { self.settings = true; }
                     ui.separator();
                     muted(ui, format!("{} tokens", self.tokens));
-                    ui.label(RichText::new(if self.busy() { "● Active" } else { "● Idle" })
+                    ui.label(RichText::new(if self.busy() { "Active" } else { "Idle" })
                         .color(if self.busy() { GREEN } else { MUTED }).size(12.0));
                     let model_label = if self.config.managed {
                         if self.runtime.connection.is_some() {
@@ -567,7 +570,7 @@ impl Agenthera {
                 card().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if self.busy() { ui.spinner(); }
-                        else { ui.label(RichText::new("●").color(if self.failed { RED } else { GREEN })); }
+                        else { ui.label(RichText::new(if self.failed { "Error" } else { "Ready" }).color(if self.failed { RED } else { GREEN })); }
                         ui.label(RichText::new(&self.status).strong());
                     });
                     ui.add_space(4.0);
@@ -681,10 +684,10 @@ impl Agenthera {
                                                 plain_output(ui, "subagent_task", &message.text);
                                                 if !agent.reasoning.is_empty() {
                                                     muted(ui, "Reasoning");
-                                                    render_message(ui, &mut self.markdown, &agent.reasoning);
+                                                    activity_text(ui, &mut self.markdown, &agent.reasoning);
                                                 }
-                                                if !agent.response.is_empty() {
-                                                    muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Model verdict" });
+                                                if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
+                                                    muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Raw model output" });
                                                     plain_output(ui, "subagent_response", &agent.response);
                                                 }
                                                 if let Some(result) = &agent.result {
@@ -715,7 +718,7 @@ impl Agenthera {
                                         } else {
                                             activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED);
                                             if message.expanded {
-                                                render_message(ui, &mut self.markdown, &message.text);
+                                                activity_text(ui, &mut self.markdown, &message.text);
                                             }
                                         }
                                     });
@@ -987,19 +990,38 @@ fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
 }
 
 fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32) {
-    let arrow = if *expanded { "▾" } else { "▸" };
-    if ui.add_sized([ui.available_width(), 26.0],
-        egui::Button::new(RichText::new(format!("{arrow}  {title}")).color(color))
-            .frame(false)).clicked() {
-        *expanded = !*expanded;
-    }
+    let symbol = if *expanded { "-" } else { "+" };
+    let mut toggle = false;
+    ui.horizontal(|ui| {
+        toggle |= ui.small_button(symbol).clicked();
+        toggle |= ui.add(egui::Button::new(RichText::new(title).color(color).strong()).frame(false).wrap()).clicked();
+    });
+    if toggle { *expanded = !*expanded; }
+    if *expanded { ui.separator(); }
+}
+
+fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
+    Frame::default().fill(TEXT_BLOCK).corner_radius(5).inner_margin(8).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        render_message(ui, cache, text);
+    });
 }
 
 fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
     ui.push_id(id, |ui| {
-        if ui.small_button("Copy").clicked() { ui.ctx().copy_text(text.to_owned()); }
-        egui::ScrollArea::both().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.label(RichText::new(text).monospace().size(12.0));
+        Frame::default().fill(TEXT_BLOCK).corner_radius(5).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                muted(ui, "Text");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Copy").clicked() { ui.ctx().copy_text(text.to_owned()); }
+                });
+            });
+            ui.add_space(3.0);
+            // Wrap long command lines instead of clipping them in a horizontal scroll area.
+            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0)).wrap());
+            });
         });
     });
 }
@@ -1008,6 +1030,8 @@ impl eframe::App for Agenthera {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
         self.runtime.poll();
+        self.files.poll();
+        ctx.request_repaint_after(Duration::from_millis(250));
         if self.busy() || self.runtime.active() { ctx.request_repaint_after(Duration::from_millis(if self.busy() { 33 } else { 100 })); }
     }
 
