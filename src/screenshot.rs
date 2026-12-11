@@ -135,23 +135,52 @@ impl Options {
         if !safe_file(root, file) {
             return Err("Page is no longer a regular workspace file.".into());
         }
-        let browser = browser().ok_or(
-            "Install Microsoft Edge or Chromium in a standard system location to preview HTML.",
-        )?;
+        let browsers = browsers();
+        if browsers.is_empty() {
+            return Err("Install Google Chrome, Microsoft Edge or Chromium to preview HTML.".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(timeout.clamp(5, 45));
+        let mut errors = Vec::new();
+        for (index, browser) in browsers.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) { return Err("Screenshot cancelled.".into()); }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            // Leave time for an alternative browser if the first one hangs.
+            let attempts = (browsers.len() - index).min(3) as u32;
+            let limit = (remaining / attempts).max(Duration::from_secs(3)).min(remaining);
+            match self.capture_with_browser(root, file, browser, cancel, limit) {
+                Ok(capture) => return Ok(capture),
+                Err(error) => {
+                    if cancel.load(Ordering::Relaxed) { return Err("Screenshot cancelled.".into()); }
+                    errors.push(format!("{}: {error}", browser.file_name().unwrap_or_default().to_string_lossy()));
+                }
+            }
+        }
+        Err(format!("Browser did not produce a usable screenshot.\n{}", errors.join("\n")))
+    }
+
+    fn capture_with_browser(
+        &self, root: &Path, file: &Path, browser: &Path,
+        cancel: &AtomicBool, timeout: Duration,
+    ) -> Result<Capture, String> {
         let mut page = Page::new(root, file, self)?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let address = addr.to_string();
         let temp = std::env::temp_dir().join(format!("agenthera-preview-{}", history::new_id()));
         fs::create_dir(&temp).map_err(|e| e.to_string())?;
         let result = (|| {
-            let mut cmd = Command::new(&browser);
+            let log_path = temp.join("browser.log");
+            let log = fs::File::create(&log_path).map_err(|e| format!("Browser diagnostics: {e}"))?;
+            let stdout = log.try_clone().map_err(|e| e.to_string())?;
+            let mut cmd = Command::new(browser);
             cmd.current_dir(&temp)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(log))
                 .args([
-                    "--headless=new",
+                    "--headless",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-extensions",
@@ -160,59 +189,66 @@ impl Options {
                     "--disable-gpu",
                     "--hide-scrollbars",
                     "--force-device-scale-factor=1",
-                    "--virtual-time-budget=1500",
+                    "--virtual-time-budget=2500",
                     "--proxy-server=http://127.0.0.1:1",
                 ])
-                .arg(format!(
-                    "--proxy-bypass-list=<-loopback>;127.0.0.1:{}",
-                    addr.port()
-                ))
-                .arg(format!(
-                    "--user-data-dir={}",
-                    temp.join("profile").display()
-                ))
+                .arg(format!("--proxy-bypass-list=<-loopback>;127.0.0.1:{}", addr.port()))
+                .arg(format!("--user-data-dir={}", temp.join("profile").display()))
                 .arg(format!("--window-size={},{}", self.width, self.height))
-                .arg(format!(
-                    "--screenshot={}",
-                    temp.join("capture.png").display()
-                ))
+                // Relative output avoids browser-specific Windows path parsing
+                // and quoting problems. The working directory is private.
+                .arg("--screenshot=capture.png")
                 .arg(format!("http://{addr}/?{}", page.token));
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x08000000);
             }
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("Browser failed to launch: {e}"))?;
+            let mut child = cmd.spawn().map_err(|e| format!("Browser failed to launch: {e}"))?;
             let start = Instant::now();
-            loop {
-                if cancel.load(Ordering::Relaxed)
-                    || start.elapsed() >= Duration::from_secs(timeout.clamp(5, 45))
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Screenshot cancelled or timed out.".into());
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) if status.success() => break,
-                    Ok(Some(status)) => return Err(format!("Browser exited with {status}.")),
-                    Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(e.to_string());
+            let png_path = temp.join("capture.png");
+            let mut exit = None;
+            let outcome = loop {
+                if cancel.load(Ordering::Relaxed) { break Err("Screenshot cancelled.".into()); }
+                if start.elapsed() >= timeout { break Err("Screenshot timed out.".into()); }
+                if exit.is_none() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => exit = Some((status, Instant::now())),
+                        Ok(None) => {}
+                        Err(e) => break Err(format!("Browser process: {e}")),
                     }
-                    Ok(None) => {}
+                }
+                if let Some((status, when)) = &exit {
+                    if !status.success() { break Err(format!("Browser exited with {status}.")); }
+                    // Chromium launchers can return before their rendering
+                    // process finishes writing the file. Keep serving assets.
+                    if png_path.is_file() && page.metrics.is_some() {
+                        if let Ok(png) = bounded_read(&png_path, 36 * 1024 * 1024) {
+                            if let Ok(capture) = self.finish(&png, &page) { break Ok(capture); }
+                        }
+                    }
+                    if when.elapsed() >= Duration::from_secs(3) {
+                        let detail = if png_path.is_file() {
+                            bounded_read(&png_path, 36 * 1024 * 1024)
+                                .and_then(|png| self.finish(&png, &page)).err()
+                                .unwrap_or_else(|| "Capture could not be completed.".into())
+                        } else {
+                            "Browser exited successfully without writing capture.png. Browser policy or headless startup may have blocked capture.".into()
+                        };
+                        break Err(detail);
+                    }
                 }
                 if let Ok((socket, _)) = listener.accept() {
-                    let _ = page.serve(socket, &addr.to_string());
+                    let _ = page.serve(socket, &address);
                 } else {
                     thread::sleep(Duration::from_millis(8));
                 }
-            }
-            let png = bounded_read(&temp.join("capture.png"), 36 * 1024 * 1024)
-                .map_err(|e| format!("Browser did not produce a usable screenshot. {e}"))?;
-            self.finish(&png, &page)
+            };
+            if exit.is_none() { let _ = child.kill(); let _ = child.wait(); }
+            outcome.map_err(|error: String| {
+                let diagnostic = browser_diagnostic(&log_path, &page.token);
+                if diagnostic.is_empty() { error } else { format!("{error}\nBrowser diagnostics: {diagnostic}") }
+            })
         })();
         let _ = fs::remove_dir_all(&temp);
         result
@@ -292,21 +328,52 @@ impl Options {
     }
 }
 
-fn browser() -> Option<PathBuf> {
+fn browsers() -> Vec<PathBuf> {
     #[cfg(windows)]
-    let paths = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    ];
+    let candidates = {
+        let mut paths = Vec::new();
+        for (var, suffix) in [
+            ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+            ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+            ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+            ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+            ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+            ("LOCALAPPDATA", r"Microsoft\Edge\Application\msedge.exe"),
+            ("LOCALAPPDATA", r"Chromium\Application\chrome.exe"),
+        ] {
+            if let Some(root) = std::env::var_os(var) {
+                paths.push(PathBuf::from(root).join(suffix));
+            }
+        }
+        paths.extend([
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        ]);
+        paths
+    };
     #[cfg(not(windows))]
-    let paths = [
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/google-chrome",
-        "/usr/bin/microsoft-edge",
-    ];
-    paths.into_iter().map(PathBuf::from).find(|p| p.is_file())
+    let candidates = ["/usr/bin/google-chrome", "/usr/bin/chromium",
+        "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge"]
+        .into_iter().map(PathBuf::from).collect::<Vec<_>>();
+    let mut found = Vec::new();
+    for path in candidates {
+        if path.is_absolute() && path.is_file() && !found.contains(&path) { found.push(path); }
+    }
+    found
+}
+
+fn browser_diagnostic(path: &Path, token: &str) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else { return String::new(); };
+    let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file.seek(SeekFrom::Start(length.saturating_sub(4096))).is_err() { return String::new(); }
+    let mut bytes = Vec::new();
+    if file.take(4096).read_to_end(&mut bytes).is_err() { return String::new(); }
+    // Logs are untrusted browser output. Never disclose the preview credential.
+    String::from_utf8_lossy(&bytes).replace(token, "[preview token]")
+        .lines().map(str::trim).filter(|line| !line.is_empty())
+        .collect::<Vec<_>>().join("\n")
 }
 
 fn bounded_read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
@@ -572,6 +639,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn diagnostic_output_is_bounded_and_redacts_preview_token() {
+        let site = Site::new();
+        let path = site.0.join("browser.log");
+        fs::write(&path, format!("{}\nstartup failed token=private-token\n", "x".repeat(8192))).unwrap();
+        let output = browser_diagnostic(&path, "private-token");
+        assert!(output.contains("startup failed token=[preview token]"));
+        assert!(!output.contains("private-token"));
+        assert!(output.len() <= 4100);
     }
 
     #[test]
