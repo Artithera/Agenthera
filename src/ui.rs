@@ -510,7 +510,7 @@ impl Agenthera {
                             egui::ScrollArea::vertical().id_salt("draft_edit").max_height(160.0).show(ui, |ui| {
                                 let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
                                     .hint_text("Describe what you want the agent to build, debug or improve…")
-                                    .desired_rows(3).desired_width(f32::INFINITY).frame(false));
+                                    .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE));
                                 send_key = input.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
                             });
                         }
