@@ -19,7 +19,7 @@ const RED: Color32 = Color32::from_rgb(244, 118, 128);
 #[derive(Clone)]
 struct Message { role: &'static str, text: String, tool: Option<ToolCard>, expanded: bool }
 #[derive(Clone)]
-struct ToolCard { title: String, output: Option<String>, success: bool }
+struct ToolCard { title: String, output: Option<String>, success: bool, review: Option<String> }
 impl Message {
     fn new(role: &'static str, text: String) -> Self { Self { role, text, tool: None, expanded: false } }
 }
@@ -279,9 +279,15 @@ impl Agenthera {
                 }
                 Event::ToolStarted { title, detail } => {
                     self.sessions[self.selected].push_activity(Message {
-                        role: "tool", text: detail, tool: Some(ToolCard { title, output: None, success: false }),
+                        role: "tool", text: detail, tool: Some(ToolCard { title, output: None, success: false, review: None }),
                         expanded: true,
                     });
+                }
+                Event::ToolReview(detail) => {
+                    if let Some(tool) = self.sessions[self.selected].messages.iter_mut().rev()
+                        .filter_map(|m| m.tool.as_mut()).find(|t| t.output.is_none()) {
+                        tool.review = Some(detail);
+                    }
                 }
                 Event::ToolFinished { detail, success } => {
                     if let Some(tool) = self.sessions[self.selected].messages.iter_mut().rev()
@@ -621,6 +627,10 @@ impl Agenthera {
                                             };
                                             activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", tool.title, status), color);
                                             if message.expanded {
+                                                if let Some(review) = &tool.review {
+                                                    muted(ui, review);
+                                                    ui.separator();
+                                                }
                                                 muted(ui, "Arguments");
                                                 plain_output(ui, "arguments", &message.text);
                                                 if let Some(output) = &tool.output {
@@ -798,10 +808,11 @@ impl Agenthera {
                                 ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(8).desired_width(f32::INFINITY));
                                 section(ui, "TOOL APPROVAL");
                                 ui.checkbox(&mut self.config.review.enabled, "Auto Review");
-                                muted(ui, "Local policy reviews each tool call. Unclassified actions still require approval.");
+                                muted(ui, "CLI commands are assessed for risk, scope, executable and side effects. High, critical and unknown risks always require approval.");
                                 ui.add_enabled_ui(self.config.review.enabled, |ui| {
                                     ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
-                                    ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve routine Rust CLI commands");
+                                    ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically approve low risk CLI inspection");
+                                    ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve moderate risk Rust builds and tests");
                                     muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code with your account permissions.");
                                 });
                                 if !self.config.review.enabled {

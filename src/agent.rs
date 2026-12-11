@@ -56,6 +56,7 @@ pub enum Event {
     RoundTools,
     ToolStarted { title: String, detail: String },
     ToolFinished { detail: String, success: bool },
+    ToolReview(String),
     Tokens(u64),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
     Done(Result<String, String>),
@@ -344,12 +345,22 @@ fn execute(root: &Path, name: &str, args: &Value, review_settings: review::Setti
             let args: Vec<String> = args["args"].as_array().ok_or("args must be an array")?
                 .iter().map(|a| a.as_str().map(str::to_owned).ok_or("Arguments must be strings."))
                 .collect::<Result<_, _>>()?;
-            let decision = review::command(review_settings, program, &args);
-            reviewed_approval(decision, tx, cancel, format!("Run {program}"), format!(
-                "Directory: {}\nExecutable: {program}\nArguments: {args:?}\n\n\
-                Commands run with your account permissions and are not sandboxed.", root.display()))?;
+            let assessment = review::command(review_settings, root, program, &args);
+            let review_detail = format!("Risk: {}\nReason: {}\nDecision: {}{}",
+                assessment.risk.label(), assessment.reason,
+                if assessment.auto_approved { "Auto approved" } else { "Manual approval required" },
+                assessment.executable.as_ref().map(|p| format!("\nResolved executable: {p}")).unwrap_or_default());
+            let _ = tx.send(Event::ToolReview(review_detail.clone()));
+            status(tx, format!("CLI review [{risk}] {program}: {reason} ({decision})",
+                risk = assessment.risk.label(), reason = assessment.reason,
+                decision = if assessment.auto_approved { "Auto approved" } else { "Manual approval" }));
+            if !assessment.auto_approved {
+                approve(tx, cancel, format!("Run {program}"), format!(
+                    "{review_detail}\n\nDirectory: {}\nExecutable: {program}\nArguments: {args:?}\n\n\
+                    Commands run with your account permissions and are not sandboxed.", root.display()))?;
+            }
             check_cancel(cancel)?;
-            command(root, program, &args, cancel)
+            command(root, assessment.executable.as_deref().unwrap_or(program), &args, cancel)
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
