@@ -1125,7 +1125,7 @@ impl Agenthera {
                                 let avatar = 32.0;
                                 let spacing = ui.spacing().item_spacing.x;
                                 let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
-                                let bubble = user_bubble_width(ui, &message.text, max_bubble);
+                                let bubble = message_bubble_width(ui, &message.text, max_bubble);
                                 ui.horizontal_top(|ui| {
                                     ui.add_space((width - bubble - avatar - spacing * 2.0).max(0.0));
                                     self.profile.show(ui, avatar);
@@ -1260,13 +1260,23 @@ impl Agenthera {
                                     });
                                 });
                             } else {
+                                let avatar = 32.0;
+                                let spacing = ui.spacing().item_spacing.x;
+                                let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
+                                let assistant = matches!(message.role.as_str(), "assistant" | "progress");
+                                let label = if assistant { "Agenthera" } else { "Task error" };
+                                let bubble = message_bubble_width(ui, &message.text, max_bubble)
+                                    .max(message_bubble_width(ui, label, max_bubble).max(112.0).min(max_bubble));
                                 ui.horizontal_top(|ui| {
-                                    crate::profile::bot(ui, 32.0);
-                                    ui.vertical(|ui| {
-                                        ui.set_max_width((width - 40.0).max(1.0));
-                                        ui.label(RichText::new(if message.role == "assistant" || message.role == "progress" { "Agenthera" } else { "Task error" })
-                                            .strong().color(if message.role == "assistant" || message.role == "progress" { PURPLE } else { RED }));
-                                        render_message(ui, &mut self.markdown, &message.text);
+                                    crate::profile::bot(ui, avatar);
+                                    ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                                        ui.set_width(bubble);
+                                        ui.set_max_width(bubble);
+                                        card().inner_margin(10).show(ui, |ui| {
+                                            ui.set_max_width((bubble - 22.0).max(1.0));
+                                            ui.label(RichText::new(label).strong().color(if assistant { PURPLE } else { RED }));
+                                            render_message(ui, &mut self.markdown, &message.text);
+                                        });
                                     });
                                 });
                             }
@@ -1324,7 +1334,7 @@ fn centered(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui)) 
     });
 }
 
-fn user_bubble_width(ui: &egui::Ui, text: &str, maximum: f32) -> f32 {
+fn message_bubble_width(ui: &egui::Ui, text: &str, maximum: f32) -> f32 {
     let font = egui::TextStyle::Body.resolve(ui.style());
     // Measure only until reaching the cap; do not shape an enormous pasted
     // source line solely to calculate the chat bubble width.
