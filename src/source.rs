@@ -27,20 +27,27 @@ fn number(args: &Value, field: &str, default: usize) -> Result<usize, String> {
 }
 fn budget(capacity: u32) -> usize { (capacity as usize).clamp(512, 32_768) }
 
+fn line_count(text: &str) -> usize {
+    // Match split_inclusive and keep one addressable line in an empty file.
+    text.bytes().filter(|&b| b == b'\n').count()
+        + usize::from(text.is_empty() || !text.ends_with('\n'))
+}
+
 pub(crate) fn read_text(text: &str, args: &Value, capacity: u32) -> Result<String, String> {
     if args.get("offset").is_some() || args.get("max_bytes").is_some() {
         return Err("Byte reads are no longer supported; use start_line and end_line.".into());
     }
-    let rows = lines(text);
+    let count = line_count(text);
     let start = number(args, "start_line", 1)?;
-    if start > rows.len() { return Err(format!("start_line {start} exceeds {} addressable lines.", rows.len())); }
+    if start > count { return Err(format!("start_line {start} exceeds {} addressable lines.", count)); }
     let requested = number(args, "end_line", start.saturating_add(119))?;
     if requested < start { return Err("end_line precedes start_line.".into()); }
-    let end = requested.min(rows.len()).min(start.saturating_add(499));
+    let end = requested.min(count).min(start.saturating_add(499));
     let rev = revision(text);
-    let mut out = format!("[Source revision: {rev}; {} lines; anchors are line:hash]\n", rows.len());
+    let mut out = format!("[Source revision: {rev}; {} lines; anchors are line:hash]\n", count);
     let mut next = start;
-    for (i, line) in rows.iter().enumerate().take(end).skip(start - 1) {
+    let rows = text.split_inclusive('\n').chain(text.is_empty().then_some(""));
+    for (i, line) in rows.enumerate().take(end).skip(start - 1) {
         let id = anchor(i + 1, line);
         if out.len() + id.len() + line.len() + 96 > budget(capacity) {
             if next == start {
@@ -51,8 +58,8 @@ pub(crate) fn read_text(text: &str, args: &Value, capacity: u32) -> Result<Strin
         let _ = writeln!(out, "{id}|{}", body(line));
         next = i + 2;
     }
-    if next <= rows.len() {
-        let _ = write!(out, "[Next line: {next}; total lines: {}]", rows.len());
+    if next <= count {
+        let _ = write!(out, "[Next line: {next}; total lines: {}]", count);
     } else { out.push_str("[End of file]"); }
     Ok(out)
 }
@@ -188,7 +195,7 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
 pub(crate) fn updated(text: &str, args: &Value, capacity: u32) -> String {
     let first = args["ranges"].as_array().into_iter().flatten()
         .filter_map(|e| e["start"].as_str()?.split_once(':')?.0.parse::<usize>().ok()).min().unwrap_or(1);
-    let start = first.saturating_sub(2).max(1).min(lines(text).len());
+    let start = first.saturating_sub(2).max(1).min(line_count(text));
     let range = serde_json::json!({"start_line":start,"end_line":start.saturating_add(7)});
     match read_text(text, &range, capacity.min(2048)) {
         Ok(page) => format!("\nUpdated source anchors (first changed area):\n{page}"),
@@ -244,13 +251,14 @@ pub(crate) fn search(root: &Path, start: &Path, args: &Value, capacity: u32, can
         if ext.as_ref().is_some_and(|e| path.extension().and_then(|s|s.to_str()).is_none_or(|s| !s.eq_ignore_ascii_case(e))) { continue; }
         let Ok(text) = crate::editing::read_source(&path, 512 * 1024) else { continue; };
         scanned_bytes = scanned_bytes.saturating_add(text.len());
-        if text.contains('\0') { continue; }
-        let rev = revision(&text);
+        if text.contains('\0') || (case && !text.contains(&needle)) { continue; }
+        let mut revision_cache = None;
         let file = rel.to_string_lossy().replace('\\', "/");
         for (i, line) in text.split_inclusive('\n').enumerate() {
             if cancel.load(Ordering::Relaxed) { return Err("Cancelled.".into()); }
             let matches = if case { line.contains(&needle) } else { line.to_lowercase().contains(&needle) };
             if !matches { continue; }
+            let rev = revision_cache.get_or_insert_with(|| revision(&text));
             let snippet = crate::context::excerpt(body(line), 320);
             let row = format!("{file} revision={rev} {}|{snippet}\n", anchor(i+1,line));
             if hits >= max_hits || out.len() + row.len() + 150 > budget(capacity) { limited = true; break; }
@@ -365,6 +373,17 @@ impl Preflight {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn read_pages_match_edit_anchors_at_file_boundaries() {
+        for text in ["", "\n", "a\r\n", "a\n\n", "a\r\nb", "🌿\nλ"] {
+            let rows = lines(text);
+            assert_eq!(line_count(text), rows.len());
+            let page = read_text(text, &json!({"start_line":rows.len()}), 512).unwrap();
+            assert!(page.contains(&anchor(rows.len(), rows.last().unwrap())));
+            assert!(page.ends_with("[End of file]"));
+        }
+    }
+
     #[test]
     fn numbered_reads_resume_at_complete_lines() {
         let text = "one\n".repeat(200);

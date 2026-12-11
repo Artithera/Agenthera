@@ -215,7 +215,12 @@ fn platform_plan(root: &Path, cwd: &Path, program: &str) -> Result<(PathBuf, Pat
             else if program.contains('.') { return Err("Use an explicit workspace-relative .exe path.".into()); }
             else { format!("{program}.exe") };
         agent::validate_path_components(Path::new(&name))?;
-        PathBuf::from(r"C:\Windows\System32").join(name)
+        let system = Path::new(r"C:\Windows\System32");
+        if name.eq_ignore_ascii_case("powershell.exe") {
+            system.join(r"WindowsPowerShell\v1.0\powershell.exe")
+        } else {
+            system.join(name)
+        }
     } else {
         let resolved = agent::resolve_program(root, cwd, program)?;
         let rel = resolved.strip_prefix(root).map_err(|_| "Only explicit executables inside the workspace are allowed in Windows Sandbox.")?;
@@ -396,6 +401,22 @@ fn run_platform(_: &Plan, _: Duration, _: &AtomicBool, _: &mpsc::SyncSender<Even
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "Requires Windows Sandbox and its CLI"]
+    fn guest_powershell_smoke() {
+        let dir = std::env::current_dir().unwrap().join(format!("agenthera-guest-{}", crate::history::new_id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let args = ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'guest ready'"].map(String::from);
+        let plan = Plan::new(&root, &root, "powershell", &args, false).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let result = plan.run(90, &AtomicBool::new(false), &tx, 1);
+        fs::remove_dir(&root).unwrap();
+        let output = result.unwrap();
+        assert!(output.starts_with("Exit: exit code: 0\n") && output.contains("guest ready"), "{output}");
+    }
+
     #[test]
     fn workspace_preflight_rejects_hard_links() {
         let dir = std::env::current_dir().unwrap().join(format!("agenthera-sandbox-test-{}", crate::history::new_id()));

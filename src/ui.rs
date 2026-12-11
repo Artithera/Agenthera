@@ -85,6 +85,8 @@ struct ToolCard {
     arguments: Option<String>,
     #[serde(skip)]
     screenshot: Option<egui::TextureHandle>,
+    #[serde(skip)]
+    finished_lines: Option<usize>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct SubagentCard {
@@ -199,7 +201,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter,
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
-                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot: None }),
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot: None, finished_lines: None }),
             });
         }
     }
@@ -229,7 +231,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
-                    output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot: None }),
+                    output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot: None, finished_lines: None }),
             });
         }
     }
@@ -1214,7 +1216,7 @@ impl Agenthera {
                                                 }
                                                 });
                                             }
-                                        } else if let Some(tool) = &message.tool {
+                                        } else if let Some(tool) = &mut message.tool {
                                             let (status, color) = match &tool.output {
                                                 None if tool.draft => ("Generating", PURPLE),
                                                 None => ("Running", PURPLE),
@@ -1223,17 +1225,22 @@ impl Agenthera {
                                                 Some(_) => ("Failed", RED),
                                             };
                                             let metrics = tool.output_meter.label(true).or_else(|| message.meter.label(false));
-                                            let preview = if writing { write_preview(&message.text) } else { None };
-                                            let source = if writing {
+                                            // Completed collapsed cards only need their header. Avoid decoding
+                                            // large source arguments again on every repaint.
+                                            let cached = !message.expanded && tool.finished_lines.is_some();
+                                            let mut preview = if writing && !cached { write_preview(&message.text) } else { None };
+                                            let source = if cached { None } else if writing {
                                                 preview.as_ref().and_then(|p| p.content.as_deref())
                                                     .or_else(|| if !tool.draft { message.text.split_once("\n\n").map(|(_, text)| text) } else { None })
                                             } else if tool.title.starts_with("Read ") {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
-                                            let edit_args = if editing { partial_edit_preview(&message.text) } else { None };
+                                            let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) } else { None };
                                             let lines = source.map(|text| if text.starts_with("[Source revision:") {
                                                 text.lines().skip(1).filter(|line| line.split_once('|').is_some_and(|(id, _)| id.split_once(':').is_some_and(|(n, h)| n.parse::<usize>().is_ok() && h.len() == 8))).count()
                                             } else { source_line_count(text) }).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
+                                            let lines = tool.finished_lines.or(lines);
+                                            if tool.output.is_some() && !tool.draft { tool.finished_lines = lines; }
                                             let title = if let Some(path) = edit_args.as_ref().and_then(|args| args.path.as_deref()) {
                                                 format!("{} {path}", if matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch ") { "Patch" } else { "Edit" })
                                             } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
@@ -1241,6 +1248,8 @@ impl Agenthera {
                                             } else { tool.title.clone() };
                                             activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref());
                                             if message.expanded {
+                                                if cached && writing { preview = write_preview(&message.text); }
+                                                if cached && editing { edit_args = partial_edit_preview(&message.text); }
                                                 let height = if writing || editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
                                                     else if tool.name == "read_file" || tool.title.starts_with("Read ") { Some(READ_ACTIVITY_MAX_HEIGHT) }
                                                     else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
