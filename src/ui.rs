@@ -71,7 +71,9 @@ struct Session { title: String, messages: Vec<Message>, pinned: bool, custom_tit
 impl Session {
     fn push_activity(&mut self, mut message: Message) {
         for previous in &mut self.messages {
-            if previous.role == message.role { previous.expanded = false; }
+            if previous.role == message.role && !previous.tool.as_ref().is_some_and(|t| t.output.is_none()) {
+                previous.expanded = false;
+            }
         }
         message.expanded = true;
         self.messages.push(message);
@@ -99,7 +101,9 @@ impl Session {
 
     fn start_tool(&mut self, id: u64, title: String, detail: String) {
         for message in &mut self.messages {
-            if message.role == "tool" { message.expanded = false; }
+            if message.role == "tool" && !message.tool.as_ref().is_some_and(|t| t.output.is_none()) {
+                message.expanded = false;
+            }
         }
         if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id)) {
             let tool = message.tool.as_mut().unwrap();
@@ -372,7 +376,7 @@ impl Agenthera {
             };
             match event {
                 Event::Activity(s) => {
-                    if !self.cancel.load(Ordering::Relaxed) { self.status = s.clone(); }
+                    if !self.cancel.load(Ordering::Relaxed) && self.approval.is_none() { self.status = s.clone(); }
                     self.activities.push(s);
                     if self.activities.len() > 2048 { self.activities.drain(..1024); }
                 }
@@ -992,6 +996,8 @@ impl Agenthera {
                                 ui.horizontal(|ui| {
                                     ui.label("Maximum tool rounds");
                                     ui.add(egui::DragValue::new(&mut self.config.max_rounds).range(1..=128));
+                                    ui.label("Parallel file tools");
+                                    ui.add(egui::DragValue::new(&mut self.config.max_parallel_tools).range(1..=8));
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Request timeout (seconds)");
