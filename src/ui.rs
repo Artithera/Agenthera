@@ -19,6 +19,7 @@ const CARD: Color32 = Color32::from_rgb(28, 29, 35);
 const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
 const ACTIVITY_MAX_HEIGHT: f32 = 1200.0;
 const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 300.0;
+const READ_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const REASONING_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
@@ -1195,7 +1196,10 @@ impl Agenthera {
                                             } else { tool.title.clone() };
                                             activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref());
                                             if message.expanded {
-                                                activity_body_sized(ui, writing || editing, |ui| {
+                                                let height = if writing || editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
+                                                    else if tool.name == "read_file" || tool.title.starts_with("Read ") { Some(READ_ACTIVITY_MAX_HEIGHT) }
+                                                    else { None };
+                                                activity_body_sized(ui, height, |ui| {
                                                     if let Some(review) = &tool.review {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
@@ -1358,18 +1362,17 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
 }
 
 fn activity_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    activity_body_sized(ui, false, body);
+    activity_body_sized(ui, None, body);
 }
 
-fn activity_body_sized(ui: &mut egui::Ui, writing: bool, body: impl FnOnce(&mut egui::Ui)) {
+fn activity_body_sized(ui: &mut egui::Ui, source_height: Option<f32>, body: impl FnOnce(&mut egui::Ui)) {
     let viewport = ui.ctx().content_rect().height();
-    let height = if writing { WRITE_ACTIVITY_MAX_HEIGHT }
-        else { (viewport * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT) };
+    let height = source_height.unwrap_or_else(|| (viewport * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT));
     let mut scroll = egui::ScrollArea::vertical().id_salt("activity_body").max_height(height)
         .auto_shrink([false, true]).stick_to_bottom(true);
     // A maximum alone cannot expand a nested scroll area beyond available space.
     // Reserve the larger scrolling viewport for source previews, shrinking for short files.
-    if writing { scroll = scroll.min_scrolled_height(height); }
+    if source_height.is_some() { scroll = scroll.min_scrolled_height(height); }
     scroll.show(ui, body);
 }
 
