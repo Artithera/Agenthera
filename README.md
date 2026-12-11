@@ -129,7 +129,7 @@ The bundled runtime setup script supports Windows x64 only. Linux users supply t
 4. Configure context tokens, GPU layers, CPU threads and batch size.
 5. Select **Load model** and wait until the runtime is ready.
 6. Open **Settings → Workspace**, enter the project directory, and save settings.
-7. Submit a task with **Send** or **Ctrl + Enter**.
+7. Select a model in the chat footer and submit a task with **Enter** (or the Enter button). The selected local model loads automatically if needed. Use **Shift + Enter** for a new line. Reasoning, Stop and Eject controls are in the footer; reasoning control depends on the model template.
 
 For an initial test, try:
 

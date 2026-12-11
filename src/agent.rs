@@ -44,6 +44,7 @@ pub struct Config {
     pub sandbox_workspace_writes: bool,
     pub auto_approve_workspace: bool,
     pub vision: bool,
+    pub reasoning: bool,
     pub workspace_memory: bool,
     pub context_capacity: u32,
     pub instructions: String,
@@ -61,7 +62,7 @@ impl Default for Config {
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05,
             max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
-            vision: false, instructions: String::new(), review: review::Settings::default(), semantic: None,
+            vision: false, reasoning: true, instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
 }
@@ -342,6 +343,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             request["top_k"] = json!(config.top_k);
             request["min_p"] = json!(config.min_p);
             request["repeat_penalty"] = json!(config.repeat_penalty);
+            if !config.reasoning {
+                request["chat_template_kwargs"] = json!({"enable_thinking": false});
+            }
         }
         let mut req = http.post(&format!("{endpoint}/chat/completions"))
             .set("Content-Type", "application/json").set("Accept", "text/event-stream");

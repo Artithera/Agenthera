@@ -176,6 +176,7 @@ impl Default for Runtime {
 
 impl Runtime {
     pub fn active(&self) -> bool { self.worker.is_some() }
+    pub fn stopping(&self) -> bool { self.active() && self.stop.is_none() }
     pub fn load(&mut self, settings: Settings) {
         if self.active() { return; }
         let (stop, stop_rx) = mpsc::channel();

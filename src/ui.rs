@@ -275,6 +275,7 @@ pub struct Agenthera {
     activities: Vec<String>,
     files: crate::workspace_tree::WorkspaceTree,
     rx: Option<mpsc::Receiver<Event>>,
+    pending_send: Option<PendingSend>,
     live_answer: Option<usize>,
     live_reasoning: Option<usize>,
     cancel: Arc<AtomicBool>,
@@ -286,6 +287,9 @@ pub struct Agenthera {
     status: String,
     failed: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSend { WaitingForUnload, Loading }
 
 pub(crate) fn session() -> Session {
     let now = history::timestamp();
@@ -377,7 +381,7 @@ impl Agenthera {
             sessions, selected, history, history_dirty, history_index_dirty, history_due: Instant::now(), history_notice, history_search: String::new(),
             rename: None, delete: None, draft: String::new(),
             markdown: CommonMarkCache::default(), composer: crate::composer::Composer::default(),
-            settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None,
+            settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None, pending_send: None,
             live_answer: None, live_reasoning: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
             elapsed: Duration::ZERO, tokens: 0, context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, status: "Ready".into(), failed: false,
@@ -393,7 +397,7 @@ impl Agenthera {
         app
     }
 
-    fn busy(&self) -> bool { self.rx.is_some() }
+    fn busy(&self) -> bool { self.rx.is_some() || self.pending_send.is_some() }
 
     fn mark_history(&mut self, index: usize, immediate: bool) {
         if let Some(chat) = self.sessions.get_mut(index) {
@@ -501,9 +505,24 @@ impl Agenthera {
         let mut config = self.config.clone();
         if config.managed {
             let Some(connection) = &self.runtime.connection else {
-                self.settings = true;
-                self.settings_tab = 0;
-                self.settings_notice = "Load a GGUF model before starting a task.".into();
+                if self.runtime_settings.model_path.trim().is_empty() {
+                    self.settings = true;
+                    self.settings_tab = 0;
+                    self.settings_notice = "Select a GGUF model first.".into();
+                    return;
+                }
+                if self.inference_gate.load(Ordering::Acquire) {
+                    self.status = "Semantic Engine is using the model; retry when idle.".into();
+                    return;
+                }
+                self.pending_send = Some(if self.runtime.stopping() {
+                    PendingSend::WaitingForUnload
+                } else {
+                    if !self.runtime.active() { self.runtime.load(self.runtime_settings.clone()); }
+                    PendingSend::Loading
+                });
+                self.failed = false;
+                self.status = "Loading selected model…".into();
                 return;
             };
             config.endpoint = connection.endpoint.clone();
@@ -535,7 +554,33 @@ impl Agenthera {
         agent::launch(config, history, tx, self.cancel.clone());
     }
 
+    fn poll_pending_send(&mut self) {
+        match self.pending_send {
+            Some(PendingSend::WaitingForUnload) if !self.runtime.active() => {
+                self.runtime.load(self.runtime_settings.clone());
+                self.pending_send = Some(PendingSend::Loading);
+            }
+            Some(PendingSend::Loading) if self.runtime.connection.is_some() => {
+                self.pending_send = None;
+                self.start();
+            }
+            Some(PendingSend::Loading) if !self.runtime.active() => {
+                self.pending_send = None;
+                self.status = self.runtime.status.clone();
+                self.failed = true;
+                // The draft remains available for retry.
+            }
+            _ => {}
+        }
+    }
+
     fn stop(&mut self) {
+        if let Some(pending) = self.pending_send.take() {
+            if pending == PendingSend::Loading { self.runtime.unload(); }
+            self.status = "Send canceled; draft retained".into();
+            self.mark_history(self.selected, true);
+            return;
+        }
         if !self.busy() { return; }
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(approval) = self.approval.take() { let _ = approval.reply.send(false); }
@@ -701,22 +746,8 @@ impl Agenthera {
                     if ui.button("Settings").clicked() { self.settings = true; }
                     ui.separator();
                     muted(ui, format!("{} tokens", self.tokens));
-                    if self.context_capacity > 0 {
-                        let fraction = self.context_used as f32 / self.context_capacity as f32;
-                        ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).desired_width(112.0)
-                            .text(format!("{}{:0.0}% ctx", if self.context_estimated { "~" } else { "" }, fraction * 100.0)))
-                            .on_hover_text(format!("{} / {} context tokens; {} compactions this turn. Compaction runs at 95% or earlier to reserve generation space.", self.context_used, self.context_capacity, self.compactions));
-                    }
                     ui.label(RichText::new(if self.busy() { "Active" } else { "Idle" })
                         .color(if self.busy() { GREEN } else { MUTED }).size(12.0));
-                    let model_label = if self.config.managed {
-                        if self.runtime.connection.is_some() {
-                            Path::new(&self.runtime_settings.model_path).file_name().and_then(|n| n.to_str()).unwrap_or("Loaded model")
-                        } else { "Load model" }
-                    } else { &self.config.model };
-                    if ui.button(model_label.chars().take(34).collect::<String>()).on_hover_text(&self.runtime.status).clicked() {
-                        self.settings_tab = 0; self.settings = true;
-                    }
                 });
             });
         });
@@ -944,6 +975,81 @@ impl Agenthera {
             });
     }
 
+    fn composer_model(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        let width = (ui.available_width() - 12.0).clamp(65.0, 210.0);
+        if !self.config.managed {
+            let label = self.config.model.clone();
+            ui.add_enabled_ui(enabled, |ui| {
+                egui::ComboBox::from_id_salt("composer_model").width(width).truncate()
+                    .selected_text(&label).show_ui(ui, |ui| {
+                        if ui.button("Configure external model…").clicked() {
+                            self.settings_tab = 0;
+                            self.settings = true;
+                        }
+                    });
+            });
+            return;
+        }
+        let previous = self.runtime_settings.model_path.clone();
+        let label = Path::new(&previous).file_name().and_then(|n| n.to_str()).unwrap_or("Select model");
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::ComboBox::from_id_salt("composer_model").width(width).truncate()
+                .selected_text(label).show_ui(ui, |ui| {
+                    for path in &self.models {
+                        let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+                        ui.selectable_value(&mut self.runtime_settings.model_path, path.clone(), name).on_hover_text(path);
+                    }
+                    if !previous.is_empty() && !self.models.contains(&previous) {
+                        ui.selectable_value(&mut self.runtime_settings.model_path, previous.clone(), label).on_hover_text(&previous);
+                    }
+                    ui.separator();
+                    if ui.button("Model settings…").clicked() {
+                        self.settings_tab = 0;
+                        self.settings = true;
+                    }
+                }).response.on_hover_text(if self.runtime.active() { self.runtime.status.as_str() } else { "Select a model; it loads when you send." });
+        });
+        if previous != self.runtime_settings.model_path && self.runtime.active() {
+            self.runtime.unload();
+        }
+    }
+
+    fn composer_footer(&mut self, ui: &mut egui::Ui, send_key: bool) {
+        let busy = self.busy();
+        let semantic_busy = self.semantic.active() || (!busy && self.inference_gate.load(Ordering::Acquire));
+        let can_send = !busy && !semantic_busy && !self.draft.trim().is_empty();
+        let mut send = false;
+        Frame::default().fill(BUTTON).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
+            .inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let capacity = if self.context_capacity > 0 { self.context_capacity }
+                    else if self.config.managed { self.runtime_settings.context as u64 }
+                    else { self.config.context_capacity as u64 };
+                let count = format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity);
+                ui.label(RichText::new(count).color(Color32::WHITE).size(12.0))
+                    .on_hover_text(format!("{} context tokens used of {}; {} compactions this turn.", self.context_used, capacity, self.compactions));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    send = ui.add_enabled(can_send, egui::Button::new(RichText::new("Enter").strong()).fill(CARD))
+                        .on_hover_text("Enter to send; Shift + Enter for a new line").clicked() || (can_send && send_key);
+                    if ui.add_enabled(self.config.managed && self.runtime.active() && !semantic_busy, egui::Button::new("Eject"))
+                        .on_hover_text("Stop the task and unload the local model").clicked() {
+                        self.stop();
+                        self.runtime.unload();
+                    }
+                    if ui.add_enabled(busy, egui::Button::new("Stop")).on_hover_text("Stop generation or cancel model loading").clicked() {
+                        self.stop();
+                    }
+                    if ui.add_enabled(!busy && self.config.managed, egui::Button::new("Reasoning").selected(self.config.reasoning))
+                        .on_hover_text(if self.config.managed { "Toggle thinking for compatible model templates" } else { "Reasoning control requires a compatible managed model" })
+                        .clicked() { self.config.reasoning = !self.config.reasoning; }
+                    self.composer_model(ui, !busy && !semantic_busy);
+                });
+            });
+        });
+        if send { self.start(); }
+    }
+
     fn conversation(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default_margins().frame(panel(BG)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -956,32 +1062,27 @@ impl Agenthera {
             ui.separator();
             egui::Panel::bottom("composer").resizable(false).frame(Frame::default().fill(BG).inner_margin(6)).show(ui, |ui| {
                 centered(ui, 880.0, |ui| {
-                    card().show(ui, |ui| {
+                    Frame::default().fill(CARD).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         let busy = self.busy();
                         let mut send_key = false;
-                        egui::ScrollArea::vertical().id_salt("draft_edit").max_height(180.0).show(ui, |ui| {
-                            let composer = &mut self.composer;
-                            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
-                                composer.layout(ui, buf.as_str(), width)
-                            };
-                            let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
-                                .hint_text("Describe what you want the agent to build, debug or improve…")
-                                .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE)
-                                .layouter(&mut layouter));
-                            send_key = input.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
-                            if input.changed() { self.mark_history(self.selected, false); }
-                        });
-                        ui.horizontal(|ui| {
-                            muted(ui, if self.config.auto_approve_workspace { "Workspace auto approval  •  Ctrl + Enter" } else if self.config.review.enabled { "Auto Review  •  Ctrl + Enter" } else { "Manual approval  •  Ctrl + Enter" });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if busy {
-                                    if ui.button("Stop").clicked() { self.stop(); }
-                                } else if primary(ui, "Send  →").clicked() || send_key {
-                                    self.start();
-                                }
+                        Frame::default().inner_margin(12).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("draft_edit").max_height(180.0).show(ui, |ui| {
+                                let composer = &mut self.composer;
+                                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
+                                    composer.layout(ui, buf.as_str(), width)
+                                };
+                                let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
+                                    .hint_text("Describe what you want the agent to build, debug or improve…")
+                                    .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE)
+                                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
+                                    .layouter(&mut layouter));
+                                send_key = input.has_focus() && ui.input(|i| i.modifiers == egui::Modifiers::NONE && i.key_pressed(egui::Key::Enter));
+                                if input.changed() { self.mark_history(self.selected, false); }
                             });
                         });
+                        self.composer_footer(ui, send_key);
                     });
                 });
             });
@@ -1642,6 +1743,7 @@ impl eframe::App for Agenthera {
         self.drain(ctx);
         self.checkpoint_history();
         self.runtime.poll();
+        self.poll_pending_send();
         self.files.poll();
         let mut connection = self.config.clone();
         let ready = if connection.managed {
