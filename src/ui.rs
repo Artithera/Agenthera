@@ -1226,7 +1226,7 @@ fn highlighted_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<
             ui.add_space(3.0);
             if let Some(language) = language {
                 // Cache unchanged output between frames; only new streamed text is highlighted.
-                let key = ui.id().with("highlighted");
+                let key = ui.scope_id().with("highlighted");
                 let job = ui.ctx().data_mut(|data| {
                     let cached = data.get_temp::<(String, String, egui::text::LayoutJob)>(key);
                     if let Some((old, lang, job)) = cached {
