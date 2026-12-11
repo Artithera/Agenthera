@@ -1013,7 +1013,8 @@ impl Agenthera {
                                 });
                             } else if matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
-                                let card_width = if writing { width } else { (width * 0.82).max(width.min(240.0)) };
+                                let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
+                                let card_width = if writing || editing { width } else { (width * 0.82).max(width.min(240.0)) };
                                 centered(ui, card_width, |ui| {
                                     card().inner_margin(9).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -1061,12 +1062,15 @@ impl Agenthera {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
                                             let lines = source.map(source_line_count);
-                                            let title = if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
+                                            let edit_args = if editing && tool.draft { serde_json::from_str::<serde_json::Value>(&message.text).ok() } else { None };
+                                            let title = if let Some(path) = edit_args.as_ref().and_then(|args| args["path"].as_str()) {
+                                                format!("{} {path}", if tool.name == "apply_patch" { "Patch" } else { "Edit" })
+                                            } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
                                             } else { tool.title.clone() };
                                             activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref());
                                             if message.expanded {
-                                                activity_body_sized(ui, writing, |ui| {
+                                                activity_body_sized(ui, writing || editing, |ui| {
                                                     if let Some(review) = &tool.review {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
@@ -1081,6 +1085,12 @@ impl Agenthera {
                                                     } else if tool.title.starts_with("Write ") {
                                                         if let Some((path, content)) = message.text.split_once("\n\n") {
                                                             source_output(ui, "arguments", Some(path), content);
+                                                        } else { plain_output(ui, "arguments", &message.text); }
+                                                    } else if editing {
+                                                        if tool.draft {
+                                                            if let Some(diff) = edit_args.as_ref().and_then(|args| crate::editing::preview(&tool.name, args).ok()) {
+                                                                plain_output(ui, "arguments", &diff);
+                                                            } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
                                                         } else { plain_output(ui, "arguments", &message.text); }
                                                     } else if tool.draft {
                                                         highlighted_output(ui, "arguments", &message.text, Some("json"));
@@ -1745,7 +1755,9 @@ fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>
                 let mut job = egui::text::LayoutJob::default();
                 for line in text.split_inclusive('\n') {
                     let lower = line.trim_start().to_ascii_lowercase();
-                    let color = if lower.starts_with("error") || lower.starts_with("fatal") || lower.starts_with("failed") { RED }
+                    let color = if line.starts_with("- ") { RED }
+                        else if line.starts_with("+ ") { GREEN }
+                        else if lower.starts_with("error") || lower.starts_with("fatal") || lower.starts_with("failed") { RED }
                         else if lower.starts_with("warning") { Color32::from_rgb(224, 184, 104) }
                         else if lower.starts_with("finished") || lower.starts_with("success") || lower.starts_with("exit: exit code: 0") || lower.starts_with("exit: exit status: 0") { GREEN }
                         else if lower.starts_with("compiling") || lower.starts_with("running") || lower.starts_with("checking") { PURPLE }

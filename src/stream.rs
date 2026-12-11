@@ -143,9 +143,12 @@ impl Decoder {
         let mut prefix = Vec::new();
         for slot in self.calls.iter().take(self.calls.len().saturating_sub(1)) {
             let Some(call) = slot else { break; };
-            if call.id.trim().is_empty() || call.name != "write_file" { break; }
+            if call.id.trim().is_empty() || !crate::editing::is_mutation(&call.name) { break; }
             let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else { break; };
-            if !args.is_object() || args["path"].as_str().is_none_or(|p| p.is_empty()) || !args["content"].is_string() { break; }
+            if !args.is_object() || args["path"].as_str().is_none_or(|p| p.is_empty()) { break; }
+            if call.name == "write_file" {
+                if !args["content"].is_string() { break; }
+            } else if crate::editing::parse(&call.name, &args).is_err() { break; }
             prefix.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":args.to_string()}}));
         }
         prefix
