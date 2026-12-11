@@ -22,17 +22,49 @@ if ((Test-Path $server) -and -not $Force) {
     Write-Host 'Use -Force to replace it or switch backend.'
     return
 }
-$tag = if ($Release -eq 'latest') { 'latest' } else { 'tags/' + [Uri]::EscapeDataString($Release) }
-$releaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/$tag" -Headers @{ 'User-Agent' = 'Agenthera-runtime-setup' }
-$pattern = if ($Backend -eq 'cuda') { '^llama-b[0-9]+-bin-win-cuda-12\.4-x64\.zip$' } else { '^llama-b[0-9]+-bin-win-cpu-x64\.zip$' }
-$asset = @($releaseInfo.assets | Where-Object { $_.name -match $pattern })
-if ($asset.Count -ne 1) { throw "No unique $Backend Windows x64 archive in release $($releaseInfo.tag_name)." }
-$assets = @($asset[0])
-if ($Backend -eq 'cuda') {
-    $cuda = @($releaseInfo.assets | Where-Object { $_.name -eq 'cudart-llama-bin-win-cuda-12.4-x64.zip' })
-    if ($cuda.Count -ne 1) { throw 'Matching CUDA runtime archive not found.' }
-    $assets += $cuda[0]
+$api = 'https://api.github.com/repos/ggml-org/llama.cpp/releases'
+$headers = @{ 'User-Agent' = 'Agenthera-runtime-setup'; 'Accept' = 'application/vnd.github+json' }
+
+function Get-RuntimeAssets($info) {
+    $suffix = if ($Backend -eq 'cuda') { 'win-cuda-12.4-x64.zip' } else { 'win-cpu-x64.zip' }
+    $pattern = '^llama-.+-bin-' + [regex]::Escape($suffix) + '$'
+    $serverAssets = @($info.assets | Where-Object { $_.name -match $pattern })
+    if ($serverAssets.Count -ne 1) { return }
+    if ($Backend -eq 'cuda') {
+        $cudaAssets = @($info.assets | Where-Object { $_.name -match '^cudart-llama(?:-.+)?-bin-win-cuda-12\.4-x64\.zip$' })
+        if ($cudaAssets.Count -ne 1) { return }
+        return @($serverAssets[0], $cudaAssets[0])
+    }
+    return @($serverAssets[0])
 }
+
+$releaseInfo = $null
+$assets = @()
+if ($Release -eq 'latest') {
+    # GitHub's latest designation can point to a source-only release, not a binary build.
+    for ($page = 1; $page -le 5 -and $null -eq $releaseInfo; $page++) {
+        $releases = @(Invoke-RestMethod -Uri "$($api)?per_page=10&page=$page" -Headers $headers)
+        if ($releases.Count -eq 0) { break }
+        foreach ($candidate in $releases) {
+            if ($candidate.draft -or $candidate.prerelease) { continue }
+            $selected = @(Get-RuntimeAssets $candidate)
+            if ($selected.Count -gt 0) {
+                $releaseInfo = $candidate
+                $assets = $selected
+                break
+            }
+        }
+    }
+} else {
+    $candidate = Invoke-RestMethod -Uri "$api/tags/$([Uri]::EscapeDataString($Release))" -Headers $headers
+    $assets = @(Get-RuntimeAssets $candidate)
+    if ($assets.Count -gt 0) { $releaseInfo = $candidate }
+}
+if ($null -eq $releaseInfo) {
+    throw "No compatible $Backend Windows x64 binary release found for '$Release'. Specify a build tag with -Release."
+}
+$asset = @($assets[0])
+Write-Host "Selected llama.cpp $($releaseInfo.tag_name) ($Backend)"
 $id = [Guid]::NewGuid().ToString('N')
 $stage = Join-Path $root ".runtime-install-$id"
 $backup = Join-Path $root ".runtime-backup-$id"
