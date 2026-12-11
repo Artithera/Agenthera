@@ -111,6 +111,9 @@ impl Memory {
         if bytes.len() > MAX_FILE { return Err("Agent memory exceeds size limit.".into()); }
         crate::agent::write_private(&safe_file(&self.dir, "agent-memory.json")?, &bytes)
     }
+    pub fn essential_context(&self) -> String {
+        format!("Project objective: {}\nProject conventions: {}", excerpt(&self.profile.objective, 256), excerpt(&self.profile.instructions, 256))
+    }
     pub fn context(&self, budget: usize) -> String {
         let header = format!("Objective: {}\nInstructions: {}\nCurated memory: {}\n",
             excerpt(&self.profile.objective, budget / 3), excerpt(&self.profile.instructions, budget / 3),

@@ -50,15 +50,22 @@ pub struct Context {
     force: bool,
     count: u32,
     original_user: Value,
+    fallback_user: Option<Value>,
     notes: Vec<String>,
 }
 impl Context {
-    pub fn new(capacity: u32, messages: &[Value]) -> Self {
+    pub fn new(capacity: u32, messages: &[Value], fallback: Option<String>) -> Self {
         let original_user = messages.iter().rev().find(|m| role(m) == "user").cloned().unwrap_or_else(|| json!({"role":"user","content":""}));
-        Self { capacity: capacity as u64, scale: 1000, force: false, count: 0, original_user, notes: Vec::new() }
+        Self { capacity: capacity as u64, scale: 1000, force: false, count: 0, original_user, fallback_user: fallback.map(|text| json!({"role":"user","content":text})), notes: Vec::new() }
     }
     pub fn count(&self) -> u32 { self.count }
     pub fn request_compaction(&mut self) { self.force = true; }
+    pub fn reject_overflow(&mut self) {
+        self.force = true;
+        // Providers without usage reports can still reject an underestimated
+        // prompt. Reserve more conservatively on the bounded retry.
+        self.scale = self.scale.saturating_mul(115).div_ceil(100).min(8000);
+    }
     pub fn observe(&mut self, estimated: u64, total: u64, completion: Option<u64>) {
         if let Some(completion) = completion {
             let actual = total.saturating_sub(completion);
@@ -115,6 +122,9 @@ impl Context {
             } else { groups.push(vec![message.clone()]); }
         }
         let target = (self.capacity * 70 / 100).min(threshold.saturating_sub(reserve));
+        if self.tokens(&[system.clone(), self.checkpoint_user()], tools) > target {
+            if let Some(fallback) = self.fallback_user.take() { self.original_user = fallback; }
+        }
         let mut kept = 0;
         for index in (0..groups.len()).rev() {
             let mut candidate = vec![system.clone(), self.checkpoint_user()];
@@ -134,6 +144,8 @@ impl Context {
                 let index = groups.len() - kept;
                 self.push_note(describe_group(&groups[index]));
                 kept -= 1;
+            } else if let Some(fallback) = self.fallback_user.take() {
+                self.original_user = fallback;
             } else if !self.notes.is_empty() {
                 self.notes.remove(0);
             } else { break; }
@@ -205,7 +217,7 @@ mod tests {
             json!({"role":"tool","tool_call_id":"old","content":"Wrote 9000 bytes to a.rs"}),
             json!({"role":"assistant","tool_calls":[{"id":"recent","function":{"name":"read_file","arguments":"{\"path\":\"b.rs\"}"}}]}),
             json!({"role":"tool","tool_call_id":"recent","content":"fn main() {}"})];
-        let mut context = Context::new(4096, &messages);
+        let mut context = Context::new(4096, &messages, None);
         let used = context.prepare(&mut messages, &[], Some(512)).unwrap();
         assert!(used < 4096 * 95 / 100);
         assert_eq!(context.count(), 1);
@@ -219,6 +231,15 @@ mod tests {
         context.observe(used, 4000, Some(200));
         assert!(context.prepare(&mut messages, &[], Some(512)).is_ok());
         assert_eq!(context.count(), 2);
+    }
+    #[test]
+    fn huge_inventory_does_not_displace_original_request() {
+        let mut messages = vec![json!({"role":"system","content":"policy"}),
+            json!({"role":"user","content":format!("Exact current request\n{}", "inventory ".repeat(3000))})];
+        let mut context = Context::new(4096, &messages, Some("Exact current request\nInventory compacted; inspect the workspace.".into()));
+        assert!(context.prepare(&mut messages, &[], Some(1024)).is_ok());
+        assert!(messages[1]["content"].as_str().unwrap().contains("Exact current request"));
+        assert!(messages[1]["content"].as_str().unwrap().contains("Inventory compacted"));
     }
     #[test]
     fn pages_preserve_utf8_and_offsets() {

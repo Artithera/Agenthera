@@ -1058,7 +1058,7 @@ impl Agenthera {
                                                 if tool.draft { preview.as_ref().and_then(|p| p.content.as_deref()) }
                                                 else { message.text.split_once("\n\n").map(|(_, text)| text) }
                                             } else if tool.title.starts_with("Read ") {
-                                                if tool.success { tool.output.as_deref().map(|text| text.strip_suffix("\n[Output truncated]").unwrap_or(text)) } else { Some(tool.live_output.as_str()) }
+                                                if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
                                             let lines = source.map(source_line_count);
                                             let title = if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
@@ -1094,7 +1094,9 @@ impl Agenthera {
                                                     if let Some(output) = &tool.output {
                                                         muted(ui, "Result");
                                                         if let Some(path) = tool.title.strip_prefix("Read ").filter(|_| tool.success) {
-                                                            file_output(ui, "result", output, Some(path));
+                                                            let (source, footer) = read_page_parts(output);
+                                                            file_output(ui, "result", source, Some(path));
+                                                            if let Some(footer) = footer { muted(ui, footer); }
                                                         } else { plain_output(ui, "result", output); }
                                                     }
                                                 });
@@ -1640,6 +1642,18 @@ fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, 
         .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
 }
 
+fn read_page_parts(text: &str) -> (&str, Option<&str>) {
+    if let Some(source) = text.strip_suffix("\n[Output truncated]") { return (source, Some("[Output truncated]")); }
+    if let Some((source, tail)) = text.rsplit_once("\n[Output truncated; next byte offset: ") {
+        if let Some((next, total)) = tail.strip_suffix(']').and_then(|tail| tail.split_once("; total bytes: ")) {
+            if next.parse::<u64>().is_ok() && total.parse::<u64>().is_ok() {
+                return (source, Some(&text[source.len()+1..]));
+            }
+        }
+    }
+    (text, None)
+}
+
 fn source_line_count(text: &str) -> usize {
     // Count physical source lines, not visual rows, JSON escapes or the empty
     // cursor position after a final line ending.
@@ -1933,6 +1947,9 @@ mod activity_tests {
         assert_eq!(source_line_count("a\r\nb\r\n"), 2);
         assert_eq!(source_line_count("a\n\nb"), 3);
         assert_eq!(source_line_count("a very long line"), 1);
+        let (source, footer) = read_page_parts("a\nb\n[Output truncated; next byte offset: 3; total bytes: 10]");
+        assert_eq!(source_line_count(source), 2);
+        assert!(footer.unwrap().contains("next byte offset: 3"));
         let preview = write_preview(r#"{"path":"site.css","content":"a\n\nb"#).unwrap();
         assert_eq!(source_line_count(preview.content.as_deref().unwrap()), 3);
     }

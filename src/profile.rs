@@ -25,13 +25,17 @@ fn decode(path: &Path) -> Result<image::RgbaImage, String> {
     let source = reader.decode().map_err(|e| format!("Unsupported or invalid image: {e}"))?;
     Ok(source.resize_to_fill(SIZE, SIZE, image::imageops::FilterType::Triangle).to_rgba8())
 }
-fn circular(mut image: image::RgbaImage) -> egui::ColorImage {
+fn circular_mask(mut image: image::RgbaImage) -> image::RgbaImage {
     let radius = SIZE as f32 / 2.0;
     for (x, y, pixel) in image.enumerate_pixels_mut() {
         let distance = ((x as f32 + 0.5 - radius).powi(2) + (y as f32 + 0.5 - radius).powi(2)).sqrt();
         let coverage = (radius - distance + 0.5).clamp(0.0, 1.0);
         pixel[3] = (pixel[3] as f32 * coverage).round() as u8;
     }
+    image
+}
+fn circular(image: image::RgbaImage) -> egui::ColorImage {
+    let image = circular_mask(image);
     egui::ColorImage::from_rgba_unmultiplied([SIZE as usize, SIZE as usize], image.as_raw())
 }
 #[derive(Default)]
@@ -95,9 +99,9 @@ mod tests {
     #[test]
     fn picture_is_cropped_and_circular() {
         let src = image::RgbaImage::from_pixel(SIZE, SIZE, image::Rgba([255, 255, 255, 255]));
-        let result = circular(src);
-        assert_eq!(result.size, [128, 128]);
-        assert_eq!(result.pixels[0].a(), 0);
-        assert_eq!(result.pixels[64 * 128 + 64].a(), 255);
+        let result = circular_mask(src);
+        assert_eq!(result.dimensions(), (128, 128));
+        assert_eq!(result.get_pixel(0, 0)[3], 0);
+        assert_eq!(result.get_pixel(64, 64)[3], 255);
     }
 }
