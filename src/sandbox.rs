@@ -21,7 +21,7 @@ fn redirected(m: &fs::Metadata) -> bool {
     #[cfg(windows)] { use std::os::windows::fs::MetadataExt; m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0 }
     #[cfg(not(windows))] { m.file_type().is_symlink() }
 }
-fn single_link(path: &Path, metadata: &fs::Metadata) -> Result<bool, String> {
+pub(crate) fn single_link(path: &Path, metadata: &fs::Metadata) -> Result<bool, String> {
     #[cfg(unix)] {
         use std::os::unix::fs::MetadataExt;
         let _ = path;

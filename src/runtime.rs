@@ -15,6 +15,7 @@ pub struct Settings {
     pub executable: String,
     pub model_dir: String,
     pub model_path: String,
+    pub projector_path: String,
     pub context: u32,
     pub gpu_layers: u32,
     pub threads: u32,
@@ -64,7 +65,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             executable: default_executable(),
-            model_dir: "models".into(), model_path: String::new(),
+            model_dir: "models".into(), model_path: String::new(), projector_path: String::new(),
             context: 4096, gpu_layers: 99,
             threads: std::thread::available_parallelism().map(|n| (n.get() / 2).max(1) as u32).unwrap_or(4),
             batch: 256, flash: false,
@@ -283,6 +284,12 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
     let exe = fs::canonicalize(&exe_path).map_err(|e| format!(
         "llama-server not found at {}: {e}. Install the runtime into the root runtime directory.", exe_path.display()))?;
     let mut cmd = Command::new(&exe);
+    if !settings.projector_path.trim().is_empty() {
+        let projector = resolve(&settings.projector_path).canonicalize()
+            .map_err(|e| format!("Vision projector: {e}"))?;
+        if !projector.is_file() { return Err("Select a vision projector file.".into()); }
+        cmd.arg("--mmproj").arg(projector);
+    }
     cmd.arg("--model").arg(&model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string(),
             "--ctx-size", &settings.context.to_string(),

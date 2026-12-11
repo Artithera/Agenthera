@@ -172,6 +172,30 @@ This cycle continues until the model produces its final response, the task is st
 | read_file | Read UTF-8 text from an existing workspace file |
 | write_file | Create or replace a text file inside the workspace |
 | run_command | Execute a program with separate arguments and optional workspace relative cwd |
+| screenshot | Render workspace HTML, check text and inspect a viewport or a cropped region |
+
+### Verification and visual review
+
+After an interactive write, edit, patch or command marked `purpose=change`, Agenthera requires successful tests and a smoke check before reporting completion. The model chooses commands and labels their purpose as `inspect`, `change`, `test` or `smoke`. Agenthera checks exit status. It cannot judge whether the chosen command covers the requested behavior. Each new edit resets both checks. A premature final answer prompts one reminder. If checks remain blocked, the turn ends with incomplete verification. Read only conversations and Semantic rules are unaffected.
+
+For a local HTML page, the model can call `screenshot` with arguments like these.
+
+```json
+{
+  "path": "index.html",
+  "width": 390,
+  "height": 844,
+  "scroll_y": 320,
+  "crop": { "x": 16, "y": 80, "width": 358, "height": 240 },
+  "expect_text": "Add to cart"
+}
+```
+
+Only `path` is required. The default viewport is 1280 by 800. Crop coordinates are viewport pixels after scrolling. A nonblank render with successful local asset requests counts as a smoke check. An optional case sensitive assertion against the rendered body text also counts as a test. This assertion covers the document independently of the crop. Check the reported document size and horizontal overflow when refining responsive layouts.
+
+Each capture requires approval and a system installation of Edge, Chrome or Chromium. Approve only trusted pages. Scripts run in a fresh browser profile outside the CLI sandbox. A temporary loopback server serves the HTML and supported local assets. Browser policies restrict external requests, but network isolation is not guaranteed. Remote assets and applications requiring a backend may render incompletely.
+
+The six most recent previews per chat appear in tool cards until restart. For visual model input, configure the matching **Vision projector path** for managed llama.cpp or enable **Send screenshot images to this vision model** for a compatible external server. The latest preview goes to the next model request only. Text models receive measurements and check results. Pixels are excluded from chat history and workspace memory.
 
 File operations resolve relative paths against the workspace root, not a previous command's directory. Absolute paths are also accepted if canonical containment checks confirm that they are inside the workspace; absolute writes require confirmation. write_file creates missing parent directories inside the workspace after the applicable approval, without requiring a separate command. Invalid or external paths remain rejected.
 

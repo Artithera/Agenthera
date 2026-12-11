@@ -72,7 +72,12 @@ struct Message {
     text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool, meter: StreamMeter,
 }
 #[derive(Clone, Serialize, Deserialize)]
-struct ToolCard { id: u64, title: String, name: String, draft: bool, live_output: String, output: Option<String>, success: bool, review: Option<String>, output_meter: StreamMeter }
+struct ToolCard {
+    id: u64, title: String, name: String, draft: bool, live_output: String,
+    output: Option<String>, success: bool, review: Option<String>, output_meter: StreamMeter,
+    #[serde(skip)]
+    screenshot: Option<egui::TextureHandle>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct SubagentCard {
     id: u64,
@@ -166,7 +171,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter,
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
-                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default() }),
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), screenshot: None }),
             });
         }
     }
@@ -187,7 +192,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
-                    output: None, success: false, review: None, output_meter: StreamMeter::default() }),
+                    output: None, success: false, review: None, output_meter: StreamMeter::default(), screenshot: None }),
             });
         }
     }
@@ -503,6 +508,7 @@ impl Agenthera {
             config.model = connection.model.clone();
             config.api_key = Some(connection.key.clone());
             config.context_capacity = connection.context;
+            config.vision = !self.runtime_settings.projector_path.trim().is_empty();
         }
         if self.inference_gate.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             self.status = "Semantic Engine is using the model; stop its task or retry when idle.".into();
@@ -567,7 +573,7 @@ impl Agenthera {
         self.mark_history(self.selected, true);
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self, ctx: &egui::Context) {
         let started = Instant::now();
         let mut received = false;
         for _ in 0..512 {
@@ -648,6 +654,16 @@ impl Agenthera {
                 Event::ToolReview { id, detail } => {
                     if let Some(tool) = self.sessions[self.selected].active_tool(id) {
                         tool.review = Some(detail);
+                    }
+                }
+                Event::Screenshot { id, image } => {
+                    let chat = &mut self.sessions[self.selected];
+                    if let Some(tool) = chat.active_tool(id) {
+                        tool.screenshot = Some(ctx.load_texture(format!("preview-{id}"), image, egui::TextureOptions::LINEAR));
+                    }
+                    for card in chat.messages.iter_mut().rev().filter_map(|m| m.tool.as_mut())
+                        .filter(|t| t.screenshot.is_some()).skip(6) {
+                        card.screenshot = None;
                     }
                 }
                 Event::ToolFinished { id, detail, success } => {
@@ -1101,6 +1117,9 @@ impl Agenthera {
                                                             file_output(ui, "live_output", &tool.live_output, Some(path));
                                                         } else { plain_output(ui, "live_output", &tool.live_output); }
                                                     }
+                                                    if let Some(texture) = &tool.screenshot {
+                                                        ui.add(egui::Image::new(texture).max_width(ui.available_width()).shrink_to_fit());
+                                                    }
                                                     if let Some(output) = &tool.output {
                                                         muted(ui, "Result");
                                                         if let Some(path) = tool.title.strip_prefix("Read ").filter(|_| tool.success) {
@@ -1200,6 +1219,7 @@ impl Agenthera {
                                         self.runtime_settings.executable = runtime::default_executable();
                                         self.runtime_settings.model_dir = "models".into();
                                         self.runtime_settings.model_path.clear();
+                                        self.runtime_settings.projector_path.clear();
                                         self.models = runtime::models("models").unwrap_or_default();
                                     }
                                     ui.label("Model library directory");
@@ -1227,6 +1247,8 @@ impl Agenthera {
                                     }
                                     ui.label("GGUF model path");
                                     ui.add(egui::TextEdit::singleline(&mut self.runtime_settings.model_path).desired_width(f32::INFINITY));
+                                    ui.label("Vision projector path (optional)");
+                                    ui.add(egui::TextEdit::singleline(&mut self.runtime_settings.projector_path).hint_text("Matching mmproj GGUF for screenshot input").desired_width(f32::INFINITY));
                                     section(ui, "MODEL LOAD PARAMETERS");
                                     ui.horizontal(|ui| {
                                         ui.label("Context tokens");
@@ -1252,6 +1274,7 @@ impl Agenthera {
                                     ui.add(egui::TextEdit::singleline(&mut self.config.endpoint).desired_width(f32::INFINITY));
                                     ui.label("Model ID");
                                     ui.text_edit_singleline(&mut self.config.model);
+                                    ui.checkbox(&mut self.config.vision, "Send screenshot images to this vision model");
                                     ui.horizontal(|ui| { ui.label("Model context capacity"); ui.add(egui::DragValue::new(&mut self.config.context_capacity).range(512..=262144).speed(256)); });
                                     muted(ui, "Match the external server context window. Managed models use the loaded runtime capacity automatically.");
                                     muted(ui, "Optional API key: AGENTHERA_API_KEY environment variable.");
@@ -1870,7 +1893,7 @@ fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>
 
 impl eframe::App for Agenthera {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain();
+        self.drain(ctx);
         self.checkpoint_history();
         self.runtime.poll();
         self.files.poll();

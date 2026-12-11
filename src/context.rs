@@ -31,7 +31,7 @@ fn describe_group(group: &[Value]) -> String {
             let path = args["path"].as_str().or_else(|| args["program"].as_str()).unwrap_or("");
             let result = group.iter().skip(1).find(|m| m["tool_call_id"] == call["id"])
                 .and_then(|m| m["content"].as_str()).unwrap_or("No recorded result");
-            let detail = if crate::editing::is_mutation(name) || name == "run_command" || result.starts_with("Error:") {
+            let detail = if crate::editing::is_mutation(name) || matches!(name, "run_command" | "screenshot") || result.starts_with("Error:") {
                 excerpt(result, 280)
             } else {
                 format!("returned {} bytes; original result compacted, reread relevant pages if needed", result.len())

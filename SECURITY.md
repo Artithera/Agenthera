@@ -29,6 +29,8 @@ Maintainers should assess the report, coordinate remediation and agree on an app
 
 Agenthera's GUI, model runtime and direct file tools operate with the permissions of the account running it. CLI command execution requires an operating system sandbox: Windows Sandbox or Linux Bubblewrap. No unrestricted host fallback is provided.
 
+The interactive HTML preview requires separate approval for each capture. It starts a system browser with a temporary profile outside the command sandbox. Only approve trusted pages and assets. Browser script execution and network access do not have the isolation guarantees of sandboxed commands. The page can load supported local web assets through a temporary loopback server. Screenshots can include private information and are shared with the configured model when vision input is enabled.
+
 Managed llama.cpp binds to the loopback interface, uses a generated API key and is controlled by the runtime manager. External inference endpoints must be trusted: conversation content, tool results and review requests are transmitted to the configured endpoint. The current HTTP transport does not provide HTTPS.
 
 Workspace file tools validate paths and apply approval policies. CLI commands can execute arbitrary code, including project scripts, build hooks and dependencies, only inside the selected OS sandbox. Networking is disabled; writable workspace changes persist and may influence future host builds. The preflight rejects links, special files and nested Linux mounts, but path checks do not eliminate concurrent host filesystem races. Windows guest output is untrusted; a failed VM shutdown or abrupt host exit may require manual session cleanup.
