@@ -156,6 +156,8 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
     let definitions = tools();
 
     let max_rounds = config.max_rounds.clamp(1, 128);
+    let mut output_budget = config.max_tokens.clamp(1, 32768);
+    let mut length_retries = 0;
     for round in 1..=max_rounds {
         check_cancel(cancel)?;
         let _ = tx.send(Event::RoundStarted);
@@ -163,7 +165,7 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
         let mut request = json!({"model":config.model,"messages":messages,
             "tools":definitions,"tool_choice":"auto","stream":true,
             "stream_options":{"include_usage":true},
-            "temperature":config.temperature,"top_p":config.top_p,"max_tokens":config.max_tokens});
+            "temperature":config.temperature,"top_p":config.top_p,"max_tokens":output_budget});
         if config.managed {
             request["top_k"] = json!(config.top_k);
             request["min_p"] = json!(config.min_p);
@@ -188,6 +190,25 @@ fn run(config: &Config, history: Vec<Value>, tx: &mpsc::Sender<Event>, cancel: &
         })?;
         check_cancel(cancel)?;
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
+        if completion.length_limited {
+            let _ = tx.send(Event::RoundTools);
+            for id in tool_ids.into_iter().filter(|id| *id != 0) {
+                let _ = tx.send(Event::ToolFinished { id, detail: "Output token limit reached; incomplete call discarded without execution.".into(), success: false });
+            }
+            if length_retries >= 3 || round == max_rounds {
+                return Err("Model reached its output token limit repeatedly. Increase context/output limits or request smaller file operations. No incomplete calls were executed.".into());
+            }
+            length_retries += 1;
+            output_budget = output_budget.saturating_mul(2).min(32768);
+            status(tx, format!("Output limit reached. Retrying unfinished model request with up to {output_budget} output tokens (retry {length_retries}/3)."));
+            // Do not send incomplete tool calls back to the model or repeat earlier executed tools.
+            // A system reminder is attached to the original system message to preserve role ordering.
+            messages[0]["content"] = json!(format!("{}\nThe previous generation hit its output limit. Retry the unfinished step using concise reasoning and smaller independent tool calls. Do not repeat successful earlier operations.",
+                messages[0]["content"].as_str().unwrap_or("")));
+            continue;
+        }
+        length_retries = 0;
+        output_budget = config.max_tokens.clamp(1, 32768);
         let answer = completion.answer;
         let calls = completion.calls;
         if calls.is_empty() {

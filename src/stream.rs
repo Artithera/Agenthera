@@ -80,6 +80,7 @@ pub struct Completion {
     pub answer: String,
     pub calls: Vec<Value>,
     pub usage: Option<u64>,
+    pub length_limited: bool,
 }
 
 #[derive(Default)]
@@ -131,6 +132,9 @@ impl Decoder {
             return Err("Model stream ended before completion.".into());
         }
         self.text.content("", true, publish);
+        if self.finish.as_deref() == Some("length") {
+            return Ok(Completion { answer: self.text.answer, calls: Vec::new(), usage: self.usage, length_limited: true });
+        }
         if !self.calls.is_empty() && !matches!(self.finish.as_deref(), Some("tool_calls" | "stop")) {
             return Err("Model did not finish generating tool calls. No incomplete calls were executed.".into());
         }
@@ -141,7 +145,7 @@ impl Decoder {
             if !args.is_object() { return Err("Tool arguments must be a JSON object.".into()); }
             Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
         }).collect::<Result<Vec<_>, String>>()?;
-        Ok(Completion { answer: self.text.answer, calls, usage: self.usage })
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, length_limited: false })
     }
 }
 
@@ -176,10 +180,13 @@ pub fn read_with_tools(
         if let Some(s) = msg["content"].as_str() { text.content(s, true, &mut publish); }
         let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
         if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
-        if !calls.is_empty() && matches!(choice["finish_reason"].as_str(), Some("length" | "content_filter")) {
+        if choice["finish_reason"].as_str() == Some("length") {
+            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), length_limited: true });
+        }
+        if !calls.is_empty() && choice["finish_reason"].as_str() == Some("content_filter") {
             return Err("Incomplete tool calls were not executed.".into());
         }
-        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64() });
+        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), length_limited: false });
     }
     let mut decoder = Decoder::default();
     let mut line = String::new();
@@ -270,6 +277,8 @@ mod tests {
             delta(json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"run_command","arguments":"{"}}]})),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]})
         ], true);
-        assert!(read(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{}).is_err());
+        let limited = read(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{}).unwrap();
+        assert!(limited.length_limited);
+        assert!(limited.calls.is_empty());
     }
 }

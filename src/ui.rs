@@ -12,7 +12,7 @@ const BG: Color32 = Color32::from_rgb(14, 15, 19);
 const SIDE: Color32 = Color32::from_rgb(19, 20, 25);
 const CARD: Color32 = Color32::from_rgb(28, 29, 35);
 const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
-const ACTIVITY_MAX_HEIGHT: f32 = 300.0;
+const ACTIVITY_MAX_HEIGHT: f32 = 600.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -739,7 +739,7 @@ impl Agenthera {
                                                 }
                                                 if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
                                                     muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Raw model output" });
-                                                    plain_output(ui, "subagent_response", &agent.response);
+                                                    highlighted_output(ui, "subagent_response", &agent.response, Some("json"));
                                                 }
                                                 if let Some(result) = &agent.result {
                                                     if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
@@ -765,8 +765,12 @@ impl Agenthera {
                                                     muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
                                                     if tool.draft && tool.name == "write_file" {
                                                         if let Some(preview) = write_preview(&message.text) {
-                                                            plain_output(ui, "arguments", &preview);
-                                                        } else { plain_output(ui, "arguments", &message.text); }
+                                                            source_output(ui, "arguments", &preview);
+                                                        } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
+                                                    } else if tool.title.starts_with("Write ") {
+                                                        source_output(ui, "arguments", &message.text);
+                                                    } else if tool.draft {
+                                                        highlighted_output(ui, "arguments", &message.text, Some("json"));
                                                     } else { plain_output(ui, "arguments", &message.text); }
                                                     if !tool.live_output.is_empty() {
                                                         muted(ui, if tool.output.is_none() { "Live output" } else { "Partial output" });
@@ -774,7 +778,9 @@ impl Agenthera {
                                                     }
                                                     if let Some(output) = &tool.output {
                                                         muted(ui, "Result");
-                                                        plain_output(ui, "result", output);
+                                                        if let Some(path) = tool.title.strip_prefix("Read ") {
+                                                            highlighted_output(ui, "result", output, Path::new(path).extension().and_then(|e| e.to_str()));
+                                                        } else { plain_output(ui, "result", output); }
                                                     }
                                                 });
                                             }
@@ -1049,7 +1055,7 @@ fn centered(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui)) 
 }
 
 fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
-    CommonMarkViewer::new().show(ui, cache, text);
+    CommonMarkViewer::new().syntax_theme_dark("base16-ocean.dark").show(ui, cache, text);
 }
 
 fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32) {
@@ -1065,7 +1071,8 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
 
 fn activity_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     // One bounded vertical scroll area per activity; header stays visible.
-    egui::ScrollArea::vertical().id_salt("activity_body").max_height(ACTIVITY_MAX_HEIGHT)
+    let height = (ui.ctx().content_rect().height() * 0.65).clamp(300.0, ACTIVITY_MAX_HEIGHT);
+    egui::ScrollArea::vertical().id_salt("activity_body").max_height(height)
         .auto_shrink([false, true]).stick_to_bottom(true).show(ui, body);
 }
 
@@ -1116,7 +1123,43 @@ fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     });
 }
 
+fn source_output(ui: &mut egui::Ui, id: &str, text: &str) {
+    if let Some((path, source)) = text.split_once("\n\n") {
+        muted(ui, path);
+        highlighted_output(ui, id, source, Path::new(path).extension().and_then(|e| e.to_str()));
+    } else { plain_output(ui, id, text); }
+}
+
+fn highlighted_job(text: &str, language: &str) -> egui::text::LayoutJob {
+    use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings};
+    use std::sync::OnceLock;
+    static SYNTAX: OnceLock<SyntaxSet> = OnceLock::new();
+    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
+    let syntaxes = SYNTAX.get_or_init(SyntaxSet::load_defaults_newlines);
+    let themes = THEMES.get_or_init(ThemeSet::load_defaults);
+    let syntax = syntaxes.find_syntax_by_token(language).unwrap_or_else(|| syntaxes.find_syntax_plain_text());
+    let mut highlighter = HighlightLines::new(syntax, &themes.themes["base16-ocean.dark"]);
+    let mut job = egui::text::LayoutJob::default();
+    for line in LinesWithEndings::from(text) {
+        match highlighter.highlight_line(line, syntaxes) {
+            Ok(spans) => for (style, span) in spans {
+                job.append(span, 0.0, egui::text::TextFormat {
+                    font_id: FontId::monospace(13.0),
+                    color: Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b),
+                    ..Default::default()
+                });
+            },
+            Err(_) => job.append(line, 0.0, egui::text::TextFormat { font_id: FontId::monospace(13.0), color: TEXT, ..Default::default() }),
+        }
+    }
+    job
+}
+
 fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
+    highlighted_output(ui, id, text, None);
+}
+
+fn highlighted_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>) {
     ui.push_id(id, |ui| {
         Frame::default().fill(TEXT_BLOCK).corner_radius(5).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1127,7 +1170,30 @@ fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
                 });
             });
             ui.add_space(3.0);
-            ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0)).wrap());
+            if let Some(language) = language {
+                // Cache unchanged output between frames; only new streamed text is highlighted.
+                let key = ui.id().with("highlighted");
+                let job = ui.ctx().data_mut(|data| {
+                    let cached = data.get_temp::<(String, String, egui::text::LayoutJob)>(key);
+                    if let Some((old, lang, job)) = cached {
+                        if old == text && lang == language { return job; }
+                    }
+                    let job = highlighted_job(text, language);
+                    data.insert_temp(key, (text.to_owned(), language.to_owned(), job.clone()));
+                    job
+                });
+                ui.add(egui::Label::new(job).wrap());
+            } else {
+                for line in text.split_inclusive('\n') {
+                    let lower = line.trim_start().to_ascii_lowercase();
+                    let color = if lower.starts_with("error") || lower.starts_with("fatal") || lower.starts_with("failed") { RED }
+                        else if lower.starts_with("warning") { Color32::from_rgb(224, 184, 104) }
+                        else if lower.starts_with("finished") || lower.starts_with("success") || lower.starts_with("exit: exit code: 0") || lower.starts_with("exit: exit status: 0") { GREEN }
+                        else if lower.starts_with("compiling") || lower.starts_with("running") || lower.starts_with("checking") { PURPLE }
+                        else { TEXT };
+                    ui.add(egui::Label::new(RichText::new(line.trim_end_matches('\n')).monospace().size(13.0).color(color)).wrap());
+                }
+            }
         });
     });
 }

@@ -133,6 +133,7 @@ fn infer(config: &Config, payload: String, cancel: &AtomicBool, publish: impl Fn
     let response = req.send_string(&body.to_string()).map_err(|e| format!("Review inference failed: {e}"))?;
     let event_stream = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
     let result = stream::read(response.into_reader(), event_stream, cancel, publish)?;
+    if result.length_limited { return Err("Review reached its output token limit; manual approval required.".into()); }
     if !result.calls.is_empty() { return Err("Review agent returned an unexpected tool call.".into()); }
     Ok(ResultData { verdict: parse(&result.answer)?, usage: result.usage })
 }
