@@ -26,6 +26,8 @@ Right click a conversation to rename, pin, duplicate, copy its transcript or del
 
 ## Conversation interface
 
+Roboto is bundled as the default proportional interface font; code and terminal output retain a fixed width font. Native OS clipboard integration supports copying and pasting text between Agenthera and other applications.
+
 The chat and composer share a centered, responsive column. User messages align right, assistant messages align left, and tool calls and model exposed reasoning appear in expandable centered cards. Tool cards include submitted arguments, actual results and completion status. The composer supports Markdown source editing and a rendered Preview tab; chat messages render CommonMark with tables, lists, headings, emphasis and code blocks. Reasoning appears only when the provider exposes it as a field or explicit think tags. Responses and model exposed reasoning stream incrementally over server sent events. Tool calls are assembled and validated before execution. Providers returning ordinary JSON are supported, but their responses arrive at once.
 
 ## Auto Review

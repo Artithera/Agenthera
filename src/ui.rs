@@ -88,6 +88,15 @@ fn primary(ui: &mut egui::Ui, s: &str) -> egui::Response {
 
 impl Agenthera {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("Roboto".into(), Arc::new(egui::FontData::from_static(
+            include_bytes!("../assets/fonts/Roboto-Regular.ttf"),
+        )));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "Roboto".into());
+        // Keep the fixed width font for source code and terminal output.
+        fonts.families.entry(FontFamily::Monospace).or_default().push("Roboto".into());
+        cc.egui_ctx.set_fonts(fonts);
+
         let mut style = (*cc.egui_ctx.global_style()).clone();
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = BG;
