@@ -155,7 +155,7 @@ fn tools() -> Vec<Value> {
         tool("run_command", "Isolated command. Use a real executable and supported arguments. purpose: inspect, change source, test assertions, smoke behavior, or verify both. For HTML rendering use screenshot, not CLI commands or invented Node flags.",
             json!({"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}),
             &["program","args","purpose"]),
-        tool("screenshot", "Render workspace HTML and capture actual screenshot pixels for the activity card. Required after website edits. Nonblank checks smoke; expect_text adds a rendered text assertion. Use the real HTML entry page. Crop in viewport pixels.",
+        tool("screenshot", "Render workspace HTML and capture actual screenshot pixels for the activity card. Required after website edits. Nonblank checks smoke; optional expect_text checks literal text anywhere in the whole rendered document, not just the viewport. Matching normalizes case, Unicode and whitespace. Omit expect_text for visual capture alone. Use the real HTML entry page. Crop in viewport pixels.",
             screenshot::schema(), &["path"]),
     ]
 }
@@ -275,7 +275,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot on the actual HTML entry page; a CLI command cannot substitute for browser rendering. Include expect_text for a meaningful visible text assertion when applicable. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only with pixels.",
+        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot on the actual HTML entry page; a CLI command cannot substitute for browser rendering. Include expect_text for a meaningful rendered text assertion when applicable. A missing expected text assertion is not a screenshot capture failure; it checks the entire document, including below the fold. Do not retry by scrolling unless evidence suggests content loads on scroll. Inspect the expected literal and actual source or captured pixels instead. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only with pixels.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -694,8 +694,9 @@ impl Verification {
                 _ => {}
             }
         } else if job.name == "screenshot" {
-            self.smoked = result.success;
-            self.rendered = result.success && result.image.is_some();
+            let captured_mismatch = result.image.is_some() && output.starts_with("Error: Screenshot captured; rendered text assertion failed:");
+            self.smoked = result.success || captured_mismatch;
+            self.rendered = self.smoked && result.image.is_some();
             if args["expect_text"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                 self.tested = result.success;
             }
@@ -1568,6 +1569,18 @@ mod tests {
         let preview = screenshot::Preview::test_image();
         assert_eq!(record("screenshot", json!({"expect_text":"OK"}), true, Some(preview)), None);
         assert!(record("apply_anchored", json!({"path":"styles.css"}), true, None).unwrap().contains("screenshot"));
+    }
+
+    #[test]
+    fn screenshot_text_mismatch_preserves_render_evidence_but_fails_assertion() {
+        let mut state = Verification { changed: true, web_changed: true, ..Default::default() };
+        let job = ToolJob { id: String::new(), name: "screenshot".into(), args: Ok(json!({"path":"index.html","expect_text":"Welcome"})), activity_id: 1 };
+        state.record(Path::new("."), &job, &JobResult {
+            message: json!({"content":"Error: Screenshot captured; rendered text assertion failed: expected text missing."}),
+            success: false, image: Some(screenshot::Preview::test_image()),
+        });
+        assert!(state.rendered && state.smoked && !state.tested);
+        assert_eq!(state.missing(), Some("tests"));
     }
 
     #[test]
