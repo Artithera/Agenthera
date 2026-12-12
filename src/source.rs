@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{fmt::Write as _, fs, path::{Path, PathBuf}, sync::atomic::{AtomicBool, Ordering}};
 
 pub(crate) const READ_LIMIT: usize = 8 * 1024 * 1024;
-const MAX_EDITS: usize = 32;
+const SINGLE_PATCH: &str = "Exactly one patch per tool call: provide one range and one replacement string. Read the latest revision before each separate patch. No changes saved.";
 const MAX_NEW_BYTES: usize = 128 * 1024;
 
 fn hash(text: &str, digits: usize) -> String {
@@ -147,38 +147,28 @@ fn anchor_number(id: &str) -> Result<usize, String> {
 // All targets are known before any replacement text is generated. Validate
 // geometry without a snapshot, and exact hashes when a safe snapshot exists.
 fn validate_plan(ranges: &[Value], source: Option<&str>) -> Result<(), String> {
-    if ranges.is_empty() || ranges.len() > MAX_EDITS { return Err("Provide 1 to 32 anchored ranges.".into()); }
+    if ranges.len() != 1 { return Err(SINGLE_PATCH.into()); }
     let rows = source.map(lines);
-    let mut spans = Vec::with_capacity(ranges.len());
-    for (i, range) in ranges.iter().enumerate() {
-        let (first, last, op) = range_lines(range, |id| match &rows {
-            Some(rows) => resolve_target(rows, id),
-            None => target_number(id),
-        }).map_err(|e| format!("Range {}: {e} No changes saved.", i + 1))?;
-        let mut span = match op {
-            "replace" => (first - 1, last),
-            "insert_before" => (first - 1, first - 1),
-            _ => (last, last),
-        };
-        // The empty file has one addressable anchor but zero bytes.
-        if source == Some("") { span = (0, 0); }
-        for (j, prior) in spans.iter().copied().enumerate() {
-            if crate::editing::ranges_overlap(prior, span) {
-                return Err(format!("Ranges {} and {} overlap in the original revision. Declare disjoint ranges or combine them before generating texts. A full-file replacement must be the only range. No changes saved.", j + 1, i + 1));
-            }
-        }
-        spans.push(span);
+    range_lines(&ranges[0], |id| match &rows {
+        Some(rows) => resolve_target(rows, id),
+        None => target_number(id),
+    }).map_err(|e| format!("{e} No changes saved."))?;
+    Ok(())
+}
+
+pub(crate) fn validate_patch_count(args: &Value) -> Result<(), String> {
+    if args["ranges"].as_array().is_none_or(|a| a.len() != 1)
+        || args["texts"].as_array().is_none_or(|a| a.len() != 1) {
+        return Err(SINGLE_PATCH.into());
     }
     Ok(())
 }
 
 pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::editing::Patch, String> {
+    validate_patch_count(args)?;
     validate_revision(text, field(args, "revision")?)?;
     let ranges = args["ranges"].as_array().ok_or("Missing ranges array.")?;
     let texts = args["texts"].as_array().ok_or("texts must be an array of replacement strings.")?;
-    if ranges.is_empty() || ranges.len() > MAX_EDITS || ranges.len() != texts.len() {
-        return Err("Provide 1 to 32 anchored ranges and exactly one replacement string per range.".into());
-    }
     let rows = lines(text);
     let mut offsets = Vec::with_capacity(rows.len() + 1);
     offsets.push(0);
@@ -186,7 +176,6 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
     let crlf = text.contains("\r\n") && !text.as_bytes().iter().enumerate().any(|(i,b)| *b == b'\n' && (i == 0 || text.as_bytes()[i-1] != b'\r'));
     let eol = if crlf { "\r\n" } else { "\n" };
     let mut resolved = Vec::new();
-    let mut rejected = Vec::new();
     let mut total = 0usize;
     for (i, (edit, replacement)) in ranges.iter().zip(texts).enumerate() {
         let result = (|| -> Result<(usize, usize, String, usize), String> {
@@ -213,10 +202,10 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
             };
             Ok((range.0, range.1, new, i + 1))
         })();
-        match result { Ok(item) => resolved.push(item), Err(error) => rejected.push((i + 1, error)) }
+        resolved.push(result.map_err(|error| format!("{error} No changes saved."))?);
     }
     if total > MAX_NEW_BYTES { return Err("New text exceeds 128 KiB; split the patch.".into()); }
-    crate::editing::assemble(text, resolved, rejected, maximum, args["allow_partial"].as_bool() == Some(true))
+    crate::editing::assemble(text, resolved, Vec::new(), maximum, false)
 }
 
 // Provide the next revision and compact fresh anchors near the first change.
@@ -311,7 +300,7 @@ pub(crate) struct Preflight {
     depth: usize, pending: Option<String>, key: Option<String>,
     path: Option<String>, expected: Option<String>,
     ranges_start: Option<usize>, ranges: Option<Vec<Value>>,
-    checked: Option<(String, String)>, explicit_atomic: bool, geometry_checked: bool,
+    checked: Option<(String, String)>, geometry_checked: bool,
 }
 
 impl Preflight {
@@ -342,14 +331,6 @@ impl Preflight {
             match c {
                 '"' => { self.string_start = Some(i); self.escaped = false; }
                 ':' if self.depth == 1 => { self.key = self.pending.take(); }
-                'f' if self.depth == 1 && self.key.as_deref() == Some("allow_partial") => {
-                    self.explicit_atomic = true;
-                    self.key = None;
-                }
-                't' if self.depth == 1 && self.key.as_deref() == Some("allow_partial") => {
-                    self.explicit_atomic = false;
-                    self.key = None;
-                }
                 '[' => {
                     if self.depth == 1 && self.key.take().as_deref() == Some("ranges") {
                         self.ranges_start = Some(i);
@@ -375,10 +356,7 @@ impl Preflight {
             }
         }
         self.offset = raw.len();
-        // JSON object key order is not part of the tool contract. Early
-        // rejection is only safe when atomic mode was explicitly requested;
-        // partial calls must reach final assembly so valid edits can survive.
-        if !self.explicit_atomic { return Ok(()); }
+        // Every patch is atomic, regardless of JSON field order or legacy flags.
         if !self.geometry_checked {
             if let Some(ranges) = &self.ranges {
                 validate_plan(ranges, None)?;
@@ -439,10 +417,10 @@ mod tests {
     }
 
     #[test]
-    fn revision_bound_line_numbers_and_partial_streams_work() {
+    fn revision_bound_single_patch_accepts_out_of_order_fields() {
         let text = "same\nsame\nkeep\n";
-        let args = json!({"revision":revision(text),"ranges":[{"start":2},{"start":99}],"texts":["changed","bad"],"allow_partial":true});
-        let raw = format!(r#"{{"texts":["changed","bad"],"ranges":[{{"start":2}},{{"start":99}}],"path":"a.rs","revision":"{}","allow_partial":true}}"#, revision(text));
+        let args = json!({"revision":revision(text),"ranges":[{"start":2}],"texts":["changed"]});
+        let raw = format!(r#"{{"texts":["changed"],"ranges":[{{"start":2}}],"path":"a.rs","revision":"{}"}}"#, revision(text));
         let mut check = Preflight::default();
         for (i,c) in raw.char_indices() {
             check.scan(&raw[..i+c.len_utf8()], |_|Ok(Some(text.to_owned()))).unwrap();
@@ -451,9 +429,6 @@ mod tests {
         assert_eq!(patch.text,"same\nchanged\nkeep\n");
         assert_eq!(patch.accepted,vec![1]);
         assert!(apply("changed\nsame\nkeep\n",&args,1024).is_err());
-        let mut atomic = args.clone();
-        atomic["allow_partial"] = json!(false);
-        assert!(apply(text,&atomic,1024).is_err());
         assert!(updated(&patch.text,&args,4096).contains("Updated source anchors"));
     }
 
@@ -468,18 +443,26 @@ mod tests {
     #[test]
     fn insert_delete_and_empty_file() {
         let text = "a\nb\nc";
-        let args = json!({"revision":revision(text),"ranges":[{"start":anchor(1,"a\n"),"op":"insert_before"},{"start":anchor(2,"b\n")},{"start":anchor(3,"c"),"op":"insert_after"}],"texts":["first","","last"]});
-        assert_eq!(apply(text,&args,1024).unwrap().text,"first\na\nc\nlast");
+        let args = json!({"revision":revision(text),"ranges":[{"start":1,"op":"insert_before"}],"texts":["first"]});
+        let text = apply(text,&args,1024).unwrap().text;
+        let args = json!({"revision":revision(&text),"ranges":[{"start":3}],"texts":[""]});
+        let text = apply(&text,&args,1024).unwrap().text;
+        let args = json!({"revision":revision(&text),"ranges":[{"start":3,"op":"insert_after"}],"texts":["last"]});
+        assert_eq!(apply(&text,&args,1024).unwrap().text,"first\na\nc\nlast");
         let args = json!({"revision":revision(""),"ranges":[{"start":anchor(1,"")}],"texts":["new"]});
         assert_eq!(apply("",&args,1024).unwrap().text,"new");
     }
     #[test]
-    fn partial_anchors_and_overlaps() {
+    fn multiple_or_missing_patches_are_rejected_even_with_legacy_partial_flag() {
         let text = "a\nb\nc\n";
-        let args = json!({"revision":revision(text),"allow_partial":true,"ranges":[{"start":anchor(1,"a\n")},{"start":"2:bad"},{"start":anchor(3,"c\n")}],"texts":["A","B","C"]});
-        let patch = apply(text,&args,1024).unwrap();
-        assert_eq!(patch.text,"A\nb\nC\n");
-        assert_eq!(patch.accepted,vec![1,3]);
+        for args in [
+            json!({"revision":revision(text),"allow_partial":true,"ranges":[{"start":1},{"start":3}],"texts":["A","C"]}),
+            json!({"revision":revision(text),"ranges":[{"start":1}],"texts":["A","C"]}),
+            json!({"revision":revision(text),"ranges":[],"texts":[]}),
+            json!({"revision":revision(text),"ranges":[{"start":1}],"texts":[]})
+        ] {
+            assert!(apply(text,&args,1024).err().unwrap().contains("Exactly one patch"));
+        }
     }
     #[test]
     fn preflight_rejects_anchor_before_new_text() {
@@ -490,38 +473,15 @@ mod tests {
     }
 
     #[test]
-    fn preflight_rejects_overlapping_full_file_plan_before_texts() {
-        let text = "line\n".repeat(231);
-        let rows = lines(&text);
-        let ranges = json!([
-            {"start":anchor(1,rows[0]),"end":anchor(231,rows[230])},
-            {"start":anchor(219,rows[218]),"end":anchor(221,rows[220])}
-        ]);
-        let raw = format!(r#"{{"allow_partial":false,"path":"index.html","revision":"{}","ranges":{ranges}"#, revision(&text));
-        let mut check = Preflight::default();
-        let error = check.scan(&raw, |_|Ok(Some(text.clone()))).unwrap_err();
-        assert!(error.contains("Ranges 1 and 2 overlap"));
-        let mut batch = Preflight::default();
-        assert!(batch.scan(&raw, |_|Ok(None)).unwrap_err().contains("overlap"));
-    }
-
-    #[test]
-    fn preflight_accepts_out_of_order_fields_and_preserves_valid_boundary_insertions() {
-        let mut check = Preflight::default();
-        assert!(check.scan(r#"{"texts":["#, |_|Ok(None)).is_ok());
+    fn preflight_rejects_multiple_ranges_before_replacement_generation() {
         let text = "a\nb\nc\n";
-        let ranges = json!([
-            {"start":anchor(1,"a\n"),"end":anchor(2,"b\n")},
-            {"start":anchor(2,"b\n"),"op":"insert_after"},
-            {"start":anchor(3,"c\n")}
-        ]);
-        // An insertion at the start of another replacement conflicts.
-        assert!(validate_plan(ranges.as_array().unwrap(), Some(text)).is_err());
-        let ranges = json!([
-            {"start":anchor(1,"a\n"),"end":anchor(2,"b\n")},
-            {"start":anchor(2,"b\n"),"op":"insert_after"}
-        ]);
-        assert!(validate_plan(ranges.as_array().unwrap(), Some(text)).is_ok());
+        for suffix in ["",r#","allow_partial":true"#] {
+            let raw = format!(r#"{{"path":"a.rs","revision":"{}"{suffix},"ranges":[{{"start":1}},{{"start":3}}]"#,revision(text));
+            let mut check = Preflight::default();
+            assert!(check.scan(&raw, |_|Ok(Some(text.to_owned()))).unwrap_err().contains("Exactly one patch"));
+            let mut batch = Preflight::default();
+            assert!(batch.scan(&raw, |_|Ok(None)).unwrap_err().contains("Exactly one patch"));
+        }
     }
 
     #[test]
