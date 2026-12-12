@@ -75,12 +75,39 @@ impl Text {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct GenerationStats {
+    pub predicted: u64,
+    pub generation_ms: f64,
+    pub drafted: Option<u64>,
+    pub accepted: Option<u64>,
+}
+impl GenerationStats {
+    fn parse(value: &Value) -> Option<Self> {
+        let t = value.get("timings")?;
+        let predicted = t["predicted_n"].as_u64()?;
+        let generation_ms = t["predicted_ms"].as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+        let drafted = t["draft_n"].as_u64();
+        let accepted = t["draft_n_accepted"].as_u64().filter(|n| drafted.is_some_and(|d| *n <= d));
+        Some(Self { predicted, generation_ms, drafted, accepted })
+    }
+    pub fn label(self) -> String {
+        let speed = if self.generation_ms > 0.0 { format!("{:.1} tok/s", self.predicted as f64 * 1000.0 / self.generation_ms) } else { "Speed unavailable".into() };
+        match (self.drafted, self.accepted) {
+            (Some(d), Some(a)) if d > 0 => format!("{speed} · MTP/speculative accepted {a}/{d} ({:.1}%)", a as f64 * 100.0 / d as f64),
+            (Some(0), _) => format!("{speed} · No speculative tokens drafted"),
+            _ => format!("{speed} · Speculative statistics unavailable"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Completion {
     pub answer: String,
     pub calls: Vec<Value>,
     pub usage: Option<u64>,
     pub completion_tokens: Option<u64>,
+    pub stats: Option<GenerationStats>,
     pub length_limited: bool,
     pub interrupted: Option<String>,
     pub deferred: bool,
@@ -92,6 +119,7 @@ struct Decoder {
     calls: Vec<Option<Call>>,
     usage: Option<u64>,
     completion_tokens: Option<u64>,
+    stats: Option<GenerationStats>,
     finish: Option<String>,
     done: bool,
     saw_choice: bool,
@@ -106,6 +134,7 @@ impl Decoder {
         if data.trim() == "[DONE]" { self.done = true; return Ok(()); }
         let v: Value = serde_json::from_str(data).map_err(|e| format!("Invalid stream JSON: {e}"))?;
         if let Some(error) = v.get("error") { return Err(format!("Model stream error: {error}")); }
+        if let Some(stats) = GenerationStats::parse(&v) { self.stats = Some(stats); }
         if let Some(n) = v["usage"]["total_tokens"].as_u64() { self.usage = Some(n); }
         if let Some(n) = v["usage"]["completion_tokens"].as_u64() { self.completion_tokens = Some(n); }
         let Some(choice) = v["choices"].as_array().and_then(|a| a.iter().find(|c| c["index"].as_u64().unwrap_or(0) == 0)) else { return Ok(()); };
@@ -174,14 +203,14 @@ impl Decoder {
         let calls = self.completed_write_prefix();
         if calls.is_empty() { return Err(reason); }
         self.text.content("", true, publish);
-        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens,
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, stats: self.stats,
             interrupted: Some(reason), ..Default::default() })
     }
 
     fn deferred(mut self, publish: &mut impl FnMut(bool, &str)) -> Completion {
         let calls = self.completed_write_prefix().into_iter().take(1).collect();
         self.text.content("", true, publish);
-        Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens,
+        Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, stats: self.stats,
             deferred: true, ..Default::default() }
     }
 
@@ -192,7 +221,7 @@ impl Decoder {
         self.text.content("", true, publish);
         if self.finish.as_deref() == Some("length") {
             let calls = self.completed_write_prefix();
-            return Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, length_limited: true, ..Default::default() });
+            return Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, stats: self.stats, length_limited: true, ..Default::default() });
         }
         if !self.calls.is_empty() && !matches!(self.finish.as_deref(), Some("tool_calls" | "stop")) {
             return Err("Model did not finish generating tool calls. No incomplete calls were executed.".into());
@@ -203,7 +232,7 @@ impl Decoder {
             Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
         }).collect::<Result<Vec<_>, String>>()?;
         let calls = validate_calls(calls)?;
-        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, length_limited: false, ..Default::default() })
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, stats: self.stats, length_limited: false, ..Default::default() })
     }
 }
 
@@ -279,13 +308,13 @@ pub fn read_agent_checked(
         };
         if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
         if choice["finish_reason"].as_str() == Some("length") {
-            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), length_limited: true, ..Default::default() });
+            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: true, ..Default::default() });
         }
         if !calls.is_empty() && !matches!(choice["finish_reason"].as_str(), Some("tool_calls" | "stop")) {
             return Err("Incomplete tool calls were not executed.".into());
         }
         let calls = validate_calls(calls)?;
-        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), length_limited: false, ..Default::default() });
+        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: false, ..Default::default() });
     }
     let mut decoder = Decoder::default();
     let mut line = String::new();
@@ -471,5 +500,20 @@ mod tests {
         let limited = read(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{}).unwrap();
         assert!(limited.length_limited);
         assert!(limited.calls.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod generation_stats_tests {
+    use super::*;
+    #[test]
+    fn reads_server_timings_from_usage_only_sse_and_json() {
+        let v = json!({"choices":[],"timings":{"predicted_n":100,"predicted_ms":2500,"draft_n":80,"draft_n_accepted":60}});
+        let mut decoder = Decoder::default();
+        decoder.event(&v.to_string(), &mut |_,_|{}, &mut |_,_,_|{}).unwrap();
+        assert!(decoder.stats.unwrap().label().contains("40.0 tok/s"));
+        assert!(decoder.stats.unwrap().label().contains("75.0%"));
+        assert!(GenerationStats::parse(&json!({})).is_none());
+        assert!(GenerationStats::parse(&json!({"timings":{"predicted_n":5,"predicted_ms":100,"draft_n":2,"draft_n_accepted":3}})).unwrap().accepted.is_none());
     }
 }
