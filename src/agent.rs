@@ -276,7 +276,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot with path set to the existing HTML source (usually index.html), or omit path for workspace index.html. Never supply an image filename such as screenshot1.png or an output path; screenshot automatically attaches the image. On a path error use an actual HTML file from the inventory rather than retrying variations of the same nonexistent file. A CLI command cannot substitute for browser rendering. For general visual inspection or CSS repair omit expect_text; screenshot automatically checks local assets and structural CSS delimiters, and reports exact source locations for errors. Only use expect_text for a specific text requirement verified against the actual source, never invent or combine text. A document title in the head is not body text. Treat delimiter checks as structural only, not full syntax, functionality or design validation. Inspect captured pixels if vision is available and run additional tests appropriate to the user request. A missing expected text assertion is not a screenshot capture failure; it checks the entire document, including below the fold. Do not retry by scrolling unless evidence suggests content loads on scroll. Inspect the expected literal and actual source or captured pixels instead. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only with pixels.",
+        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot with path set to the existing HTML source (usually index.html), or omit path for workspace index.html. Never supply an image filename such as screenshot1.png or an output path; screenshot automatically attaches the image. On a path error use an actual HTML file from the inventory rather than retrying variations of the same nonexistent file. A CLI command cannot substitute for browser rendering. For general visual inspection or CSS repair omit expect_text; screenshot automatically checks local assets and structural CSS delimiters, and reports exact source locations for errors. Only use expect_text for a specific text requirement verified against the actual source, never invent or combine text. A document title in the head is not body text. Treat delimiter checks as structural only, not full syntax, functionality or design validation. Inspect captured pixels if vision is available and run additional tests appropriate to the user request. A missing expected text assertion is not a screenshot capture failure; it checks the entire document, including below the fold. Do not retry by scrolling unless evidence suggests content loads on scroll. Inspect the expected literal and actual source or captured pixels instead. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only if the current request actually contains image data. If pixels are absent or rejected, distinguish DOM metrics and structural checks from visual assessment. When a screenshot is attached, inspect its actual layout, typography, clipping, styling and visible defects relevant to the objective before deciding on the next action.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -460,7 +460,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             }
         };
         if let Some((id, _)) = preview.take() {
-            let _ = tx.send(Event::ScreenshotVision { id, detail: "Image included in completed inference response. Server acceptance does not prove correct visual reasoning.".into() });
+            let _ = tx.send(Event::ScreenshotVision { id, detail: "Inference completed with screenshot attached to request. Visual understanding not independently verified.".into() });
         }
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
         if let Some(n) = completion.completion_tokens { let _ = tx.send(Event::CompletionTokens(n)); }
@@ -1746,13 +1746,17 @@ mod tests {
         });
         let (tx, rx) = mpsc::sync_channel(128);
         let approvals = thread::spawn(move || {
+            let mut image_received = false;
+            let mut inference_completed = false;
             for event in rx {
                 match event {
                     Event::Approval { title, reply, .. } => { assert_eq!(title, "Preview index.html"); reply.send(true).unwrap(); }
-                    Event::Screenshot { artifact, .. } => { assert!(artifact.color_image().is_ok()); }
+                    Event::Screenshot { artifact, .. } => { assert!(artifact.color_image().is_ok()); image_received = true; }
+                    Event::ScreenshotVision { detail, .. } => { if detail.starts_with("Inference completed with screenshot") { inference_completed = true; } }
                     _ => {}
                 }
             }
+            assert!(image_received && inference_completed);
         });
         let result = run(&config, vec![json!({"role":"user","content":"Create a welcome page"})], &tx, &AtomicBool::new(false));
         drop(tx);
