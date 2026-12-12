@@ -47,7 +47,10 @@ pub(crate) fn read_text(text: &str, args: &Value, capacity: u32) -> Result<Strin
     let count = line_count(text);
     let start = number(args, "start_line", 1)?;
     if start > count { return Err(format!("start_line {start} exceeds {} addressable lines.", count)); }
-    let requested = number(args, "end_line", count)?;
+    // An explicit starting line normally indicates a local inspection.
+    // Whole-file and initial unbounded reads retain their byte-budget behavior.
+    let default_end = if args.get("start_line").is_some_and(|v| !v.is_null()) { start.saturating_add(47).min(count) } else { count };
+    let requested = number(args, "end_line", default_end)?;
     if requested < start { return Err("end_line precedes start_line.".into()); }
     let end = if whole { count } else { requested.min(count) };
     // Explicit whole reads may exceed the normal page budget, but still leave
@@ -275,6 +278,62 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
     crate::editing::assemble(text, resolved, Vec::new(), maximum, false)
 }
 
+/// Exact unchanged prefix/suffix across one observed filesystem transition.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SourceTransition {
+    pub old: String,
+    pub new: String,
+    pub old_lines: usize,
+    pub new_lines: usize,
+    pub prefix: usize,
+    pub suffix: usize,
+}
+impl SourceTransition {
+    fn between(before: &str, after: &str) -> Self {
+        let a = lines(before);
+        let b = lines(after);
+        let prefix = a.iter().zip(&b).take_while(|(x,y)| x == y).count();
+        let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x,y)| x == y).count();
+        Self { old: revision(before), new: revision(after), old_lines: a.len(), new_lines: b.len(), prefix, suffix }
+    }
+    pub(crate) fn from_output(output: &str) -> Option<Self> {
+        // The transition is metadata immediately after the edit summary,
+        // never a line copied from source or an arbitrary command result.
+        let raw = output.lines().nth(1)?.strip_prefix("[Source transition: ")?.strip_suffix(']')?;
+        let t: Self = serde_json::from_str(raw).ok()?;
+        if t.old_lines == 0 || t.new_lines == 0 || t.prefix > t.old_lines.min(t.new_lines)
+            || t.suffix > t.old_lines.min(t.new_lines).saturating_sub(t.prefix) { return None; }
+        Some(t)
+    }
+    pub(crate) fn map_line(&self, line: usize) -> Option<usize> {
+        if line == 0 || line > self.old_lines { return None; }
+        if line <= self.prefix { return Some(line); }
+        if line > self.old_lines - self.suffix {
+            return Some(self.new_lines - (self.old_lines - line));
+        }
+        None
+    }
+    fn feedback(&self) -> String {
+        let meta = serde_json::to_string(self).expect("source transition is serializable");
+        let mut note = format!("\n[Source transition: {meta}]\nCurrent revision: {}. Previously read exact source in unchanged ranges remains usable with this revision; copy old_text from earlier reads without rereading. ", self.new);
+        if self.prefix > 0 { note.push_str(&format!("Old lines 1-{} retain their numbers. ",self.prefix)); }
+        if self.suffix > 0 { note.push_str(&format!("Old lines {}-{} are now {}-{} (unchanged text). ",self.old_lines-self.suffix+1,self.old_lines,self.new_lines-self.suffix+1,self.new_lines)); }
+        note.push_str("Only the changed interval needs refreshing.");
+        note
+    }
+}
+
+/// Read only the requested uncovered region. Preserve complete source lines
+/// and verify previous source against the actual latest file.
+pub(crate) fn visible_lines(output: &str) -> impl Iterator<Item=(usize,&str)> {
+    output.lines().skip(1).map_while(|row| {
+        let (label, body) = row.split_once('|')?;
+        let line = label.split(':').next()?.parse::<usize>().ok()?;
+        Some((line,body))
+    })
+}
+pub(crate) fn source_rows(text: &str) -> Vec<&str> { lines(text).into_iter().map(body).collect() }
+
 // Provide the new revision and actual changed neighborhood, including
 // the end of the replacement and several unchanged surrounding lines.
 pub(crate) fn updated(before: &str, text: &str, args: &Value, capacity: u32) -> String {
@@ -286,9 +345,10 @@ pub(crate) fn updated(before: &str, text: &str, args: &Value, capacity: u32) -> 
     let changed_at = if op == "insert_after" { last.saturating_add(1) } else { first };
     let end = changed_at.saturating_add(inserted).saturating_add(4).min(line_count(text));
     let range = serde_json::json!({"start_line":start,"end_line":end.max(start)});
+    let transition = SourceTransition::between(before,text).feedback();
     match read_text(text, &range, capacity.min(4096)) {
-        Ok(page) => format!("\nUpdated source anchors (first changed area):\n{page}"),
-        Err(_) => format!("\nUpdated revision: {}. Read lines {start} through {end} for the changed area.", revision(text)),
+        Ok(page) => format!("{transition}\nUpdated source anchors (first changed area):\n{page}"),
+        Err(_) => format!("{transition}\nRead lines {start} through {end} for the changed area."),
     }
 }
 
@@ -616,6 +676,30 @@ mod tests {
         assert!(output.ends_with("[End of file]"));
         let page = read_text(&text,&json!({"start_line":101,"end_line":110}),4096).unwrap();
         assert_eq!(page_span(&page).map(|(_,a,b,_,_)|(a,b)),Some((101,110)));
+    }
+
+    #[test]
+    fn local_read_defaults_to_48_lines_and_explicit_ranges_remain_exact() {
+        let text = "a\n".repeat(600);
+        let local = read_text(&text,&json!({"start_line":328}),32768).unwrap();
+        assert_eq!(page_span(&local).map(|(_,a,b,_,_)|(a,b)),Some((328,375)));
+        let explicit = read_text(&text,&json!({"start_line":328,"end_line":500}),32768).unwrap();
+        assert_eq!(page_span(&explicit).map(|(_,a,b,_,_)|(a,b)),Some((328,500)));
+    }
+
+    #[test]
+    fn revision_transition_preserves_only_unchanged_prefix_and_suffix() {
+        let before = "a\nb\nc\nd\n";
+        let after = "a\nB\ninsert\nc\nd\n";
+        let t = SourceTransition::between(before,after);
+        assert_eq!((t.prefix,t.suffix),(1,2));
+        assert_eq!(t.map_line(1),Some(1));
+        assert_eq!(t.map_line(2),None);
+        assert_eq!(t.map_line(3),Some(4));
+        assert_eq!(t.map_line(4),Some(5));
+        let decoded = SourceTransition::from_output(&format!("Edited file{}",t.feedback())).unwrap();
+        assert_eq!(decoded.new,revision(after));
+        assert!(SourceTransition::from_output("1|[Source transition: x]").is_none());
     }
 
     #[test]
