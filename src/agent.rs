@@ -152,10 +152,10 @@ fn tools() -> Vec<Value> {
             json!({"path":{"type":"string"},"language":{"type":"string"},"revision":{"type":"string"},"allow_partial":{"type":"boolean","default":false},"ranges":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"start":{"oneOf":[{"type":"integer","minimum":1},{"type":"string"}]},"end":{"oneOf":[{"type":"integer","minimum":1},{"type":"string"}]},"op":{"type":"string","enum":["replace","insert_before","insert_after"]}},"required":["start"]}},"texts":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}}}), &["path","language","revision","ranges","texts"]),
         tool("write_file", "New file only, up to 512 KiB. Emit path and language before content. Creates parents.",
             json!({"path":{"type":"string"},"language":{"type":"string"},"content":{"type":"string"}}), &["path","language","content"]),
-        tool("run_command", "Isolated command. purpose: inspect, change source, test assertions, smoke behavior, or verify both.",
+        tool("run_command", "Isolated command. Use a real executable and supported arguments. purpose: inspect, change source, test assertions, smoke behavior, or verify both. For HTML rendering use screenshot, not CLI commands or invented Node flags.",
             json!({"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}),
             &["program","args","purpose"]),
-        tool("screenshot", "Render workspace HTML. Nonblank checks smoke. expect_text adds a test. Crop in viewport pixels.",
+        tool("screenshot", "Render workspace HTML and capture actual screenshot pixels for the activity card. Required after website edits. Nonblank checks smoke; expect_text adds a rendered text assertion. Use the real HTML entry page. Crop in viewport pixels.",
             screenshot::schema(), &["path"]),
     ]
 }
@@ -275,7 +275,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run tests and smoke checks. Use verify only for both. HTML screenshot with expect_text covers both. Claim visual inspection only with pixels.",
+        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot on the actual HTML entry page; a CLI command cannot substitute for browser rendering. Include expect_text for a meaningful visible text assertion when applicable. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only with pixels.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -527,7 +527,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         }
         for (job, result) in jobs.iter().zip(results) {
             if config.semantic.is_none() {
-                verification.record(job, &result);
+                verification.record(&root, job, &result);
             }
             if let Some(image) = result.image {
                 preview = vision.then_some(image);
@@ -664,11 +664,13 @@ struct Verification {
     changed: bool,
     tested: bool,
     smoked: bool,
+    web_changed: bool,
+    rendered: bool,
     reminded: bool,
 }
 
 impl Verification {
-    fn record(&mut self, job: &ToolJob, result: &JobResult) {
+    fn record(&mut self, root: &Path, job: &ToolJob, result: &JobResult) {
         let Ok(args) = &job.args else { return };
         let output = result.message["content"].as_str().unwrap_or("");
         let purpose = args["purpose"].as_str();
@@ -676,7 +678,14 @@ impl Verification {
         if (crate::editing::is_mutation(&job.name) && result.success && !output.starts_with("No changes needed") && !output.starts_with("Partially matched"))
             || (job.name == "run_command" && purpose == Some("change") && output.starts_with("Exit:"))
         {
-            *self = Self { changed: true, ..Self::default() };
+            let web_changed = self.web_changed || args["path"].as_str().is_some_and(|path| {
+                let path = Path::new(path);
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                matches!(ext.as_str(), "html" | "htm" | "css")
+                    || (matches!(ext.as_str(), "js" | "mjs" | "cjs" | "ts" | "jsx" | "tsx")
+                        && (root.join("index.html").is_file() || path.parent().is_some_and(|dir| root.join(dir).join("index.html").is_file())))
+            }) || (job.name == "run_command" && root.join("index.html").is_file());
+            *self = Self { changed: true, web_changed, ..Self::default() };
         } else if job.name == "run_command" {
             match purpose {
                 Some("test") => self.tested = result.success,
@@ -686,7 +695,8 @@ impl Verification {
             }
         } else if job.name == "screenshot" {
             self.smoked = result.success;
-            if args.get("expect_text").is_some() {
+            self.rendered = result.success && result.image.is_some();
+            if args["expect_text"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                 self.tested = result.success;
             }
         }
@@ -694,6 +704,7 @@ impl Verification {
 
     fn missing(&self) -> Option<&'static str> {
         if !self.changed { return None; }
+        if self.web_changed && !self.rendered { return Some("successful browser screenshot of the HTML entry page (call screenshot; CLI verification is insufficient)"); }
         match (self.tested, self.smoked) {
             (true, true) => None,
             (false, false) => Some("tests and smoke check"),
@@ -767,9 +778,12 @@ fn execute_job(
         Err(error) => Err(error.clone()),
     });
     let (result, success) = match outcome {
-        Ok(s) => {
+        Ok(mut s) => {
             let success = name != "run_command" || s.lines().next().is_some_and(|line|
                 line == "Exit: exit code: 0" || line == "Exit: exit status: 0");
+            if name == "run_command" && s.split_once("\nstdout:\n").and_then(|(_, tail)| tail.split_once("\nstderr:\n")).is_some_and(|(stdout, stderr)| stdout.trim().is_empty() && stderr.trim().is_empty()) {
+                s.push_str("\n[No stdout or stderr. Exit status confirms process completion only; no assertion or rendering evidence was returned.]");
+            }
             status(tx, if success { format!("Finished {name}") } else { format!("{name} returned a nonzero exit status") });
             (s, success)
         }
@@ -1219,6 +1233,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             if matches!(program.to_ascii_lowercase().as_str(), "cd" | "chdir" | "cd.exe") {
                 return Err("cd cannot change the directory of future processes. Supply cwd on run_command instead.".into());
             }
+            validate_command_arguments(program, &args)?;
             let cwd = existing(root, cwd_value)?;
             if !cwd.is_dir() { return Err("Command cwd must be a directory.".into()); }
             let plan = crate::sandbox::Plan::new(root, &cwd, program, &args, config.sandbox_workspace_writes)?;
@@ -1292,6 +1307,21 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
+}
+
+// Reject known invalid HTML-check invocations before approval or VM startup.
+fn validate_command_arguments(program: &str, args: &[String]) -> Result<(), String> {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if name.eq_ignore_ascii_case("node") || name.eq_ignore_ascii_case("node.exe") {
+        if args.iter().any(|arg| arg == "--check-html")
+            || (args.iter().any(|arg| matches!(arg.as_str(), "--check" | "-c"))
+                && args.iter().any(|arg| Path::new(arg).extension().and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))))
+        {
+            return Err("Node.js has no HTML syntax or rendering check. Use screenshot with the HTML path and optional expect_text. Node --check is for JavaScript only.".into());
+        }
+    }
+    Ok(())
 }
 
 // Stage a complete replacement in the same directory. A failed write must not
@@ -1506,7 +1536,7 @@ mod tests {
         let mut state = Verification::default();
         let mut record = |name: &str, args: Value, success: bool| {
             let job = ToolJob { id: String::new(), name: name.into(), args: Ok(args), activity_id: 1 };
-            state.record(&job, &JobResult { message: json!({"content":"ok"}), success, image: None });
+            state.record(Path::new("."), &job, &JobResult { message: json!({"content":"ok"}), success, image: None });
             state.missing()
         };
         assert_eq!(record("read_file", json!({}), true), None);
@@ -1522,6 +1552,29 @@ mod tests {
         assert_eq!(record("apply_anchored", json!({}), true), Some("tests and smoke check"));
         assert_eq!(record("run_command", json!({"purpose":"verify"}), true), None);
         assert_eq!(record("run_command", json!({"purpose":"verify"}), false), Some("tests and smoke check"));
+    }
+
+    #[test]
+    fn website_changes_require_actual_screenshot_pixels() {
+        let mut state = Verification::default();
+        let mut record = |name: &str, args: Value, success: bool, image| {
+            let job = ToolJob { id: String::new(), name: name.into(), args: Ok(args), activity_id: 1 };
+            state.record(Path::new("."), &job, &JobResult { message: json!({"content":"ok"}), success, image });
+            state.missing()
+        };
+        assert!(record("write_file", json!({"path":"index.html"}), true, None).unwrap().contains("screenshot"));
+        assert!(record("run_command", json!({"purpose":"verify"}), true, None).unwrap().contains("screenshot"));
+        assert!(record("screenshot", json!({"expect_text":"OK"}), true, None).unwrap().contains("screenshot"));
+        let preview = screenshot::Preview(image::RgbImage::new(2, 2));
+        assert_eq!(record("screenshot", json!({"expect_text":"OK"}), true, Some(preview)), None);
+        assert!(record("apply_anchored", json!({"path":"styles.css"}), true, None).unwrap().contains("screenshot"));
+    }
+
+    #[test]
+    fn invalid_node_html_checks_are_rejected() {
+        assert!(validate_command_arguments("node", &["--check-html".into(), "index.html".into()]).is_err());
+        assert!(validate_command_arguments("node.exe", &["--check".into(), "index.html".into()]).is_err());
+        assert!(validate_command_arguments("node", &["--check".into(), "script.js".into()]).is_ok());
     }
 
     #[test]
