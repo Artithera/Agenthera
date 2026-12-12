@@ -4,7 +4,7 @@
 use crate::agent::Config;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io::{BufRead, BufReader, Read}, net::TcpListener, path::{Path, PathBuf},
+    fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, net::TcpListener, path::{Path, PathBuf},
     process::{Child, Command, Stdio}, sync::mpsc, thread,
     time::{Duration, Instant},
 };
@@ -50,6 +50,10 @@ pub struct Settings {
     pub model_dir: String,
     pub model_path: String,
     pub projector_path: String,
+    pub auto_projector: bool,
+    pub projector_cpu: bool,
+    pub mtp: bool,
+    pub mtp_draft: u32,
     pub context: u32,
     pub gpu_layers: u32,
     pub threads: u32,
@@ -102,6 +106,7 @@ impl Default for Settings {
         Self {
             executable: default_executable(),
             model_dir: "models".into(), model_path: String::new(), projector_path: String::new(),
+            auto_projector: true, projector_cpu: false, mtp: true, mtp_draft: 3,
             context: 4096, gpu_layers: 99,
             threads: std::thread::available_parallelism().map(|n| (n.get() / 2).max(1) as u32).unwrap_or(4),
             batch: 256, flash: false,
@@ -186,6 +191,110 @@ pub fn save_preferences(agent: &Config, runtime: &Settings, chat: ChatSettings) 
     fs::rename(&temp, &path).map_err(|e| e.to_string())
 }
 
+#[derive(Default, Debug, Clone)]
+pub(crate) struct GgufInfo {
+    pub architecture: String,
+    pub projector: bool,
+    pub projector_type: String,
+    pub nextn: u64,
+}
+
+// Read metadata only, never map or allocate model weights. Bound header sizes,
+// array counts and individual strings; skip large tokenizer tables.
+fn gguf_info(path: &Path) -> Result<GgufInfo, String> {
+    let mut reader = BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
+    let limit = reader.get_ref().metadata().map_err(|e| e.to_string())?.len().min(256 * 1024 * 1024);
+    fn u32le(r: &mut impl Read) -> std::io::Result<u32> { let mut b = [0;4]; r.read_exact(&mut b)?; Ok(u32::from_le_bytes(b)) }
+    fn u64le(r: &mut impl Read) -> std::io::Result<u64> { let mut b = [0;8]; r.read_exact(&mut b)?; Ok(u64::from_le_bytes(b)) }
+    fn skip(r: &mut (impl Read + Seek), n: u64, limit: u64) -> std::io::Result<()> {
+        let end = r.stream_position()?.checked_add(n).filter(|p| *p <= limit).ok_or_else(|| std::io::Error::other("GGUF metadata exceeds bounds"))?;
+        r.seek(SeekFrom::Start(end))?; Ok(())
+    }
+    fn string(r: &mut (impl Read + Seek), limit: u64, keep: bool) -> std::io::Result<String> {
+        let n = u64le(r)?;
+        if !keep { skip(r,n,limit)?; return Ok(String::new()); }
+        if n > 65536 || r.stream_position()?.saturating_add(n) > limit { return Err(std::io::Error::other("GGUF string exceeds bounds")); }
+        let mut b = vec![0;n as usize]; r.read_exact(&mut b)?;
+        String::from_utf8(b).map_err(std::io::Error::other)
+    }
+    fn width(t: u32) -> Option<u64> { match t { 0|1|7 => Some(1), 2|3 => Some(2), 4|5|6 => Some(4), 10|11|12 => Some(8), _ => None } }
+    let read = (|| -> std::io::Result<GgufInfo> {
+        let mut magic = [0;4]; reader.read_exact(&mut magic)?;
+        if &magic != b"GGUF" || !matches!(u32le(&mut reader)?, 2|3) { return Err(std::io::Error::other("Unsupported GGUF header")); }
+        let _tensors = u64le(&mut reader)?;
+        let count = u64le(&mut reader)?;
+        if count > 65536 { return Err(std::io::Error::other("Too many GGUF metadata entries")); }
+        let mut info = GgufInfo::default();
+        let mut nextn = Vec::new();
+        for _ in 0..count {
+            let key = string(&mut reader,limit,true)?;
+            let ty = u32le(&mut reader)?;
+            match ty {
+                8 => {
+                    let wanted = matches!(key.as_str(),"general.architecture"|"general.type"|"clip.projector_type"|"clip.vision.projector_type");
+                    let value = string(&mut reader,limit,wanted)?;
+                    match key.as_str() {
+                        "general.architecture" => { info.projector |= value == "clip" || value == "mmproj"; info.architecture = value; }
+                        "general.type" => info.projector |= value == "mmproj",
+                        "clip.projector_type"|"clip.vision.projector_type" => { info.projector = true; info.projector_type = value; }
+                        _ => {}
+                    }
+                }
+                9 => {
+                    let elem = u32le(&mut reader)?; let len = u64le(&mut reader)?;
+                    if len > 4_000_000 { return Err(std::io::Error::other("GGUF array exceeds bounds")); }
+                    if elem == 8 { for _ in 0..len { string(&mut reader,limit,false)?; } }
+                    else { skip(&mut reader, len * width(elem).ok_or_else(|| std::io::Error::other("Unsupported GGUF array type"))?,limit)?; }
+                }
+                4|10 if key.ends_with(".nextn_predict_layers") => {
+                    let n = if ty == 4 { u32le(&mut reader)? as u64 } else { u64le(&mut reader)? };
+                    nextn.push((key,n));
+                }
+                _ => skip(&mut reader,width(ty).ok_or_else(|| std::io::Error::other("Unsupported GGUF metadata type"))?,limit)?,
+            }
+            if reader.stream_position()? > limit { return Err(std::io::Error::other("GGUF metadata exceeds bounds")); }
+        }
+        info.nextn = nextn.into_iter().find(|(k,_)| k == &format!("{}.nextn_predict_layers",info.architecture)).map_or(0,|(_,n)| n);
+        Ok(info)
+    })();
+    read.map_err(|e| format!("GGUF metadata {}: {e}",path.display()))
+}
+
+fn projector_name(path: &Path) -> bool {
+    path.file_name().and_then(|s|s.to_str()).is_some_and(|s| s.to_ascii_lowercase().contains("mmproj"))
+}
+
+fn gguf_file(path: &Path) -> bool { path.extension().is_some_and(|s| s.eq_ignore_ascii_case("gguf")) }
+
+fn discover_projector(model: &Path, info: &GgufInfo) -> Result<Option<PathBuf>, String> {
+    let Some(dir) = model.parent() else { return Ok(None); };
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.take(512).flatten() {
+        let path = entry.path();
+        if path == model || !gguf_file(&path) || !projector_name(&path) || !entry.file_type().is_ok_and(|t|t.is_file()) { continue; }
+        let Ok(proj) = gguf_info(&path) else { continue; };
+        if !proj.projector { continue; }
+        // Reject known mismatches; actual tensor compatibility is checked by llama-server.
+        if info.architecture.starts_with("qwen35") && !proj.projector_type.starts_with("qwen3") { continue; }
+        candidates.push(path);
+    }
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.pop()),
+        _ => Err("Multiple vision projectors found beside model. Select the matching mmproj explicitly.".into()),
+    }
+}
+
+fn inference_options(cmd: &mut Command, settings: &Settings, info: &GgufInfo, projector: Option<&Path>) -> bool {
+    if let Some(path) = projector {
+        cmd.arg("--mmproj").arg(path);
+        if settings.projector_cpu { cmd.arg("--no-mmproj-offload"); }
+    }
+    let mtp = settings.mtp && info.nextn > 0 && matches!(info.architecture.as_str(),"qwen35"|"qwen35moe");
+    if mtp { cmd.args(["--spec-type","draft-mtp","--spec-draft-n-max"]).arg(settings.mtp_draft.clamp(1,16).to_string()); }
+    mtp
+}
+
 pub fn models(dir: &str) -> Result<Vec<String>, String> {
     let root = fs::canonicalize(resolve(dir)).map_err(|e| e.to_string())?;
     let app = fs::canonicalize(app_root()).ok();
@@ -208,6 +317,7 @@ pub fn models(dir: &str) -> Result<Vec<String>, String> {
                 if visited + dirs.len() < 256 { dirs.push((path, depth + 1)); }
             }
             else if kind.is_file() && path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
+                if projector_name(&path) || gguf_info(&path).is_ok_and(|info| info.projector) { continue; }
                 let stored = app.as_ref().and_then(|root| path.strip_prefix(root).ok()).unwrap_or(&path);
                 results.push(stored.display().to_string());
                 if results.len() >= 500 { break; }
@@ -219,7 +329,7 @@ pub fn models(dir: &str) -> Result<Vec<String>, String> {
 }
 
 #[derive(Clone)]
-pub struct Connection { pub endpoint: String, pub model: String, pub key: String, pub context: u32 }
+pub struct Connection { pub endpoint: String, pub model: String, pub key: String, pub context: u32, pub vision: bool, pub mtp: bool }
 enum Event { Ready(Connection), Finished(Result<(), String>) }
 
 pub struct Runtime {
@@ -274,7 +384,7 @@ impl Runtime {
             match self.events.as_ref().map(|r| r.try_recv()) {
                 Some(Ok(Event::Ready(connection))) => {
                     if self.stop.is_some() {
-                        self.status = "Model ready".into();
+                        self.status = format!("Model ready · Vision {} · MTP {}", if connection.vision {"on"} else {"off"}, if connection.mtp {"on"} else {"off"});
                         self.connection = Some(connection);
                     }
                 }
@@ -357,12 +467,19 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
     let exe_path = resolve(&settings.executable);
     let exe = fs::canonicalize(&exe_path).map_err(|e| format!(
         "llama-server not found at {}: {e}. Install the runtime into the root runtime directory.", exe_path.display()))?;
+    let info = gguf_info(&model)?;
+    if info.projector { return Err("Select the language model GGUF, not its vision projector.".into()); }
+    let projector = if !settings.projector_path.trim().is_empty() {
+        let path = resolve(&settings.projector_path).canonicalize().map_err(|e| format!("Vision projector: {e}"))?;
+        if !gguf_info(&path)?.projector { return Err("Selected vision file is not a projector GGUF.".into()); }
+        Some(path)
+    } else if settings.auto_projector { discover_projector(&model, &info)? } else { None };
+    let vision = projector.is_some();
     let mut cmd = Command::new(&exe);
-    if !settings.projector_path.trim().is_empty() {
-        let projector = resolve(&settings.projector_path).canonicalize()
-            .map_err(|e| format!("Vision projector: {e}"))?;
-        if !projector.is_file() { return Err("Select a vision projector file.".into()); }
-        cmd.arg("--mmproj").arg(projector);
+    let mtp = inference_options(&mut cmd, &settings, &info, projector.as_deref());
+    let _ = logs.try_send(format!("Detected architecture: {}; MTP metadata layers: {}; MTP requested: {mtp}", info.architecture, info.nextn));
+    if let Some(path) = &projector {
+        let _ = logs.try_send(format!("Vision projector: {} ({})", path.display(), if settings.projector_cpu {"CPU"} else {"GPU default"}));
     }
     cmd.arg("--model").arg(&model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string(),
@@ -407,7 +524,7 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
                         let body: serde_json::Value = serde_json::from_reader(response.into_reader().take(1024 * 1024))
                             .map_err(|e| format!("Model list: {e}"))?;
                         if body["data"][0]["id"].as_str() == Some("agenthera-local") {
-                            events.send(Event::Ready(Connection { endpoint: format!("{base}/v1"), model: "agenthera-local".into(), key: key.clone(), context: settings.context }))
+                            events.send(Event::Ready(Connection { endpoint: format!("{base}/v1"), model: "agenthera-local".into(), key: key.clone(), context: settings.context, vision, mtp }))
                                 .map_err(|_| "UI disconnected")?;
                             ready = true;
                         }
@@ -440,6 +557,34 @@ mod tests {
         assert_eq!(resolve_from(&root, "models/test.gguf"), root.join("models/test.gguf"));
         let absolute = root.join("elsewhere.gguf");
         assert_eq!(resolve_from(&release, absolute.to_str().unwrap()), absolute);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gguf_metadata_and_inference_flags() {
+        let root = std::env::temp_dir().join(format!("agenthera-gguf-{}", crate::history::new_id()));
+        fs::create_dir(&root).unwrap();
+        fn put_string(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
+        let model = root.join("model.gguf");
+        let mut b = b"GGUF".to_vec(); b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend(2u64.to_le_bytes());
+        put_string(&mut b,"general.architecture"); b.extend(8u32.to_le_bytes()); put_string(&mut b,"qwen35");
+        put_string(&mut b,"qwen35.nextn_predict_layers"); b.extend(4u32.to_le_bytes()); b.extend(1u32.to_le_bytes());
+        fs::write(&model,b).unwrap();
+        let info = gguf_info(&model).unwrap();
+        assert_eq!(info.nextn,1);
+        let proj = root.join("mmproj-F16.gguf");
+        let mut b = b"GGUF".to_vec(); b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend(2u64.to_le_bytes());
+        put_string(&mut b,"general.architecture"); b.extend(8u32.to_le_bytes()); put_string(&mut b,"clip");
+        put_string(&mut b,"clip.projector_type"); b.extend(8u32.to_le_bytes()); put_string(&mut b,"qwen3vl_merger");
+        fs::write(&proj,b).unwrap();
+        assert_eq!(discover_projector(&model,&info).unwrap(),Some(proj.clone()));
+        let mut cmd = Command::new("llama-server");
+        assert!(inference_options(&mut cmd,&Settings {projector_cpu:true,..Default::default()},&info,Some(&proj)));
+        let args: Vec<_> = cmd.get_args().map(|a|a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a|a=="--no-mmproj-offload"));
+        assert!(args.windows(2).any(|a|a[0]=="--spec-type" && a[1]=="draft-mtp"));
+        fs::copy(&proj,root.join("mmproj-Q8.gguf")).unwrap();
+        assert!(discover_projector(&model,&info).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
