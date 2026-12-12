@@ -83,6 +83,8 @@ struct ToolCard {
     // a short display description. Large source previews already retain content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     arguments: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screenshot_artifact: Option<crate::screenshot::ScreenshotArtifact>,
     #[serde(skip)]
     screenshot: Option<egui::TextureHandle>,
     #[serde(skip)]
@@ -145,13 +147,17 @@ impl Session {
             architecture: &'static str,
             conversation: &'a Session,
         }
+        let mut redacted = self.clone();
+        for card in redacted.messages.iter_mut().filter_map(|m| m.tool.as_mut()) {
+            if let Some(artifact) = &mut card.screenshot_artifact { artifact.jpeg = None; }
+        }
         serde_json::to_string_pretty(&Export {
             format: "agenthera-chat-debug",
             version: 1,
             application_version: env!("CARGO_PKG_VERSION"),
             os: std::env::consts::OS,
             architecture: std::env::consts::ARCH,
-            conversation: self,
+            conversation: &redacted,
         })
     }
 
@@ -178,7 +184,7 @@ impl Session {
 
     fn push_activity(&mut self, mut message: Message) {
         for previous in &mut self.messages {
-            if previous.role == message.role && !previous.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot.is_some()) {
+            if previous.role == message.role && !previous.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot_artifact.is_some()) {
                 previous.expanded = false;
             }
         }
@@ -201,14 +207,14 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter,
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
-                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot: None, finished_lines: None }),
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot_artifact: None, screenshot: None, finished_lines: None }),
             });
         }
     }
 
     fn start_tool(&mut self, id: u64, title: String, detail: String) {
         for message in &mut self.messages {
-            if message.role == "tool" && !message.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot.is_some()) {
+            if message.role == "tool" && !message.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot_artifact.is_some()) {
                 message.expanded = false;
             }
         }
@@ -231,7 +237,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
-                    output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot: None, finished_lines: None }),
+                    output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot_artifact: None, screenshot: None, finished_lines: None }),
             });
         }
     }
@@ -239,6 +245,16 @@ impl Session {
     fn active_tool(&mut self, id: u64) -> Option<&mut ToolCard> {
         self.messages.iter_mut().rev().filter_map(|m| m.tool.as_mut())
             .find(|t| t.id == id && t.output.is_none())
+    }
+
+    fn attach_screenshot(&mut self, id: u64, artifact: crate::screenshot::ScreenshotArtifact) -> bool {
+        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none())) {
+            message.expanded = true;
+            let card = message.tool.as_mut().unwrap();
+            card.screenshot_artifact = Some(artifact);
+            card.screenshot = None;
+            true
+        } else { false }
     }
 
     fn start_subagent(&mut self, id: u64, title: String, detail: String) {
@@ -754,15 +770,11 @@ impl Agenthera {
                         tool.review = Some(detail);
                     }
                 }
-                Event::Screenshot { id, image } => {
-                    let chat = &mut self.sessions[self.selected];
-                    if let Some(message) = chat.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none())) {
-                        message.expanded = true;
-                        message.tool.as_mut().unwrap().screenshot = Some(ctx.load_texture(format!("preview-{id}"), image, egui::TextureOptions::LINEAR));
-                    }
-                    for card in chat.messages.iter_mut().rev().filter_map(|m| m.tool.as_mut())
-                        .filter(|t| t.screenshot.is_some()).skip(6) {
-                        card.screenshot = None;
+                Event::Screenshot { id, artifact } => {
+                    if self.sessions[self.selected].attach_screenshot(id, artifact) {
+                        self.mark_history(self.selected, true);
+                    } else {
+                        self.activities.push(format!("Screenshot attachment {id} could not be matched to its active tool card."));
                     }
                 }
                 Event::ToolFinished { id, detail, success } => {
@@ -822,7 +834,7 @@ impl Agenthera {
                 section(ui, "CONVERSATIONS");
                 ui.add(egui::TextEdit::singleline(&mut self.history_search).hint_text("Search conversations…").desired_width(f32::INFINITY));
                 if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("Copy full chat"))
-                    .on_hover_text("Copy all recorded messages, reasoning, tool arguments and results, reviews and run diagnostics as JSON. Review for sensitive content before sharing. Screenshot images are not included.").clicked() {
+                    .on_hover_text("Copy all recorded messages, reasoning, tool arguments and results, reviews and run diagnostics as JSON. Review for sensitive content before sharing. Screenshot dimensions are included; private screenshot pixels are excluded.").clicked() {
                     self.copy_full_chat(ui.ctx(), self.selected);
                 }
                 if !self.history_notice.is_empty() { ui.label(RichText::new(&self.history_notice).color(RED).size(11.0)); }
@@ -1191,7 +1203,8 @@ impl Agenthera {
                             } else if matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
                                 let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
-                                let card_width = if writing || editing { width } else { (width * 0.82).max(width.min(240.0)) };
+                                let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || tool.title.starts_with("Screenshot "));
+                                let card_width = if writing || editing || screenshot { width } else { (width * 0.82).max(width.min(240.0)) };
                                 centered(ui, card_width, |ui| {
                                     card().inner_margin(9).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -1229,7 +1242,7 @@ impl Agenthera {
                                                 None => ("Running", PURPLE),
                                                 Some(output) if tool.success && output.starts_with("Partially ") => ("Partial", PURPLE),
                                                 Some(_) if tool.success => ("Completed", GREEN),
-                                                Some(_) if tool.screenshot.is_some() => ("Captured · Check failed", RED),
+                                                Some(_) if tool.screenshot_artifact.is_some() => ("Captured · Check failed", RED),
                                                 Some(_) => ("Failed", RED),
                                             };
                                             let metrics = tool.output_meter.label(true).or_else(|| message.meter.label(false));
@@ -1256,6 +1269,9 @@ impl Agenthera {
                                             } else { tool.title.clone() };
                                             activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref());
                                             if message.expanded {
+                                                // Reserve the image in the outer chat layout. Never put it in
+                                                // the nested activity scroll area that follows streamed text.
+                                                if screenshot { screenshot_attachment(ui, tool); }
                                                 if cached && writing { preview = write_preview(&message.text); }
                                                 if cached && editing { edit_args = partial_edit_preview(&message.text); }
                                                 let height = if writing || editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
@@ -1263,12 +1279,6 @@ impl Agenthera {
                                                     else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
                                                     else { None };
                                                 activity_body_sized(ui, height, |ui| {
-                                                    if let Some(texture) = &tool.screenshot {
-                                                        muted(ui, "Captured browser screenshot");
-                                                        ui.add(egui::Image::new(texture).max_width(ui.available_width()).shrink_to_fit());
-                                                    } else if tool.title.starts_with("Screenshot ") && tool.output.is_some() {
-                                                        muted(ui, "No screenshot image is available in this session. See capture result below.");
-                                                    }
                                                     if let Some(review) = &tool.review {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
@@ -1320,7 +1330,7 @@ impl Agenthera {
                                                         } else { plain_output(ui, "result", output); }
                                                     }
                                                 });
-                                            }
+                                            } else { tool.screenshot = None; }
                                         } else {
                                             activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, None, message.meter.label(false).as_deref());
                                             if message.expanded {
@@ -1451,6 +1461,39 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
     });
     if toggle { *expanded = !*expanded; }
     if *expanded { ui.separator(); }
+}
+
+fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
+    let Some(artifact) = &tool.screenshot_artifact else {
+        if tool.output.is_some() { muted(ui, "No saved screenshot image. Run the screenshot tool again to capture one."); }
+        return;
+    };
+    if !artifact.valid_size() || artifact.jpeg.is_none() {
+        muted(ui, "Screenshot pixels are unavailable.");
+        return;
+    }
+    muted(ui, format!("Captured browser screenshot · {} × {}", artifact.width, artifact.height));
+    let original = Vec2::new(artifact.width as f32, artifact.height as f32);
+    let scale = (ui.available_width().max(1.0) / original.x).min(720.0 / original.y).min(1.0);
+    let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
+    // Only keep GPU textures for visible expanded attachments. History keeps
+    // the bounded compressed pixels, not long-lived renderer resources.
+    if !ui.is_rect_visible(rect) {
+        tool.screenshot = None;
+        return;
+    }
+    if tool.screenshot.is_none() {
+        match artifact.color_image() {
+            Ok(image) => tool.screenshot = Some(ui.ctx().load_texture(format!("preview-{}", tool.id), image, egui::TextureOptions::LINEAR)),
+            Err(error) => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, error, FontId::proportional(13.0), RED);
+                return;
+            }
+        }
+    }
+    if let Some(texture) = &tool.screenshot {
+        ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    }
 }
 
 fn activity_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
@@ -2207,6 +2250,26 @@ mod activity_tests {
         assert_eq!(loaded.messages[2].text, "a.rs\n\nfn main() {}");
         assert_eq!(loaded.messages[2].meter.label(false), chat.messages[2].meter.label(false));
         assert_eq!(loaded.messages[2].tool.as_ref().unwrap().output.as_deref(), Some("Wrote file"));
+    }
+
+    #[test]
+    fn screenshot_attachment_survives_history_and_debug_export_redacts_pixels() {
+        let mut chat = session();
+        chat.start_tool(7, "Screenshot index.html".into(), "{}".into());
+        assert!(chat.attach_screenshot(7, crate::screenshot::Preview::test_image().artifact().unwrap()));
+        let card = chat.active_tool(7).unwrap();
+        card.output = Some("Render smoke check passed.".into());
+        card.success = true;
+        let saved: Session = serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
+        let artifact = saved.messages[0].tool.as_ref().unwrap().screenshot_artifact.as_ref().unwrap();
+        assert_eq!(artifact.color_image().unwrap().size, [2, 2]);
+        assert!(saved.messages[0].expanded);
+        chat.start_tool(8, "Read index.html".into(), "{}".into());
+        assert!(chat.messages[0].expanded);
+        let exported: serde_json::Value = serde_json::from_str(&chat.debug_export().unwrap()).unwrap();
+        let attachment = &exported["conversation"]["messages"][0]["tool"]["screenshot_artifact"];
+        assert_eq!(attachment["width"], 2);
+        assert!(attachment.get("jpeg").is_none());
     }
 
     #[test]
