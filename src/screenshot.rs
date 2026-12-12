@@ -355,7 +355,12 @@ impl Options {
         } else {
             image.into_rgb8()
         });
-        let report = if blank {
+        if !page.css_checked.is_empty() && page.css_issues.is_empty() {
+            info.push_str(&format!(" Local CSS delimiter checks passed ({} stylesheet(s); structural check only).", page.css_checked.len()));
+        }
+        let report = if !page.css_issues.is_empty() {
+            Err(format!("Screenshot captured; local CSS structural check failed: {}. Repair these source locations before recapturing. {info}", page.css_issues.join("; ")))
+        } else if blank {
             Err(format!("Blank viewport. {info}"))
         } else if page.missing > 0 {
             Err(format!(
@@ -498,6 +503,8 @@ struct Page<'a> {
     metrics: Option<Metrics>,
     requested: bool,
     missing: usize,
+    css_checked: std::collections::HashSet<String>,
+    css_issues: Vec<String>,
 }
 
 impl<'a> Page<'a> {
@@ -558,6 +565,8 @@ impl<'a> Page<'a> {
             metrics: None,
             requested: false,
             missing: 0,
+            css_checked: Default::default(),
+            css_issues: Vec::new(),
         })
     }
 
@@ -594,6 +603,15 @@ impl<'a> Page<'a> {
             return None;
         }
         Some((mime, bounded_read(&path, 16 * 1024 * 1024).ok()?))
+    }
+
+    fn check_css(&mut self, route: &str, bytes: &[u8]) {
+        if self.css_checked.len() >= 128 || !self.css_checked.insert(route.to_owned()) { return; }
+        let file: String = percent_decode_str(route).decode_utf8_lossy().chars().take(256).collect();
+        for issue in css_delimiter_issues(bytes) {
+            if self.css_issues.len() >= 16 { break; }
+            self.css_issues.push(format!("{file:?}: {issue}"));
+        }
     }
 
     fn serve(&mut self, mut stream: TcpStream, addr: &str) -> std::io::Result<()> {
@@ -665,6 +683,7 @@ impl<'a> Page<'a> {
             }
             ("HTTP/1.1 204 No Content\r\n", "text/plain", &[][..])
         } else if let Some((mime, bytes)) = self.asset(route) {
+            if mime == "text/css" { self.check_css(route, &bytes); }
             asset = bytes;
             ("HTTP/1.1 200 OK\r\n", mime, asset.as_slice())
         } else {
@@ -689,6 +708,69 @@ impl<'a> Page<'a> {
         )?;
         stream.write_all(content)
     }
+}
+
+// CSS parsers recover silently from missing braces, so a nonblank screenshot
+// alone cannot detect broken rules. Check structural delimiters in served local
+// stylesheets, ignoring strings, comments, escapes and braces inside functions.
+// This is intentionally not a complete CSS grammar or declaration validator.
+fn css_delimiter_issues(bytes: &[u8]) -> Vec<String> {
+    let (mut i, mut line) = (0, 1usize);
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut issues = Vec::new();
+    let mut quote: Option<(u8, usize)> = None;
+    let mut comment: Option<usize> = None;
+    let mut parens = 0usize;
+    while i < bytes.len() && issues.len() < 8 {
+        let b = bytes[i];
+        if comment.is_some() {
+            if b == b'*' && bytes.get(i+1) == Some(&b'/') { comment = None; i += 2; continue; }
+        } else if let Some((q, start)) = quote {
+            if b == b'\\' {
+                i += 1;
+                if bytes.get(i) == Some(&b'\r') && bytes.get(i+1) == Some(&b'\n') { i += 1; }
+                if bytes.get(i) == Some(&b'\n') { line += 1; }
+            } else if b == q { quote = None; }
+            else if matches!(b, b'\n' | b'\r' | 0x0c) {
+                issues.push(format!("line {start}: unterminated string"));
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\\' => {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\n') { line += 1; }
+                }
+                b'/' if bytes.get(i+1) == Some(&b'*') => { comment = Some(line); i += 2; continue; }
+                b'\'' | b'"' => quote = Some((b, line)),
+                b'(' => { parens += 1; stack.push((b, line)); }
+                b'{' | b'[' if parens == 0 => stack.push((b, line)),
+                b')' | b'}' | b']' if b == b')' || parens == 0 => {
+                    let open = match b { b')' => b'(', b'}' => b'{', _ => b'[' };
+                    if stack.last().is_some_and(|(c, _)| *c == open) {
+                        stack.pop();
+                        if b == b')' { parens = parens.saturating_sub(1); }
+                    } else {
+                        issues.push(format!("line {line}: unexpected closing '{}'", b as char));
+                    }
+                }
+                _ => {}
+            }
+            if stack.len() > 4096 {
+                issues.push(format!("line {line}: excessive delimiter nesting"));
+                return issues;
+            }
+        }
+        if b == b'\n' { line += 1; }
+        i += 1;
+    }
+    if let Some(start) = comment { issues.push(format!("line {start}: unterminated comment")); }
+    if let Some((_, start)) = quote { issues.push(format!("line {start}: unterminated string")); }
+    for (open, start) in stack.into_iter().rev().take(8usize.saturating_sub(issues.len())) {
+        issues.push(format!("line {start}: unclosed '{}'", open as char));
+    }
+    issues.truncate(8);
+    issues
 }
 
 #[cfg(test)]
@@ -727,6 +809,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn css_structural_checks_find_broken_rules_and_ignore_valid_literals() {
+        let valid = br#".a { content: "}"; background: url(data:x,{); /* } */ }
+@media (min-width: 300px) { .b[data-x="["] { color: red; } }"#;
+        assert!(css_delimiter_issues(valid).is_empty());
+        let errors = css_delimiter_issues(b".hero {\n  display: grid;\n  .card { color: red; }\n");
+        assert!(errors.iter().any(|s| s.contains("line 1: unclosed '{'")));
+        assert!(css_delimiter_issues(b"}").iter().any(|s| s.contains("unexpected closing")));
+        assert!(css_delimiter_issues(b"/* missing").iter().any(|s| s.contains("unterminated comment")));
     }
 
     #[test]
@@ -833,8 +926,17 @@ mod tests {
         page.missing = 1;
         assert!(opts.finish(&png(&rgb), &page).unwrap().report.is_err());
         page.missing = 0;
+        page.check_css("/screen.css", b".hero { color: red;");
+        let broken = opts.finish(&png(&rgb), &page).unwrap();
+        assert!(broken.report.unwrap_err().contains("local CSS structural check failed"));
+        assert_eq!(broken.preview.0.dimensions(), (320, 240));
+        page.css_checked.clear();
+        page.css_issues.clear();
+        page.check_css("/screen.css", b".hero { color: red; }");
         let shot = opts.finish(&png(&rgb), &page).unwrap();
-        assert!(shot.report.unwrap().contains("overflow 20px"));
+        let report = shot.report.unwrap();
+        assert!(report.contains("overflow 20px"));
+        assert!(report.contains("Local CSS delimiter checks passed"));
         assert!(
             image_message(&shot.preview)["content"][1]["image_url"]["url"]
                 .as_str()
