@@ -178,7 +178,7 @@ impl Session {
 
     fn push_activity(&mut self, mut message: Message) {
         for previous in &mut self.messages {
-            if previous.role == message.role && !previous.tool.as_ref().is_some_and(|t| t.output.is_none()) {
+            if previous.role == message.role && !previous.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot.is_some()) {
                 previous.expanded = false;
             }
         }
@@ -208,7 +208,7 @@ impl Session {
 
     fn start_tool(&mut self, id: u64, title: String, detail: String) {
         for message in &mut self.messages {
-            if message.role == "tool" && !message.tool.as_ref().is_some_and(|t| t.output.is_none()) {
+            if message.role == "tool" && !message.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot.is_some()) {
                 message.expanded = false;
             }
         }
@@ -756,8 +756,9 @@ impl Agenthera {
                 }
                 Event::Screenshot { id, image } => {
                     let chat = &mut self.sessions[self.selected];
-                    if let Some(tool) = chat.active_tool(id) {
-                        tool.screenshot = Some(ctx.load_texture(format!("preview-{id}"), image, egui::TextureOptions::LINEAR));
+                    if let Some(message) = chat.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none())) {
+                        message.expanded = true;
+                        message.tool.as_mut().unwrap().screenshot = Some(ctx.load_texture(format!("preview-{id}"), image, egui::TextureOptions::LINEAR));
                     }
                     for card in chat.messages.iter_mut().rev().filter_map(|m| m.tool.as_mut())
                         .filter(|t| t.screenshot.is_some()).skip(6) {
@@ -1261,6 +1262,12 @@ impl Agenthera {
                                                     else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
                                                     else { None };
                                                 activity_body_sized(ui, height, |ui| {
+                                                    if let Some(texture) = &tool.screenshot {
+                                                        muted(ui, "Captured browser screenshot");
+                                                        ui.add(egui::Image::new(texture).max_width(ui.available_width()).shrink_to_fit());
+                                                    } else if tool.title.starts_with("Screenshot ") && tool.output.is_some() {
+                                                        muted(ui, "No screenshot image is available in this session. See capture result below.");
+                                                    }
                                                     if let Some(review) = &tool.review {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
@@ -1293,9 +1300,6 @@ impl Agenthera {
                                                             let language = declared_language(tool.arguments.as_deref().unwrap_or(&message.text));
                                                             file_output(ui, "live_output", &tool.live_output, language.as_deref().or(Some(path)));
                                                         } else { plain_output(ui, "live_output", &tool.live_output); }
-                                                    }
-                                                    if let Some(texture) = &tool.screenshot {
-                                                        ui.add(egui::Image::new(texture).max_width(ui.available_width()).shrink_to_fit());
                                                     }
                                                     if let Some(output) = &tool.output {
                                                         muted(ui, "Result");
