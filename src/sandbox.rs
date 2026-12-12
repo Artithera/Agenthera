@@ -294,6 +294,20 @@ mod windows {
         file.take(limit as u64).read_to_end(bytes).map_err(|e| e.to_string())?;
         Ok(())
     }
+    fn guest_exit(file: &mut fs::File) -> Result<Option<i32>, String> {
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        file.take(32).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.is_empty() { return Ok(None); }
+        if !bytes.ends_with(b"\n") {
+            if bytes.len() < 32 { return Ok(None); }
+            return Err("Invalid guest completion record.".into());
+        }
+        let value = std::str::from_utf8(&bytes[..bytes.len()-1]).map_err(|_| "Invalid guest completion encoding.")?;
+        let code = value.parse::<i32>().map_err(|_| "Invalid guest exit code.")?;
+        if code.to_string() != value { return Err("Invalid guest completion record.".into()); }
+        Ok(Some(code))
+    }
     // Fixed guest bootstrap. It never interprets model arguments as PowerShell
     // source. The VM writes only bounded output into a dedicated relay folder.
     const SCRIPT: &str = include_str!("sandbox_guest.ps1");
@@ -313,6 +327,7 @@ mod windows {
             fs::OpenOptions::new().read(true).write(true).create_new(true).open(results.join("stdout.bin")).map_err(|e| e.to_string())?,
             fs::OpenOptions::new().read(true).write(true).create_new(true).open(results.join("stderr.bin")).map_err(|e| e.to_string())?,
         ];
+        let mut status_file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(results.join("status.bin")).map_err(|e| e.to_string())?;
         let mut output = [Vec::new(), Vec::new()];
         let xml = config(plan, &control, &results)?;
         let mut vm = Vm { launcher: plan.launcher.clone(), id: session_id(), stopped: false };
@@ -329,10 +344,13 @@ mod windows {
                 r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\AgentheraControl\run.ps1"]).spawn()
                 .map_err(|e| format!("Cannot execute inside Windows Sandbox: {e}"))?;
             let began = Instant::now();
+            let mut launcher_exit = None;
             let exit = loop {
                 if cancel.load(Ordering::Relaxed) || began.elapsed() >= remaining {
                     let _ = child.kill(); let _ = child.wait();
-                    return Err("Sandbox command cancelled or timed out.".into());
+                    return Err(if cancel.load(Ordering::Relaxed) { "Sandbox command cancelled.".into() }
+                        else { format!("Sandbox timed out waiting for guest completion (launcher: {}). No successful exit was verified.",
+                            launcher_exit.map_or_else(|| "still running".into(), |s: ExitStatus| s.to_string())) });
                 }
                 for i in 0..2 {
                     let before = output[i].len();
@@ -340,11 +358,26 @@ mod windows {
                         let _ = tx.send(Event::ToolOutput { id, text: String::from_utf8_lossy(&output[i][before..]).into_owned(), at: Instant::now() });
                     }
                 }
-                match child.try_wait() {
-                    Ok(Some(exit)) => break exit,
-                    Ok(None) => thread::sleep(Duration::from_millis(150)),
-                    Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
+                // wsb exec can finish before the actual guest process. Its
+                // status alone is never evidence that the command succeeded.
+                if launcher_exit.is_none() {
+                    match child.try_wait() {
+                        Ok(exit) => launcher_exit = exit,
+                        Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
+                    }
                 }
+                match guest_exit(&mut status_file) {
+                    Ok(Some(code)) => {
+                        if launcher_exit.is_none() { let _ = child.kill(); let _ = child.wait(); }
+                        break code;
+                    }
+                    Ok(None) => {}
+                    Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e); }
+                }
+                if launcher_exit.is_some_and(|s| !s.success()) {
+                    return Err(format!("Windows Sandbox exec failed ({}); no guest completion record was received.", launcher_exit.unwrap()));
+                }
+                thread::sleep(Duration::from_millis(150));
             };
             Ok(exit)
         })();
@@ -354,13 +387,14 @@ mod windows {
             for i in 0..2 { relay_read(&mut output_files[i], &mut output[i])?; }
             let stdout = &output[0];
             let stderr = &output[1];
-            Ok(format!("Exit: {exit}\nIsolation: {}\nWorking directory: {}\nstdout:\n{}\nstderr:\n{}", plan.description(),
-                agent::display_path(&plan.cwd), String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)))
+            Ok(format!("Exit: exit code: {exit}\nIsolation: {}\nWorking directory: {}\nGuest executable: {}\nstdout:\n{}\nstderr:\n{}", plan.description(),
+                agent::display_path(&plan.cwd), agent::display_path(&plan.program), String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)))
         });
         drop(output_files);
+        drop(status_file);
         // Do not recurse over guest-controlled output directories. Delete only
         // known regular files; leave unexpected contents for inspection.
-        for (dir, names) in [(&control, &["run.ps1", "request.json"][..]), (&results, &["stdout.bin", "stderr.bin"][..])] {
+        for (dir, names) in [(&control, &["run.ps1", "request.json"][..]), (&results, &["stdout.bin", "stderr.bin", "status.bin"][..])] {
             if dir.canonicalize().ok().as_deref() == Some(dir.as_path()) {
                 for name in names {
                     let path = dir.join(name);
@@ -375,6 +409,22 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn guest_completion_requires_a_complete_exit_record() {
+            let path = std::env::temp_dir().join(format!("agenthera-status-{}", crate::history::new_id()));
+            let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+            assert_eq!(guest_exit(&mut file).unwrap(), None);
+            fs::write(&path, b"7").unwrap();
+            assert_eq!(guest_exit(&mut file).unwrap(), None);
+            fs::write(&path, b"7\n").unwrap();
+            assert_eq!(guest_exit(&mut file).unwrap(), Some(7));
+            fs::write(&path, b"0\n").unwrap();
+            assert_eq!(guest_exit(&mut file).unwrap(), Some(0));
+            fs::write(&path, b"fake\n").unwrap();
+            assert!(guest_exit(&mut file).is_err());
+            drop(file);
+            fs::remove_file(path).unwrap();
+        }
         #[test]
         fn argument_quoting_and_xml_escaping() {
             assert_eq!(quote(""), "\"\"");
@@ -415,6 +465,22 @@ mod tests {
         fs::remove_dir(&root).unwrap();
         let output = result.unwrap();
         assert!(output.starts_with("Exit: exit code: 0\n") && output.contains("guest ready"), "{output}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "Requires Windows Sandbox and its CLI"]
+    fn guest_nonzero_exit_is_not_reported_as_success() {
+        let dir = std::env::current_dir().unwrap().join(format!("agenthera-guest-{}", crate::history::new_id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let args = [ "-NoProfile", "-NonInteractive", "-Command", "exit 7" ].map(String::from);
+        let plan = Plan::new(&root, &root, "powershell", &args, false).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let result = plan.run(90, &AtomicBool::new(false), &tx, 1);
+        fs::remove_dir(&root).unwrap();
+        let output = result.unwrap();
+        assert!(output.starts_with("Exit: exit code: 7\n"), "{output}");
     }
 
     #[test]
