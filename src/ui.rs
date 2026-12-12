@@ -1705,6 +1705,13 @@ fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
             }
             item
         }).collect()
+    } else if value.field("start").is_some() || value.field("text").is_some() {
+        let mut item = fragment(&value);
+        if let Some((text, complete)) = value.field("text").and_then(PreviewValue::string) {
+            item.new = Some(text.to_owned());
+            item.new_complete = complete;
+        }
+        vec![item]
     } else if let Some(PreviewValue::Array(edits)) = value.field("edits") {
         edits.iter().take(32).filter(|v| matches!(v, PreviewValue::Object(_))).map(fragment).collect()
     } else if value.field("old_text").is_some() || value.field("new_text").is_some() {
@@ -2555,6 +2562,18 @@ mod activity_tests {
         assert_ne!(token_color(&job, "cargo"), token_color(&job, "42"));
         assert_eq!(token_color(&job, "🦀"), token_color(&job, "cargo"));
         assert_eq!(token_color(&job, "abc"), token_color(&job, "cargo"));
+    }
+
+    #[test]
+    fn flat_patch_preview_streams_language_range_and_text() {
+        let raw = r#"{"path":"a.rs","language":"rust","start":3,"end":7,"text":"replacement"#;
+        let preview = partial_edit_preview(raw).unwrap();
+        assert_eq!(preview.language.as_deref(), Some("rust"));
+        assert_eq!(preview.fragments[0].anchor.as_deref(), Some("replace 3 through 7"));
+        assert_eq!(preview.fragments[0].new.as_deref(), Some("replacement"));
+        assert!(!preview.fragments[0].new_complete);
+        let complete = partial_edit_preview(r#"{"start":1,"text":""}"#).unwrap();
+        assert!(complete.fragments[0].new_complete);
     }
 
     #[test]

@@ -190,9 +190,7 @@ impl Decoder {
             if call.name == "write_file" {
                 if !args["content"].is_string() { break; }
             } else if call.name == "apply_anchored" {
-                let (Some(ranges), Some(texts)) = (args["ranges"].as_array(), args["texts"].as_array()) else { break; };
-                if !args["revision"].is_string() || ranges.len() != 1 || texts.len() != 1
-                    || !texts.iter().all(Value::is_string) { break; }
+                if !args["revision"].is_string() || crate::source::validate_patch_count(&args).is_err() { break; }
             } else { break; }
             prefix.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":args.to_string()}}));
         }

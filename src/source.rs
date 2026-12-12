@@ -156,19 +156,34 @@ fn validate_plan(ranges: &[Value], source: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+// The public format is flat. Accept the previous single-patch array form
+// for older clients, but reject mixed forms and multiple replacements.
+fn patch_parts(args: &Value) -> Result<(&Value, &Value), String> {
+    let legacy = args.get("ranges").is_some() || args.get("texts").is_some();
+    let flat = ["start", "end", "op", "text"].iter().any(|key| args.get(*key).is_some());
+    let (range, text) = if legacy && !flat {
+        let ranges = args["ranges"].as_array().filter(|a| a.len() == 1).ok_or(SINGLE_PATCH)?;
+        let texts = args["texts"].as_array().filter(|a| a.len() == 1).ok_or(SINGLE_PATCH)?;
+        (&ranges[0], &texts[0])
+    } else if !legacy && flat {
+        (args, args.get("text").ok_or(SINGLE_PATCH)?)
+    } else { return Err(SINGLE_PATCH.into()); };
+    if !text.is_string() { return Err(SINGLE_PATCH.into()); }
+    Ok((range, text))
+}
+
 pub(crate) fn validate_patch_count(args: &Value) -> Result<(), String> {
-    if args["ranges"].as_array().is_none_or(|a| a.len() != 1)
-        || args["texts"].as_array().is_none_or(|a| a.len() != 1) {
-        return Err(SINGLE_PATCH.into());
-    }
+    let (range, _) = patch_parts(args)?;
+    range_lines(range, target_number)?;
     Ok(())
 }
 
 pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::editing::Patch, String> {
     validate_patch_count(args)?;
     validate_revision(text, field(args, "revision")?)?;
-    let ranges = args["ranges"].as_array().ok_or("Missing ranges array.")?;
-    let texts = args["texts"].as_array().ok_or("texts must be an array of replacement strings.")?;
+    let (range, replacement) = patch_parts(args)?;
+    let ranges = std::slice::from_ref(range);
+    let texts = std::slice::from_ref(replacement);
     let rows = lines(text);
     let mut offsets = Vec::with_capacity(rows.len() + 1);
     offsets.push(0);
@@ -211,8 +226,7 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
 // Provide the next revision and compact fresh anchors near the first change.
 // Larger changes are inspected with normal line reads.
 pub(crate) fn updated(text: &str, args: &Value, capacity: u32) -> String {
-    let first = args["ranges"].as_array().into_iter().flatten()
-        .filter_map(|e| target_number(&e["start"]).ok()).min().unwrap_or(1);
+    let first = patch_parts(args).ok().and_then(|(range, _)| target_number(&range["start"]).ok()).unwrap_or(1);
     let start = first.saturating_sub(2).max(1).min(line_count(text));
     let range = serde_json::json!({"start_line":start,"end_line":start.saturating_add(7)});
     match read_text(text, &range, capacity.min(2048)) {
@@ -300,6 +314,7 @@ pub(crate) struct Preflight {
     depth: usize, pending: Option<String>, key: Option<String>,
     path: Option<String>, expected: Option<String>,
     ranges_start: Option<usize>, ranges: Option<Vec<Value>>,
+    flat: serde_json::Map<String, Value>, scalar_start: Option<usize>, flat_ready: bool, legacy: bool,
     checked: Option<(String, String)>, geometry_checked: bool,
 }
 
@@ -315,11 +330,13 @@ impl Preflight {
                     // Never decode or allocate the large replacement strings
                     // in preflight; only inspect top-level metadata.
                     if self.depth == 1 {
+                        if self.key.as_deref() == Some("text") { self.key = None; continue; }
                         if let Ok(value) = serde_json::from_str::<String>(&raw[start..i + 1]) {
                             if let Some(key) = self.key.take() {
                                 match key.as_str() {
                                     "path" => self.path = Some(value),
                                     "revision" => self.expected = Some(value),
+                                    "start" | "end" | "op" => { self.flat.insert(key, Value::String(value)); },
                                     _ => {}
                                 }
                             } else { self.pending = Some(value); }
@@ -328,12 +345,27 @@ impl Preflight {
                 }
                 continue;
             }
+            if let Some(start) = self.scalar_start {
+                if c.is_whitespace() || matches!(c, ',' | '}') {
+                    self.scalar_start = None;
+                    let key = self.key.take().ok_or("Missing range field.")?;
+                    let value: Value = serde_json::from_str(&raw[start..i]).map_err(|_| "Invalid line target.")?;
+                    self.flat.insert(key, value);
+                } else { continue; }
+            }
             match c {
                 '"' => { self.string_start = Some(i); self.escaped = false; }
-                ':' if self.depth == 1 => { self.key = self.pending.take(); }
+                ':' if self.depth == 1 => {
+                    self.key = self.pending.take();
+                    if self.key.as_deref() == Some("text") { self.flat_ready = true; }
+                }
+                c if self.depth == 1 && matches!(self.key.as_deref(), Some("start" | "end" | "op")) && !c.is_whitespace() && (c.is_ascii_digit() || c == '-' || c == 'n') => {
+                    self.scalar_start = Some(i);
+                }
                 '[' => {
                     if self.depth == 1 && self.key.take().as_deref() == Some("ranges") {
                         self.ranges_start = Some(i);
+                        self.legacy = true;
                     }
                     self.depth += 1;
                 }
@@ -350,12 +382,20 @@ impl Preflight {
                     }
                     self.depth = self.depth.saturating_sub(1);
                 }
-                '}' => { self.depth = self.depth.saturating_sub(1); }
+                '}' => { if self.depth == 1 { self.flat_ready = true; } self.depth = self.depth.saturating_sub(1); }
                 ',' if self.depth == 1 => { self.pending = None; self.key = None; }
                 _ => {}
             }
         }
         self.offset = raw.len();
+        if !self.legacy && self.flat_ready && self.flat.contains_key("start") {
+            let plan = vec![Value::Object(self.flat.clone())];
+            if self.ranges.as_ref() != Some(&plan) {
+                self.ranges = Some(plan);
+                self.geometry_checked = false;
+                self.checked = None;
+            }
+        }
         // Every patch is atomic, regardless of JSON field order or legacy flags.
         if !self.geometry_checked {
             if let Some(ranges) = &self.ranges {
@@ -430,6 +470,26 @@ mod tests {
         assert_eq!(patch.accepted,vec![1]);
         assert!(apply("changed\nsame\nkeep\n",&args,1024).is_err());
         assert!(updated(&patch.text,&args,4096).contains("Updated source anchors"));
+    }
+
+    #[test]
+    fn flat_patch_validates_stream_and_rejects_stale_or_mixed_forms() {
+        let text = "a\nb\nc\n";
+        let args = json!({"revision":revision(text),"start":2,"end":3,"text":"new"});
+        assert_eq!(apply(text,&args,1024).unwrap().text,"a\nnew\n");
+        assert!(apply("different",&args,1024).is_err());
+        let mut mixed = args.clone();
+        mixed["ranges"] = json!([{"start":1}]);
+        assert!(apply(text,&mixed,1024).is_err());
+        let raw = format!(r#"{{"path":"a.rs","revision":"{}","start":2,"end":3,"text":"new"}}"#,revision(text));
+        let mut check = Preflight::default();
+        for (i,c) in raw.char_indices() {
+            check.scan(&raw[..i+c.len_utf8()], |_|Ok(Some(text.to_owned()))).unwrap();
+        }
+        let bad = format!(r#"{{"path":"a.rs","revision":"{}","start":3,"end":2,"text":"#,revision(text));
+        assert!(Preflight::default().scan(&bad, |_|Ok(Some(text.to_owned()))).is_err());
+        let bad = format!(r#"{{"path":"a.rs","revision":"{}","start":"1:00000000","text":"#,revision(text));
+        assert!(Preflight::default().scan(&bad, |_|Ok(Some(text.to_owned()))).is_err());
     }
 
     #[test]

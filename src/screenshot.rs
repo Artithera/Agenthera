@@ -23,7 +23,7 @@ pub fn schema() -> Value {
     let size = json!({"type":"integer","minimum":1,"maximum":4096});
     let offset = json!({"type":"integer","minimum":0});
     json!({
-        "path":{"type":"string","default":"index.html","description":"Existing workspace-relative HTML INPUT file (e.g. index.html). Omit for root index.html. Never specify screenshot.png or any output destination; the screenshot is attached automatically."}, "expect_text":{"type":"string","minLength":1,"maxLength":256,"description":"Optional literal text expected anywhere in the rendered document, including below the viewport. Whitespace and Unicode are normalized; matching ignores case. Omit to capture without a text assertion."},
+        "path":{"type":"string","default":"index.html","description":"Existing HTML input path; never an image/output path. Defaults to index.html."}, "expect_text":{"type":"string","minLength":1,"maxLength":256,"description":"Optional known literal anywhere in the document, even below viewport. Case/whitespace normalized. Omit for visual checks."},
         "width":{"type":"integer","minimum":320,"maximum":2560,"default":1280},
         "height":{"type":"integer","minimum":240,"maximum":4096,"default":800},
         "scroll_y":offset,
