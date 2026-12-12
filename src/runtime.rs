@@ -201,7 +201,9 @@ pub(crate) struct GgufInfo {
 
 // Read metadata only, never map or allocate model weights. Bound header sizes,
 // array counts and individual strings; skip large tokenizer tables.
-fn gguf_info(path: &Path) -> Result<GgufInfo, String> {
+fn gguf_info(path: &Path) -> Result<GgufInfo, String> { read_gguf_info(path, false) }
+
+fn read_gguf_info(path: &Path, identify_only: bool) -> Result<GgufInfo, String> {
     let mut reader = BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
     let limit = reader.get_ref().metadata().map_err(|e| e.to_string())?.len().min(256 * 1024 * 1024);
     fn u32le(r: &mut impl Read) -> std::io::Result<u32> { let mut b = [0;4]; r.read_exact(&mut b)?; Ok(u32::from_le_bytes(b)) }
@@ -253,6 +255,7 @@ fn gguf_info(path: &Path) -> Result<GgufInfo, String> {
                 _ => skip(&mut reader,width(ty).ok_or_else(|| std::io::Error::other("Unsupported GGUF metadata type"))?,limit)?,
             }
             if reader.stream_position()? > limit { return Err(std::io::Error::other("GGUF metadata exceeds bounds")); }
+            if identify_only && (info.projector || !info.architecture.is_empty()) { return Ok(info); }
         }
         info.nextn = nextn.into_iter().find(|(k,_)| k == &format!("{}.nextn_predict_layers",info.architecture)).map_or(0,|(_,n)| n);
         Ok(info)
@@ -317,7 +320,7 @@ pub fn models(dir: &str) -> Result<Vec<String>, String> {
                 if visited + dirs.len() < 256 { dirs.push((path, depth + 1)); }
             }
             else if kind.is_file() && path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
-                if projector_name(&path) || gguf_info(&path).is_ok_and(|info| info.projector) { continue; }
+                if projector_name(&path) || read_gguf_info(&path, true).is_ok_and(|info| info.projector) { continue; }
                 let stored = app.as_ref().and_then(|root| path.strip_prefix(root).ok()).unwrap_or(&path);
                 results.push(stored.display().to_string());
                 if results.len() >= 500 { break; }
@@ -511,7 +514,8 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
     let mut ready = false;
     while !stopped(stop) {
         if let Some(code) = process.0.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("llama-server exited ({code}). See runtime logs."));
+            let hint = if mtp && !ready { " If the runtime does not support draft-mtp, update llama.cpp or disable MTP in Inference." } else { "" };
+            return Err(format!("llama-server exited ({code}). See runtime logs.{hint}"));
         }
         if !ready {
             if start.elapsed() > Duration::from_secs(300) { return Err("Model load timed out. See runtime logs.".into()); }
@@ -572,6 +576,11 @@ mod tests {
         fs::write(&model,b).unwrap();
         let info = gguf_info(&model).unwrap();
         assert_eq!(info.nextn,1);
+        assert_eq!(read_gguf_info(&model,true).unwrap().architecture,"qwen35");
+        let mut normal = Command::new("llama-server");
+        assert!(!inference_options(&mut normal,&Settings::default(),&GgufInfo {architecture:"qwen35".into(),..Default::default()},None));
+        assert!(!inference_options(&mut normal,&Settings {mtp:false,..Default::default()},&info,None));
+        assert_eq!(normal.get_args().count(),0);
         let proj = root.join("mmproj-F16.gguf");
         let mut b = b"GGUF".to_vec(); b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend(2u64.to_le_bytes());
         put_string(&mut b,"general.architecture"); b.extend(8u32.to_le_bytes()); put_string(&mut b,"clip");
