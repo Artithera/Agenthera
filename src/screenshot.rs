@@ -72,6 +72,9 @@ pub struct Capture {
 pub struct Preview(RgbImage);
 
 impl Preview {
+    #[cfg(test)]
+    pub(crate) fn test_image() -> Self { Self(RgbImage::new(2, 2)) }
+
     pub fn color_image(&self) -> egui::ColorImage {
         egui::ColorImage::from_rgb([self.0.width() as usize, self.0.height() as usize], &self.0)
     }
