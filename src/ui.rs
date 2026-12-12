@@ -96,6 +96,8 @@ struct ToolCard {
 struct SubagentCard {
     id: u64,
     title: String,
+    #[serde(default)]
+    advisor: bool,
     #[serde(skip, default = "Instant::now")]
     started: Instant,
     reasoning: String,
@@ -265,10 +267,10 @@ impl Session {
         } else { false }
     }
 
-    fn start_subagent(&mut self, id: u64, title: String, detail: String) {
+    fn start_subagent(&mut self, id: u64, title: String, detail: String, advisor: bool) {
         self.push_activity(Message {
             role: "subagent".into(), text: detail, tool: None, expanded: true, meter: StreamMeter::default(),
-            subagent: Some(SubagentCard { id, title, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None }),
+            subagent: Some(SubagentCard { id, title, advisor, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None }),
         });
     }
 
@@ -775,8 +777,8 @@ impl Agenthera {
                         tool.live_output.push_str(&text);
                     }
                 }
-                Event::SubagentStarted { id, title, detail } => {
-                    self.sessions[self.selected].start_subagent(id, title, detail);
+                Event::SubagentStarted { id, title, detail, advisor } => {
+                    self.sessions[self.selected].start_subagent(id, title, detail, advisor);
                 }
                 Event::SubagentDelta { id, reasoning, text, at } => {
                     self.sessions[self.selected].subagent_delta(id, reasoning, &text, at);
@@ -1120,13 +1122,25 @@ impl Agenthera {
         Frame::default().fill(Color32::from_rgb(14, 15, 17)).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
             .inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let compact = ui.available_width() < 545.0;
+            let capacity = if self.context_capacity > 0 { self.context_capacity }
+                else if self.config.managed { self.runtime_settings.context as u64 }
+                else { self.config.context_capacity as u64 };
+            let count = format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity);
+            let hint = format!("Latest inference request: {} of {} context tokens; {} compactions this turn. Not cumulative task usage.", self.context_used, capacity, self.compactions);
+            let context_label = |ui: &mut egui::Ui| {
+                ui.label(RichText::new(&count).color(Color32::WHITE).size(12.0)).on_hover_text(&hint);
+            };
+            if compact {
+                ui.horizontal(|ui| {
+                    context_label(ui);
+                    self.team_toggle(ui, busy);
+                    self.composer_model(ui, !busy && !semantic_busy);
+                });
+                ui.add_space(5.0);
+            }
             ui.horizontal(|ui| {
-                let capacity = if self.context_capacity > 0 { self.context_capacity }
-                    else if self.config.managed { self.runtime_settings.context as u64 }
-                    else { self.config.context_capacity as u64 };
-                let count = format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity);
-                ui.label(RichText::new(count).color(Color32::WHITE).size(12.0))
-                    .on_hover_text(format!("Latest inference request: {} of {} context tokens; {} compactions this turn. Not cumulative task usage.", self.context_used, capacity, self.compactions));
+                if !compact { context_label(ui); }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     send = ui.add_enabled(can_send, Self::composer_button(if self.chat_settings.ctrl_enter { "Send" } else { "Enter" }, can_send))
                         .on_hover_text(if self.chat_settings.ctrl_enter { "Ctrl + Enter to send. Enter adds a line." } else { "Enter to send. Shift + Enter adds a line." }).clicked() || (can_send && send_key);
@@ -1142,11 +1156,22 @@ impl Agenthera {
                     if ui.add_enabled(!busy && self.config.managed, Self::composer_button("Reasoning", !busy && self.config.managed && self.config.reasoning))
                         .on_hover_text(if self.config.managed { "Toggle thinking for compatible model templates" } else { "Reasoning control requires a compatible managed model" })
                         .clicked() { self.config.reasoning = !self.config.reasoning; }
-                    self.composer_model(ui, !busy && !semantic_busy);
+                    if !compact {
+                        self.team_toggle(ui, busy);
+                        self.composer_model(ui, !busy && !semantic_busy);
+                    }
                 });
             });
         });
         if send { self.start(); }
+    }
+
+    fn team_toggle(&mut self, ui: &mut egui::Ui, busy: bool) {
+        if ui.add_enabled(!busy, Self::composer_button("Team", self.config.team_mode))
+            .on_hover_text("Practicality and Strategist propose solutions. Critic reviews them. Agenthera combines their advice. Adds three model requests per message.")
+            .clicked() {
+            self.config.team_mode = !self.config.team_mode;
+        }
     }
 
     fn conversation(&mut self, ui: &mut egui::Ui) {
@@ -1157,7 +1182,7 @@ impl Agenthera {
                 ui.label(RichText::new("</>").color(PURPLE).size(20.0).strong());
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&self.sessions[self.selected].title).size(17.0).strong());
-                    muted(ui, "Autonomous programming agent");
+                    muted(ui, if self.config.team_mode { "Team · Practicality · Strategist · Critic" } else { "Autonomous programming agent" });
                 });
             });
             ui.separator();
@@ -1245,25 +1270,31 @@ impl Agenthera {
                                                 Some(result) if result.success => ("Completed", GREEN, result.elapsed),
                                                 Some(result) => ("Interrupted / error", RED, result.elapsed),
                                             };
+                                            let label = if agent.advisor { "Team" } else { "Subagent" };
                                             activity_header(ui, &mut message.expanded,
-                                                &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref());
+                                                &format!("{label}: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref());
                                             if message.expanded {
                                                 activity_body(ui, |ui| {
-                                                if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
+                                                if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, if agent.advisor { "Preparing recommendation" } else { "Assessing command" }); }); }
                                                 muted(ui, "Assigned task");
                                                 plain_output(ui, "subagent_task", &message.text);
                                                 if !agent.reasoning.is_empty() {
                                                     muted(ui, "Reasoning");
                                                     activity_text(ui, &mut self.markdown, &agent.reasoning);
                                                 }
-                                                if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
+                                                if agent.advisor && !agent.response.is_empty() {
+                                                    muted(ui, "Recommendation");
+                                                    activity_text(ui, &mut self.markdown, &agent.response);
+                                                } else if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
                                                     muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Raw model output" });
                                                     highlighted_output(ui, "subagent_response", &agent.response, Some("json"));
                                                 }
                                                 if let Some(result) = &agent.result {
                                                     if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
-                                                    muted(ui, "Review result");
-                                                    plain_output(ui, "subagent_result", &result.detail);
+                                                    if !result.detail.is_empty() {
+                                                        muted(ui, if agent.advisor { "Team status" } else { "Review result" });
+                                                        plain_output(ui, "subagent_result", &result.detail);
+                                                    }
                                                 }
                                                 });
                                             }
@@ -2327,7 +2358,7 @@ mod activity_tests {
         tool.live_output = "partial output".into();
         tool.output = Some("source revision and anchors".into());
         tool.success = false;
-        chat.start_subagent(2, "Review".into(), "Assess command".into());
+        chat.start_subagent(2, "Review".into(), "Assess command".into(), false);
         chat.subagent_delta(2, true, "Review reasoning", Instant::now());
         chat.subagent_delta(2, false, "Review response", Instant::now());
         chat.finish_subagent(2, SubagentResult {
@@ -2396,8 +2427,8 @@ mod activity_tests {
         let mut chat = session();
         chat.push_activity(Message::new("reasoning", "plan".into()));
         chat.push_activity(Message::new("tool", "command".into()));
-        chat.start_subagent(1, "Review".into(), "first".into());
-        chat.start_subagent(2, "Review".into(), "second".into());
+        chat.start_subagent(1, "Practicality".into(), "first".into(), true);
+        chat.start_subagent(2, "Strategist".into(), "second".into(), true);
         assert!(chat.messages[0].expanded);
         assert!(chat.messages[1].expanded);
         assert!(!chat.messages[2].expanded);
@@ -2407,6 +2438,11 @@ mod activity_tests {
         chat.subagent_delta(2, false, "verdict", Instant::now());
         assert_eq!(chat.messages[2].subagent.as_ref().unwrap().reasoning, "Assess risk");
         assert_eq!(chat.messages[3].subagent.as_ref().unwrap().response, "verdict");
+        let restored: Session = serde_json::from_str(&serde_json::to_string(&chat).unwrap()).unwrap();
+        let card = restored.messages[3].subagent.as_ref().unwrap();
+        assert!(card.advisor);
+        assert_eq!(card.title, "Strategist");
+        assert_eq!(card.response, "verdict");
         chat.finish_subagent(1, SubagentResult {
             detail: "Ask".into(), success: true, elapsed: Duration::from_secs(1), tokens: Some(42), completion_tokens: Some(12),
         });

@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod team;
+
 #[cfg(target_os = "linux")]
 const OUTPUT_LIMIT: usize = 32_768;
 const WRITE_LIMIT: usize = 512 * 1024;
@@ -39,6 +41,7 @@ pub struct Config {
     pub max_rounds: usize,
     pub max_parallel_tools: usize,
     pub batch_tool_calls: bool,
+    pub team_mode: bool,
     pub timeout_secs: u64,
     pub command_timeout_secs: u64,
     pub sandbox_workspace_writes: bool,
@@ -62,7 +65,7 @@ impl Default for Config {
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05, seed: None,
             max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
-            vision: false, reasoning: true, instructions: String::new(), review: review::Settings::default(), semantic: None,
+            vision: false, reasoning: true, team_mode: false, instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
 }
@@ -103,7 +106,7 @@ pub enum Event {
     Screenshot { id: u64, artifact: screenshot::ScreenshotArtifact },
     ScreenshotVision { id: u64, detail: String },
     ToolReview { id: u64, detail: String },
-    SubagentStarted { id: u64, title: String, detail: String },
+    SubagentStarted { id: u64, title: String, detail: String, advisor: bool },
     SubagentDelta { id: u64, reasoning: bool, text: String, at: Instant },
     SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64>, completion_tokens: Option<u64> },
     Tokens(u64),
@@ -185,6 +188,33 @@ fn model_http(inactivity: Duration) -> ureq::Agent {
         .timeout_write(inactivity)
         .redirects(0)
         .build()
+}
+
+fn model_request(config: &Config, messages: &[Value], thinking: bool) -> Result<Value, String> {
+    let mut request = json!({"model":config.model,"messages":messages,
+        "stream":true,"stream_options":{"include_usage":true},
+        "temperature":config.temperature,"top_p":config.top_p,"seed":config.generation_seed()?});
+    if config.managed {
+        request["cache_prompt"] = json!(true);
+        request["top_k"] = json!(config.top_k);
+        request["min_p"] = json!(config.min_p);
+        request["repeat_penalty"] = json!(config.repeat_penalty);
+        if !thinking {
+            request["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
+    }
+    Ok(request)
+}
+
+fn model_post(http: &ureq::Agent, config: &Config) -> ureq::Request {
+    let endpoint = config.endpoint.trim().trim_end_matches('/');
+    let mut req = http.post(&format!("{endpoint}/chat/completions"))
+        .set("Content-Type", "application/json").set("Accept", "text/event-stream");
+    let key = if config.managed { config.api_key.clone() } else { std::env::var("AGENTHERA_API_KEY").ok() };
+    if let Some(key) = key.filter(|k| !k.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {key}"));
+    }
+    req
 }
 
 // Inspect the live filesystem, not the conversation transcript, before each
@@ -320,7 +350,11 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let mut length_retries = 0;
     let mut empty_retries = 0;
     let mut reported_tools = 0usize;
-    let fallback = if config.semantic.is_none() { Some(format!("Current user request:\n{objective}\n\nWorkspace metadata was compacted; inspect the actual files before acting.\n{}", memory.as_ref().map(|m| m.essential_context()).unwrap_or_default())) } else { None };
+    let mut fallback = if config.semantic.is_none() { Some(format!("Current user request:\n{objective}\n\nWorkspace metadata was compacted; inspect the actual files before acting.\n{}", memory.as_ref().map(|m| m.essential_context()).unwrap_or_default())) } else { None };
+    if config.team_mode && config.semantic.is_none() {
+        let team = team::Team { config, http: &http, tx, cancel, capacity };
+        team.consult(&mut messages, &mut fallback, &definitions)?;
+    }
     let mut context = crate::context::Context::new(capacity, &messages, fallback);
     let mut overflow_retries = 0;
     let mut verification = Verification::default();
@@ -345,10 +379,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let _ = tx.send(Event::Context { used: prompt, capacity: capacity as u64, estimated: true, compactions: context.count() });
         let _ = tx.send(Event::RoundStarted);
         status(tx, format!("Model request {round}/{max_rounds}"));
-        let mut request = json!({"model":config.model,"messages":messages,
-            "tools":definitions,"tool_choice":"auto","stream":true,
-            "stream_options":{"include_usage":true},
-            "temperature":config.temperature,"top_p":config.top_p,"seed":config.generation_seed()?});
+        let mut request = model_request(config, &messages, config.reasoning && empty_retries == 0)?;
+        request["tools"] = json!(definitions);
+        request["tool_choice"] = json!("auto");
         // Keep the system and tools immutable. Rare recovery instructions are
         // appended at the tail; normal verification reminders travel with the
         // new tool result instead of changing an already cached prefix.
@@ -372,21 +405,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         apply_output_budget(&mut request, Some(budget.unwrap_or(remaining).min(remaining)), config.managed);
         let batching = config.batch_tool_calls && length_retries == 0;
         if config.managed {
-            request["cache_prompt"] = json!(true);
             request["parallel_tool_calls"] = json!(batching);
-            request["top_k"] = json!(config.top_k);
-            request["min_p"] = json!(config.min_p);
-            request["repeat_penalty"] = json!(config.repeat_penalty);
-            if !config.reasoning || empty_retries > 0 {
-                request["chat_template_kwargs"] = json!({"enable_thinking": false});
-            }
         }
-        let mut req = http.post(&format!("{endpoint}/chat/completions"))
-            .set("Content-Type", "application/json").set("Accept", "text/event-stream");
-        let key = if config.managed { config.api_key.clone() } else { std::env::var("AGENTHERA_API_KEY").ok() };
-        if let Some(key) = key.filter(|k| !k.is_empty()) {
-            req = req.set("Authorization", &format!("Bearer {key}"));
-        }
+        let req = model_post(&http, config);
         let request_started = Instant::now();
         let first_output = std::cell::Cell::new(None::<Duration>);
         let response = match req.send_string(&request.to_string()) {
@@ -1455,6 +1476,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 let _ = tx.send(Event::SubagentStarted {
                     id,
                     title: "CLI Auto Review".into(),
+                    advisor: false,
                     detail: format!("Assess the proposed command before execution.\n\nExecutable: {program}\nArguments: {args:?}\nWorkspace: {}\nWorking directory: {}", display_path(root), display_path(&cwd)),
                 });
                 status(tx, format!("Independent review agent assessing {program}"));

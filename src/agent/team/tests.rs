@@ -1,0 +1,186 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7.
+
+use super::*;
+use crate::{agent, runtime};
+use std::{fs, io::{BufRead, BufReader, Read, Write}, net::{TcpListener, TcpStream}, sync::Arc, time::Duration};
+
+fn launch(mut config: Config) -> (mpsc::Receiver<Event>, Arc<AtomicBool>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("agenthera-team-{}", crate::history::new_id()));
+    fs::create_dir(&dir).unwrap();
+    config.workspace = dir.display().to_string();
+    config.workspace_memory = false;
+    config.auto_approve_workspace = false;
+    let (tx, rx) = mpsc::sync_channel(1024);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let history = vec![json!({"role":"user","content":"Without tools, suggest a simple way to test a Rust parser. Answer in two sentences."})];
+    agent::launch(config, history, tx, cancel.clone());
+    (rx, cancel, dir)
+}
+
+fn fixture(managed: bool, team_mode: bool) -> (TcpListener, Config) {
+    let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    server.set_nonblocking(true).unwrap();
+    let config = Config {
+        endpoint: format!("http://{}", server.local_addr().unwrap()), managed, team_mode,
+        max_rounds: 1, seed: Some(42), ..Default::default()
+    };
+    (server, config)
+}
+
+fn request(server: &TcpListener) -> (TcpStream, Value) {
+    let start = Instant::now();
+    let mut socket = loop {
+        match server.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(5) => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("Expected another team request: {e}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(&mut socket);
+    let mut length = 0;
+    for line in reader.by_ref().lines() {
+        let header = line.unwrap().to_lowercase();
+        if header.is_empty() { break; }
+        if let Some(value) = header.strip_prefix("content-length: ") { length = value.parse().unwrap(); }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    (socket, serde_json::from_slice(&body).unwrap())
+}
+
+fn reply(mut socket: TcpStream, message: Value) {
+    let body = json!({"choices":[{"message":message,"finish_reason":"stop"}],
+        "usage":{"total_tokens":100,"completion_tokens":10}}).to_string();
+    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+}
+
+#[test]
+fn external_proposals_overlap_and_only_answers_reach_the_lead() {
+    let (server, config) = fixture(false, true);
+    let (rx, _, dir) = launch(config);
+    // Both connections must arrive before either proposal receives a response.
+    let pair = [request(&server), request(&server)];
+    for (socket, body) in pair {
+        assert!(body.get("tools").is_none());
+        assert_eq!(body["seed"], 42);
+        assert_eq!(body["max_tokens"], 512);
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let note = if system.contains("Practicality") { "Use fixture A" } else {
+            assert!(system.contains("Strategist"));
+            "Use fixture B"
+        };
+        reply(socket, json!({"content":note, "reasoning_content":"private draft"}));
+    }
+    let (socket, critic) = request(&server);
+    assert!(critic.get("tools").is_none());
+    assert!(critic["messages"][0]["content"].as_str().unwrap().contains("Critic"));
+    reply(socket, json!({"content":"Include case C"}));
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    assert!(lead.to_string().contains("Include case C"));
+    for body in [critic, lead] {
+        let content = body["messages"][1]["content"].as_str().unwrap();
+        assert!(content.contains("Use fixture A") && content.contains("Use fixture B"));
+        assert!(!content.contains("private draft"));
+    }
+    reply(socket, json!({"content":"Combined"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert!(matches!(events.last(), Some(Event::Done(Ok(answer))) if answer == "Combined"));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::SubagentFinished { success: true, tokens: Some(100), .. })).count(), 3);
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::InferenceMetrics(_))).count(), 4);
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Tokens(100))).count(), 4);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn managed_team_omits_failed_and_tool_calling_advisors() {
+    let (server, config) = fixture(true, true);
+    let (rx, _, dir) = launch(config);
+    let (socket, first) = request(&server);
+    assert!(first.to_string().contains("Practicality"));
+    reply(socket, json!({"content":"discard this", "tool_calls":[{"type":"function","id":"bad",
+        "function":{"name":"write_file","arguments":"{}"}}]}));
+    let (mut socket, second) = request(&server);
+    assert!(second.to_string().contains("Strategist"));
+    write!(socket, "HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+    let (socket, critic) = request(&server);
+    assert!(!critic.to_string().contains("discard this"));
+    reply(socket, json!({"content":"Test input boundaries"}));
+    let (socket, lead) = request(&server);
+    assert!(!lead.to_string().contains("discard this"));
+    assert!(lead.to_string().contains("Test input boundaries"));
+    reply(socket, json!({"content":"Done"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert!(!events.iter().any(|e| matches!(e, Event::ToolStarted { .. } | Event::Approval { .. })));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::SubagentFinished { success: false, .. })).count(), 2);
+    assert!(matches!(events.last(), Some(Event::Done(Ok(_)))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn stopping_team_prevents_later_requests() {
+    let (server, config) = fixture(true, true);
+    let (rx, cancel, dir) = launch(config);
+    let (socket, _) = request(&server);
+    cancel.store(true, Ordering::Relaxed);
+    reply(socket, json!({"content":"unused"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert!(matches!(events.last(), Some(Event::Done(Err(e))) if e.contains("cancelled")));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::SubagentStarted { .. })).count(), 1);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn legacy_settings_stay_solo_and_team_preference_round_trips() {
+    let legacy: Config = serde_json::from_str("{}").unwrap();
+    assert!(!legacy.team_mode);
+    let saved = serde_json::to_string(&Config { team_mode: true, ..legacy }).unwrap();
+    assert!(serde_json::from_str::<Config>(&saved).unwrap().team_mode);
+    let (server, config) = fixture(true, false);
+    let (rx, _, dir) = launch(config);
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    reply(socket, json!({"content":"Solo"}));
+    assert!(matches!(rx.iter().last(), Some(Event::Done(Ok(answer))) if answer == "Solo"));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore = "Loads a local GGUF from AGENTHERA_TEST_MODEL using the managed runtime"]
+fn local_team_smoke() {
+    let mut runtime = runtime::Runtime::default();
+    runtime.load(runtime::Settings {
+        model_path: std::env::var("AGENTHERA_TEST_MODEL").unwrap(),
+        auto_projector: false, mtp: false, gpu_layers: 28, ..Default::default()
+    });
+    while runtime.active() && runtime.connection.is_none() {
+        thread::sleep(Duration::from_millis(100));
+        runtime.poll();
+    }
+    let model = runtime.connection.as_ref().unwrap_or_else(|| panic!("{}", runtime.status));
+    let (rx, _, dir) = launch(Config {
+        endpoint: model.endpoint.clone(), model: model.model.clone(), api_key: Some(model.key.clone()),
+        context_capacity: model.context, reasoning: false, team_mode: true, ..Default::default()
+    });
+    let mut completed = 0;
+    let result = loop {
+        match rx.recv_timeout(Duration::from_secs(180)).unwrap() {
+            Event::SubagentStarted { title, .. } => println!("{title}"),
+            Event::SubagentFinished { success, detail, elapsed, .. } => {
+                println!("{elapsed:?} {detail}");
+                completed += usize::from(success);
+            }
+            Event::Approval { reply, .. } => { reply.send(false).unwrap(); }
+            Event::Done(result) => break result,
+            _ => {}
+        }
+    };
+    fs::remove_dir(dir).unwrap();
+    println!("{}", result.unwrap());
+    assert_eq!(completed, 3);
+}

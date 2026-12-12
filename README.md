@@ -55,6 +55,14 @@ Expand a `read_file` card to compare the answer with the source. If the model on
 > [!IMPORTANT]
 > Workspace tools are approved automatically by default. Writes and sandboxed commands can change or delete project files. For manual review, turn off **Automatically approve workspace tools** and leave **Auto Review** off in **Settings → Agent**. Commands require [Windows Sandbox or Bubblewrap](https://github.com/Artithera/Agenthera/wiki/Command-Isolation). Browser previews run outside that sandbox and require approval.
 
+## Team mode
+
+Select **Team** beside the model picker before sending a message. **Practicality** proposes a workable solution and **Strategist** weighs alternatives. **Critic** reviews their proposals for risks and missing checks. Expand each card to see the recommendation. Agenthera combines the advice into one response and handles all tools under your existing approval settings.
+
+Team mode is off by default. The toggle applies to future chat messages across conversations. To keep it after restarting, use **Settings → Agent → Use team mode for chat** and select **Save settings**.
+
+Each turn adds three requests to your selected model. The managed local server runs them in sequence. External servers receive the first two requests in parallel. If a member fails, Agenthera continues with the available recommendations. Semantic Engine tasks run independently of team mode.
+
 ## Customize Agenthera
 
 Use **Find settings** to locate a section by topic, such as GPU, approval or font size. **Appearance** previews chat text size, width, spacing and profile pictures. You can also turn off automatic scrolling or choose **Ctrl + Enter** to send. Select **Save settings** to keep changes after restart.
