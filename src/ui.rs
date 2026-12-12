@@ -1182,7 +1182,11 @@ impl Agenthera {
                 ui.label(RichText::new("</>").color(PURPLE).size(20.0).strong());
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&self.sessions[self.selected].title).size(17.0).strong());
-                    muted(ui, if self.config.team_mode { "Team · Practicality · Strategist · Critic" } else { "Autonomous programming agent" });
+                    if self.config.team_mode {
+                        team_roster(ui, chat.avatars);
+                    } else {
+                        muted(ui, "Autonomous programming agent");
+                    }
                 });
             });
             ui.separator();
@@ -1271,8 +1275,9 @@ impl Agenthera {
                                                 Some(result) => ("Interrupted / error", RED, result.elapsed),
                                             };
                                             let label = if agent.advisor { "Team" } else { "Subagent" };
+                                            let portrait = (agent.advisor && chat.avatars).then_some(agent.title.as_str());
                                             activity_header(ui, &mut message.expanded,
-                                                &format!("{label}: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref());
+                                                &format!("{label}: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref(), portrait);
                                             if message.expanded {
                                                 activity_body(ui, |ui| {
                                                 if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, if agent.advisor { "Preparing recommendation" } else { "Assessing command" }); }); }
@@ -1329,7 +1334,7 @@ impl Agenthera {
                                             } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
                                             } else { tool.title.clone() };
-                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref());
+                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref(), None);
                                             if message.expanded {
                                                 // Reserve the image in the outer chat layout. Never put it in
                                                 // the nested activity scroll area that follows streamed text.
@@ -1394,7 +1399,7 @@ impl Agenthera {
                                                 });
                                             } else { tool.screenshot = None; }
                                         } else {
-                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, None, message.meter.label(false).as_deref());
+                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, None, message.meter.label(false).as_deref(), None);
                                             if message.expanded {
                                                 egui::ScrollArea::vertical().id_salt("activity_body")
                                                     .max_height(REASONING_ACTIVITY_MAX_HEIGHT)
@@ -1502,17 +1507,39 @@ fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     CommonMarkViewer::new().syntax_theme_dark("base16-ocean.dark").show(ui, cache, text);
 }
 
-fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32, lines: Option<usize>, metrics: Option<&str>) {
+fn team_roster(ui: &mut egui::Ui, avatars: bool) {
+    if !avatars {
+        muted(ui, "Team · Practicality · Strategist · Critic");
+        return;
+    }
+    let layout = Layout::left_to_right(Align::Center);
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 22.0), layout.with_main_wrap(true), |ui| {
+        muted(ui, "Team");
+        for name in ["Practicality", "Strategist", "Critic"] {
+            let label = ui.painter().layout_no_wrap(name.into(), FontId::proportional(12.0), MUTED);
+            // Wrap the portrait and its name as a single unit.
+            ui.allocate_ui_with_layout(Vec2::new(26.0 + label.size().x, 22.0), layout, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                crate::profile::advisor(ui, name, 22.0);
+                ui.label(label);
+            });
+        }
+    });
+}
+
+fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32, lines: Option<usize>, metrics: Option<&str>, portrait: Option<&str>) {
     let symbol = if *expanded { "-" } else { "+" };
     let mut toggle = false;
+    let compact = portrait.is_some() && ui.available_width() < 410.0;
     ui.horizontal(|ui| {
         toggle |= ui.small_button(symbol).clicked();
+        if let Some(name) = portrait { crate::profile::advisor(ui, name, 28.0); }
         if let Some(lines) = lines {
             ui.label(RichText::new(format!("{lines} ln")).monospace().size(11.0).color(MUTED))
                 .on_hover_text("Logical source lines currently shown (not wrapped display rows).");
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(metrics) = metrics {
+            if let Some(metrics) = metrics.filter(|_| !compact) {
                 ui.label(RichText::new(metrics).monospace().size(11.0).color(MUTED))
                     .on_hover_text("Generated output token count and average streaming speed. ~ means estimated from UTF-8 bytes; text indicates tool output rather than model inference.");
             }
@@ -1521,6 +1548,9 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
             });
         });
     });
+    if let Some(metrics) = metrics.filter(|_| compact) {
+        ui.label(RichText::new(metrics).monospace().size(11.0).color(MUTED));
+    }
     if toggle { *expanded = !*expanded; }
     if *expanded { ui.separator(); }
 }
@@ -2288,6 +2318,35 @@ impl Drop for Agenthera {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn team_avatars_are_distinct_and_visible_on_collapsed_cards() {
+        let render = |avatars: bool, width: f32| {
+            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                team_roster(ui, avatars);
+                for name in ["Practicality", "Strategist", "Critic"] {
+                    let mut expanded = false;
+                    activity_header(ui, &mut expanded, name, GREEN, None, Some("30 tokens"), avatars.then_some(name));
+                }
+            });
+            output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Circle(c) if c.radius >= 11.0 => Some((c.center, c.fill)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let icons = render(true, 600.0);
+        assert_eq!(icons.len(), 6);
+        for i in 0..3 {
+            assert_eq!(icons[i].0.y, icons[0].0.y);
+            assert_eq!(icons[i].1, icons[i + 3].1);
+            assert_ne!(icons[i].1, icons[(i + 1) % 3].1);
+        }
+        assert!(render(false, 600.0).is_empty());
+        let narrow = render(true, 240.0);
+        assert_eq!(narrow.len(), 6);
+        assert!(narrow.iter().all(|(center, _)| center.x < 240.0));
+    }
 
     #[test]
     fn session_history_deserializes_from_owned_reader() {

@@ -767,6 +767,7 @@ impl Agenthera {
                 ui.add_enabled_ui(!busy, |ui| {
                     group(ui, "Agent team", |ui| {
                         ui.checkbox(&mut self.config.team_mode, "Use team mode for chat");
+                        team_roster(ui, self.chat_settings.avatars);
                         muted(ui, "Practicality finds a workable solution. Strategist weighs alternatives. Critic reviews both proposals. Agenthera combines their advice and handles all tools.");
                         muted(ui, "Adds three requests to the selected model per message. Local models run them in sequence. External servers receive the first two together.");
                     });
