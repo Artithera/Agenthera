@@ -1565,7 +1565,7 @@ mod tests {
         assert!(record("write_file", json!({"path":"index.html"}), true, None).unwrap().contains("screenshot"));
         assert!(record("run_command", json!({"purpose":"verify"}), true, None).unwrap().contains("screenshot"));
         assert!(record("screenshot", json!({"expect_text":"OK"}), true, None).unwrap().contains("screenshot"));
-        let preview = screenshot::Preview(image::RgbImage::new(2, 2));
+        let preview = screenshot::Preview::test_image();
         assert_eq!(record("screenshot", json!({"expect_text":"OK"}), true, Some(preview)), None);
         assert!(record("apply_anchored", json!({"path":"styles.css"}), true, None).unwrap().contains("screenshot"));
     }
