@@ -687,7 +687,7 @@ impl Agenthera {
         self.mark_history(self.selected, true);
     }
 
-    fn drain(&mut self, ctx: &egui::Context) {
+    fn drain(&mut self) {
         let started = Instant::now();
         let mut received = false;
         for _ in 0..512 {
@@ -2170,7 +2170,7 @@ fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>
 
 impl eframe::App for Agenthera {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain(ctx);
+        self.drain();
         self.checkpoint_history();
         self.runtime.poll();
         self.poll_pending_send();
