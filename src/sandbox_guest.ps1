@@ -2,6 +2,8 @@
 $ErrorActionPreference = 'Stop'
 $stdout = 'C:\AgentheraResults\stdout.bin'
 $stderr = 'C:\AgentheraResults\stderr.bin'
+$status = 'C:\AgentheraResults\status.bin'
+$code = 125
 $limit = 32768
 $p = $null
 $outFile = $null
@@ -40,17 +42,27 @@ try {
         Start-Sleep -Milliseconds 20
     }
     $p.WaitForExit()
-    exit $p.ExitCode
+    $code = $p.ExitCode
 } catch {
     if ($errFile) { $errFile.Dispose(); $errFile = $null }
     try {
         $message = [string]$_
         if ($message.Length -gt 4096) { $message = $message.Substring(0,4096) }
-        [System.IO.File]::WriteAllText($stderr, "Guest execution failed: $message")
+        $errorBytes = [System.Text.Encoding]::UTF8.GetBytes("Guest execution failed: $message")
+        $errorRelay = [System.IO.File]::Open($stderr, 'Truncate', 'Write', 'ReadWrite')
+        try { $errorRelay.Write($errorBytes, 0, $errorBytes.Length); $errorRelay.Flush() }
+        finally { $errorRelay.Dispose() }
     } catch {}
-    exit 125
+    $code = 125
 } finally {
     if ($outFile) { $outFile.Dispose() }
     if ($errFile) { $errFile.Dispose() }
     if ($p) { $p.Dispose() }
 }
+# The launcher exit status is not the guest command's exit status. Publish
+# completion only after stdout/stderr are closed, using the pinned relay.
+$completion = [System.Text.Encoding]::ASCII.GetBytes($code.ToString([System.Globalization.CultureInfo]::InvariantCulture) + "`n")
+$completionFile = [System.IO.File]::Open($status, 'Truncate', 'Write', 'ReadWrite')
+try { $completionFile.Write($completion, 0, $completion.Length); $completionFile.Flush() }
+finally { $completionFile.Dispose() }
+exit $code
