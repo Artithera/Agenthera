@@ -125,11 +125,13 @@ struct RunHistory {
     context_estimated: bool,
     #[serde(default)]
     compactions: u32,
+    #[serde(default)]
+    generation_stats: Option<crate::stream::GenerationStats>,
 }
 impl Default for RunHistory {
     fn default() -> Self { Self { activities: Vec::new(), elapsed: Duration::ZERO, tokens: 0,
         status: "Ready".into(), failed: false, running: false, partial_answer: None,
-        context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0 } }
+        context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, generation_stats: None } }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -341,6 +343,7 @@ pub struct Agenthera {
     started: Option<Instant>,
     elapsed: Duration,
     tokens: u64,
+    generation_stats: Option<crate::stream::GenerationStats>,
     context_used: u64, context_capacity: u64, context_estimated: bool, compactions: u32,
     status: String,
     failed: bool,
@@ -443,7 +446,7 @@ impl Agenthera {
             settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None, pending_send: None,
             live_answer: None, live_reasoning: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
-            elapsed: Duration::ZERO, tokens: 0, context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, status: "Ready".into(), failed: false,
+            elapsed: Duration::ZERO, tokens: 0, generation_stats: None, context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, status: "Ready".into(), failed: false,
         };
         if let Err(e) = runtime::ensure_directories() {
             app.settings_notice = e;
@@ -473,7 +476,7 @@ impl Agenthera {
         chat.draft.clone_from(&self.draft);
         chat.run = RunHistory { activities: self.activities.clone(), elapsed, tokens: self.tokens,
             status: self.status.clone(), failed: self.failed, running, partial_answer: self.live_answer,
-            context_used: self.context_used, context_capacity: self.context_capacity, context_estimated: self.context_estimated, compactions: self.compactions };
+            context_used: self.context_used, context_capacity: self.context_capacity, context_estimated: self.context_estimated, compactions: self.compactions, generation_stats: self.generation_stats };
     }
 
     fn copy_full_chat(&mut self, ctx: &egui::Context, index: usize) {
@@ -492,6 +495,7 @@ impl Agenthera {
         self.activities.clone_from(&chat.run.activities);
         self.elapsed = chat.run.elapsed;
         self.tokens = chat.run.tokens;
+        self.generation_stats = chat.run.generation_stats;
         self.context_used = chat.run.context_used; self.context_capacity = chat.run.context_capacity;
         self.context_estimated = chat.run.context_estimated; self.compactions = chat.run.compactions;
         self.status.clone_from(&chat.run.status);
@@ -559,6 +563,7 @@ impl Agenthera {
         self.activities.clear();
         self.elapsed = Duration::ZERO;
         self.tokens = 0;
+        self.generation_stats = None;
         self.context_used = 0; self.context_capacity = 0; self.context_estimated = true; self.compactions = 0;
         self.failed = false;
         self.status = "Ready".into();
@@ -598,7 +603,7 @@ impl Agenthera {
             config.model = connection.model.clone();
             config.api_key = Some(connection.key.clone());
             config.context_capacity = connection.context;
-            config.vision = !self.runtime_settings.projector_path.trim().is_empty();
+            config.vision = connection.vision;
         }
         if self.inference_gate.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             self.status = "Semantic Engine is using the model; stop its task or retry when idle.".into();
@@ -710,6 +715,7 @@ impl Agenthera {
                 }
                 Event::WorkspaceChanged(path) => self.files.tool_changed(path.as_deref()),
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
+                Event::GenerationStats(stats) => { self.generation_stats = Some(stats); }
                 Event::CompletionTokens(_) => {},
                 Event::Context { used, capacity, estimated, compactions } => {
                     self.context_used = used; self.context_capacity = capacity;
@@ -1033,6 +1039,8 @@ impl Agenthera {
                         muted(ui, format!("Elapsed  {}m {:02}s", elapsed / 60, elapsed % 60));
                         muted(ui, format!("Processed tokens  {}", self.tokens));
                     });
+                    if let Some(stats) = self.generation_stats { muted(ui, format!("Last inference: {}", stats.label())); }
+                    else if self.runtime.connection.as_ref().is_some_and(|c| c.mtp) { muted(ui, "MTP enabled; waiting for server timing data."); }
                     if self.busy() && ui.button("Stop task").clicked() { self.stop(); }
                 });
                 section(ui, "RUN LOG");
@@ -1079,8 +1087,9 @@ impl Agenthera {
                     }
                 }).response.on_hover_text(if self.runtime.active() { self.runtime.status.as_str() } else { "Select a model; it loads when you send." });
         });
-        if previous != self.runtime_settings.model_path && self.runtime.active() {
-            self.runtime.unload();
+        if previous != self.runtime_settings.model_path {
+            self.runtime_settings.projector_path.clear();
+            if self.runtime.active() { self.runtime.unload(); }
         }
     }
 
