@@ -23,7 +23,7 @@ pub fn schema() -> Value {
     let size = json!({"type":"integer","minimum":1,"maximum":4096});
     let offset = json!({"type":"integer","minimum":0});
     json!({
-        "path":{"type":"string"}, "expect_text":{"type":"string","minLength":1,"maxLength":256},
+        "path":{"type":"string"}, "expect_text":{"type":"string","minLength":1,"maxLength":256,"description":"Optional literal text expected anywhere in the rendered document, including below the viewport. Whitespace and Unicode are normalized; matching ignores case. Omit to capture without a text assertion."},
         "width":{"type":"integer","minimum":320,"maximum":2560,"default":1280},
         "height":{"type":"integer","minimum":240,"maximum":4096,"default":800},
         "scroll_y":offset,
@@ -197,7 +197,7 @@ impl Options {
                     "--disable-gpu",
                     "--hide-scrollbars",
                     "--force-device-scale-factor=1",
-                    "--virtual-time-budget=2500",
+                    "--virtual-time-budget=5000",
                     "--proxy-server=http://127.0.0.1:1",
                 ])
                 .arg(format!("--proxy-bypass-list=<-loopback>;127.0.0.1:{}", addr.port()))
@@ -323,13 +323,13 @@ impl Options {
                 "{} local asset request(s) failed. {info}",
                 page.missing
             ))
-        } else if self.expect_text.is_some() && !metrics.matched {
-            Err(format!("Expected rendered text missing. {info}"))
+        } else if let Some(expected) = self.expect_text.as_ref().filter(|_| !metrics.matched) {
+            Err(format!("Screenshot captured; rendered text assertion failed: expected text missing: {expected:?}. Checked the entire rendered document ({} characters), not just the viewport. Scrolling does not change this assertion unless the page loads content on scroll. {info}", metrics.text_chars))
         } else {
             Ok(format!(
                 "Render smoke check passed. {}{info}",
                 if self.expect_text.is_some() {
-                    "Rendered text assertion passed. "
+                    "Rendered text assertion passed (whole document, normalized whitespace and case). "
                 } else {
                     ""
                 }
@@ -446,6 +446,8 @@ struct Metrics {
     height: u32,
     scroll: u32,
     matched: bool,
+    #[serde(default)]
+    text_chars: usize,
 }
 
 struct Page<'a> {
@@ -486,13 +488,24 @@ impl<'a> Page<'a> {
         let token = history::new_id();
         let probe = format!(
             r#"<script>
-addEventListener("load", () => setTimeout(() => {{
-    const el = document.documentElement, expected = {expected};
-    scrollTo({{top:{},behavior:"instant"}});
-    const report = {{width:el.scrollWidth,height:el.scrollHeight,scroll:Math.round(scrollY),
-        matched:expected !== null && document.body.innerText.includes(expected)}};
-    fetch("/.measure-{token}?" + encodeURIComponent(JSON.stringify(report)));
-}}, 500));
+(() => {{
+    const expected = {expected};
+    const normalize = value => value.normalize("NFKC").replace(/[\u200B\u200C\u200D\uFEFF]/g, "").replace(/\s+/gu, " ").trim().toLowerCase();
+    const start = () => {{
+        const el = document.documentElement;
+        // Scroll first, then allow layout, lazy content and delayed client scripts to settle.
+        scrollTo({{top:{},behavior:"instant"}});
+        setTimeout(() => {{
+            const text = normalize(document.body?.innerText ?? "");
+            const report = {{width:el.scrollWidth,height:el.scrollHeight,scroll:Math.round(scrollY),
+                matched:expected !== null && normalize(expected).length > 0 && text.includes(normalize(expected)),
+                text_chars:text.length}};
+            fetch("/.measure-{token}?" + encodeURIComponent(JSON.stringify(report)));
+        }}, 2200);
+    }};
+    if (document.readyState === "complete") start();
+    else addEventListener("load", start, {{once:true}});
+}})();
 </script>"#,
             opts.scroll_y
         );
@@ -685,7 +698,7 @@ mod tests {
         assert!(capture_failure(&page, &png, true, "").contains("never requested"));
         page.requested = true;
         assert!(capture_failure(&page, &png, true, "").contains("did not report layout"));
-        page.metrics = Some(Metrics { width: 1280, height: 800, scroll: 0, matched: false });
+        page.metrics = Some(Metrics { width: 1280, height: 800, scroll: 0, matched: false, text_chars: 0 });
         assert!(capture_failure(&page, &png, true, "").contains("did not write the PNG"));
         assert_eq!(path_switch("--screenshot=", Path::new("a b/c.png")), OsString::from("--screenshot=a b/c.png"));
     }
@@ -751,6 +764,7 @@ mod tests {
             height: 240,
             scroll: 0,
             matched: false,
+            text_chars: 100,
         });
         assert!(opts
             .finish(&png(&rgb), &page)
@@ -759,12 +773,12 @@ mod tests {
             .unwrap_err()
             .contains("Blank"));
         rgb.put_pixel(30, 40, image::Rgb([255, 0, 0]));
-        assert!(opts
-            .finish(&png(&rgb), &page)
-            .unwrap()
-            .report
-            .unwrap_err()
-            .contains("text missing"));
+        let mismatch = opts.finish(&png(&rgb), &page).unwrap();
+        let error = mismatch.report.unwrap_err();
+        assert!(error.contains("Screenshot captured; rendered text assertion failed"));
+        assert!(error.contains("text missing: \"Welcome\""));
+        assert!(error.contains("100 characters"));
+        assert_eq!(mismatch.preview.0.dimensions(), (320, 240));
         page.metrics.as_mut().unwrap().matched = true;
         page.missing = 1;
         assert!(opts.finish(&png(&rgb), &page).unwrap().report.is_err());
@@ -777,6 +791,16 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/jpeg;base64,")
         );
+    }
+
+    #[test]
+    #[ignore = "Requires an installed browser"]
+    fn browser_matches_delayed_normalized_text_below_viewport() {
+        let site = Site::new();
+        fs::write(site.file(), r#"<!doctype html><body style="margin:0;height:1600px;background:linear-gradient(white,blue)"><p style="margin-top:1200px" id="message">Loading</p><script>setTimeout(()=>document.getElementById('message').innerText='WELCOME\u00a0\n HOME', 1000)</script></body>"#).unwrap();
+        let opts = Options::parse(&site.0, &site.file(), &json!({"width":800,"height":600,"expect_text":"Welcome home"})).unwrap();
+        let capture = opts.capture(&site.0, &site.file(), &AtomicBool::new(false), 30).unwrap();
+        assert!(capture.report.unwrap().contains("Rendered text assertion passed"));
     }
 
     #[test]
