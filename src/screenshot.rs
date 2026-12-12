@@ -826,7 +826,7 @@ mod tests {
     fn screenshot_artifact_roundtrips_and_rejects_bad_dimensions() {
         let artifact = Preview::test_image().artifact().unwrap();
         let mut restored: ScreenshotArtifact = serde_json::from_slice(&serde_json::to_vec(&artifact).unwrap()).unwrap();
-        assert_eq!(restored.color_image().unwrap().size, [2, 2]);
+        assert_eq!(restored.color_image().unwrap().size(), [2, 2]);
         restored.width = 3;
         assert!(restored.color_image().is_err());
         restored.width = 2048;

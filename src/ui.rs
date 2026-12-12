@@ -2305,7 +2305,7 @@ mod activity_tests {
         card.success = true;
         let saved: Session = serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
         let artifact = saved.messages[0].tool.as_ref().unwrap().screenshot_artifact.as_ref().unwrap();
-        assert_eq!(artifact.color_image().unwrap().size, [2, 2]);
+        assert_eq!(artifact.color_image().unwrap().size(), [2, 2]);
         assert!(saved.messages[0].expanded);
         chat.start_tool(8, "Read index.html".into(), "{}".into());
         assert!(chat.messages[0].expanded);
