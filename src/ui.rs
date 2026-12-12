@@ -85,6 +85,8 @@ struct ToolCard {
     arguments: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     screenshot_artifact: Option<crate::screenshot::ScreenshotArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screenshot_vision: Option<String>,
     #[serde(skip)]
     screenshot: Option<egui::TextureHandle>,
     #[serde(skip)]
@@ -207,7 +209,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter,
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
-                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot_artifact: None, screenshot: None, finished_lines: None }),
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
             });
         }
     }
@@ -237,7 +239,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
-                    output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot_artifact: None, screenshot: None, finished_lines: None }),
+                    output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
             });
         }
     }
@@ -776,6 +778,12 @@ impl Agenthera {
                     } else {
                         self.activities.push(format!("Screenshot attachment {id} could not be matched to its active tool card."));
                     }
+                }
+                Event::ScreenshotVision { id, detail } => {
+                    if let Some(card) = self.sessions[self.selected].messages.iter_mut().rev().filter_map(|m| m.tool.as_mut()).find(|t| t.id == id && t.screenshot_artifact.is_some()) {
+                        card.screenshot_vision = Some(detail);
+                    }
+                    self.mark_history(self.selected, true);
                 }
                 Event::ToolFinished { id, detail, success } => {
                     if let Some(tool) = self.sessions[self.selected].active_tool(id) {
@@ -1473,6 +1481,7 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
         return;
     }
     muted(ui, format!("Captured browser screenshot · {} × {}", artifact.width, artifact.height));
+    muted(ui, tool.screenshot_vision.as_deref().unwrap_or("Model image delivery not recorded."));
     let original = Vec2::new(artifact.width as f32, artifact.height as f32);
     let scale = (ui.available_width().max(1.0) / original.x).min(720.0 / original.y).min(1.0);
     let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
