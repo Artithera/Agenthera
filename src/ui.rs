@@ -1229,6 +1229,7 @@ impl Agenthera {
                                                 None => ("Running", PURPLE),
                                                 Some(output) if tool.success && output.starts_with("Partially ") => ("Partial", PURPLE),
                                                 Some(_) if tool.success => ("Completed", GREEN),
+                                                Some(_) if tool.screenshot.is_some() => ("Captured · Check failed", RED),
                                                 Some(_) => ("Failed", RED),
                                             };
                                             let metrics = tool.output_meter.label(true).or_else(|| message.meter.label(false));
