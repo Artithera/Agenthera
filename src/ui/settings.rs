@@ -543,6 +543,7 @@ impl Agenthera {
                         group(ui, "Model files", |ui| {
                             path_row(ui, frame, "GGUF model", &mut self.runtime_settings.model_path, Picker::Gguf);
                             if !self.models.is_empty() {
+                                let previous = self.runtime_settings.model_path.clone();
                                 egui::ComboBox::from_id_salt("model_library")
                                     .width(ui.available_width())
                                     .truncate()
@@ -559,15 +560,18 @@ impl Agenthera {
                                             .on_hover_text(path);
                                         }
                                     });
+                                if previous != self.runtime_settings.model_path { self.runtime_settings.projector_path.clear(); }
                             }
+                            ui.checkbox(&mut self.runtime_settings.auto_projector, "Automatically discover nearby vision projector");
                             path_row(
                                 ui,
                                 frame,
-                                "Vision projector   ·   Optional",
+                                "Vision projector   ·   Manual override",
                                 &mut self.runtime_settings.projector_path,
                                 Picker::Gguf,
                             );
-                            muted(ui, "Choose the matching mmproj file to let the model inspect screenshots.");
+                            if ui.button("Clear manual projector").clicked() { self.runtime_settings.projector_path.clear(); }
+                            muted(ui, "Leave blank to discover a single matching mmproj beside the selected GGUF. Multiple candidates require manual selection.");
                         });
                         group(ui, "Library and runtime", |ui| {
                             let chosen = path_row(
@@ -695,6 +699,22 @@ impl Agenthera {
                             if required_flash {
                                 muted(ui, "If model loading fails with this V cache type, select f16 or use a compatible runtime.");
                             }
+                        });
+                    });
+                }
+                if self.config.managed {
+                    ui.add_enabled_ui(!busy && !active, |ui| {
+                        group(ui, "Acceleration", |ui| {
+                            ui.checkbox(&mut self.runtime_settings.mtp, "Enable native MTP when model metadata supports it");
+                            ui.add_enabled_ui(self.runtime_settings.mtp, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Maximum draft tokens");
+                                    ui.add(egui::DragValue::new(&mut self.runtime_settings.mtp_draft).range(1..=16));
+                                });
+                            });
+                            muted(ui, "Requires a compatible llama.cpp runtime. Standard GGUFs automatically use normal decoding.");
+                            ui.checkbox(&mut self.runtime_settings.projector_cpu, "Run vision projector on CPU (save VRAM)");
+                            muted(ui, "CPU image encoding may be slower, but preserves GPU memory for the language model.");
                         });
                     });
                 }
