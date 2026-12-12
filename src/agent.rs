@@ -155,8 +155,8 @@ fn tools() -> Vec<Value> {
         tool("run_command", "Isolated command. Use a real executable and supported arguments. purpose: inspect, change source, test assertions, smoke behavior, or verify both. For HTML rendering use screenshot, not CLI commands or invented Node flags.",
             json!({"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}),
             &["program","args","purpose"]),
-        tool("screenshot", "Render workspace HTML and capture actual screenshot pixels for the activity card. Required after website edits. Nonblank checks smoke; optional expect_text checks literal text anywhere in the whole rendered document, not just the viewport. Matching normalizes case, Unicode and whitespace. Omit expect_text for visual capture alone. Use the real HTML entry page. Crop in viewport pixels.",
-            screenshot::schema(), &["path"]),
+        tool("screenshot", "Render an existing HTML input file, e.g. index.html. path is the source HTML, NEVER a PNG output filename. Omit path to render workspace index.html. The tool creates and attaches its screenshot automatically. Required after website edits. Optional expect_text checks normalized body text across the whole document. Crop in viewport pixels.",
+            screenshot::schema(), &[]),
     ]
 }
 
@@ -275,7 +275,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot on the actual HTML entry page; a CLI command cannot substitute for browser rendering. Include expect_text for a meaningful rendered body text assertion when applicable. A document title in the head is not body text; choose actual visible text from the page. A missing expected text assertion is not a screenshot capture failure; it checks the entire document, including below the fold. Do not retry by scrolling unless evidence suggests content loads on scroll. Inspect the expected literal and actual source or captured pixels instead. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only with pixels.",
+        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot with path set to the existing HTML source (usually index.html), or omit path for workspace index.html. Never supply an image filename such as screenshot1.png or an output path; screenshot automatically attaches the image. On a path error use an actual HTML file from the inventory rather than retrying variations of the same nonexistent file. A CLI command cannot substitute for browser rendering. Include expect_text for a meaningful rendered body text assertion when applicable. A document title in the head is not body text; choose actual visible text from the page. A missing expected text assertion is not a screenshot capture failure; it checks the entire document, including below the fold. Do not retry by scrolling unless evidence suggests content loads on scroll. Inspect the expected literal and actual source or captured pixels instead. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only with pixels.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -750,16 +750,57 @@ fn wave_end(root: &Path, jobs: &[ToolJob], start: usize, limit: usize) -> usize 
     end.max(start + 1)
 }
 
+// Screenshot paths name the existing HTML input, not an image destination.
+// Small models sometimes emit a PNG output name. Recover only to the
+// conventional root entry page, without opening or resolving that PNG path.
+fn screenshot_request(root: &Path, args: &Value) -> Result<(Value, Option<String>), String> {
+    if !args.is_object() { return Err("Screenshot arguments must be an object.".into()); }
+    let requested = match args.get("path") {
+        None => "index.html",
+        Some(value) => value.as_str().ok_or("Screenshot path must name an existing HTML input file.")?,
+    };
+    let ext = Path::new(requested).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let (path, correction) = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        let entry = existing(root, "index.html").ok().filter(|p| p.is_file());
+        if entry.is_none() {
+            return Err("Screenshot path is the HTML input, not an image output. Read or list the workspace to locate an existing .html or .htm file, then call screenshot with that path. The image is attached automatically.".into());
+        }
+        ("index.html", Some(format!("Interpreted image output name {requested:?} as a request to capture the existing workspace index.html. The requested image path was not accessed.")))
+    } else if matches!(ext.as_str(), "html" | "htm") {
+        relative(requested).map_err(|_| "Screenshot path must be a relative HTML input path, e.g. index.html. Do not use an absolute path or parent traversal.")?;
+        (requested, None)
+    } else {
+        return Err("Screenshot path must name an existing .html or .htm source file (e.g. index.html), not an output filename or directory.".into());
+    };
+    let file = existing(root, path).map_err(|_| format!("Screenshot HTML input {path:?} does not exist or cannot be accessed inside the workspace. List files to find the actual HTML entry page; do not invent a screenshot filename."))?;
+    if !file.is_file() { return Err("Screenshot input must be a regular HTML file.".into()); }
+    let mut normalized = args.clone();
+    normalized["path"] = json!(path);
+    Ok((normalized, correction))
+}
+
 fn execute_job(
     root: &Path, job: &ToolJob, config: &Config, objective: &str,
     tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, approval_gate: &Mutex<()>,
 ) -> JobResult {
     let name = job.name.as_str();
-    let (title, detail) = tool_description(name, job.args.as_ref().ok());
+    let mut correction = None;
+    let prepared = if name == "screenshot" && config.semantic.is_none() {
+        match &job.args {
+            Ok(args) => match screenshot_request(root, args) {
+                Ok((args, note)) => { correction = note; Some(Ok(args)) }
+                Err(error) => Some(Err(error)),
+            },
+            Err(_) => None,
+        }
+    } else { None };
+    let effective_args = prepared.as_ref().unwrap_or(&job.args);
+    let (title, detail) = tool_description(name, effective_args.as_ref().ok().or(job.args.as_ref().ok()));
     let _ = tx.send(Event::ToolStarted { id: job.activity_id, title, detail });
     status(tx, format!("Running {name}"));
     let mut image = None;
-    let outcome = check_cancel(cancel).and_then(|_| match &job.args {
+    if let Some(note) = &correction { status(tx, note.clone()); }
+    let outcome = check_cancel(cancel).and_then(|_| match effective_args {
         Ok(args) if name == "screenshot" && config.semantic.is_none() => {
             let path = argument(args, "path")?;
             relative(path)?;
@@ -779,7 +820,7 @@ fn execute_job(
         Ok(args) => execute(root, name, args, config, objective, tx, cancel, job.activity_id, approval_gate),
         Err(error) => Err(error.clone()),
     });
-    let (result, success) = match outcome {
+    let (mut result, success) = match outcome {
         Ok(mut s) => {
             let success = name != "run_command" || s.lines().next().is_some_and(|line|
                 line == "Exit: exit code: 0" || line == "Exit: exit status: 0");
@@ -791,6 +832,7 @@ fn execute_job(
         }
         Err(error) => { status(tx, format!("{name}: {error}")); (format!("Error: {error}"), false) }
     };
+    if let Some(note) = correction { result.push_str("\n"); result.push_str(&note); }
     let _ = tx.send(Event::ToolFinished { id: job.activity_id, detail: result.clone(), success });
     JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":result}), success, image }
 }
@@ -847,7 +889,7 @@ fn tool_description(name: &str, args: Option<&Value>) -> (String, String) {
             let path = args["path"].as_str().unwrap_or("?");
             (format!("Patch {path}"), args.to_string())
         }
-        "screenshot" => (format!("Screenshot {}", args["path"].as_str().unwrap_or("?")), args.to_string()),
+        "screenshot" => (format!("Screenshot {}", args["path"].as_str().unwrap_or("index.html")), args.to_string()),
         "run_command" => {
             let program = args["program"].as_str().unwrap_or("?");
              let action = match args["purpose"].as_str() {
@@ -1582,6 +1624,28 @@ mod tests {
         });
         assert!(state.rendered && state.smoked && !state.tested);
         assert_eq!(state.missing(), Some("tests"));
+    }
+
+    #[test]
+    fn screenshot_input_defaults_and_recovers_mistaken_output_paths() {
+        let dir = std::env::temp_dir().join(format!("agenthera-screenshot-input-{}", crate::history::new_id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        assert!(screenshot_request(&root, &json!({})).is_err());
+        assert!(screenshot_request(&root, &json!({"path":"screenshot1.png"})).is_err());
+        fs::write(root.join("index.html"), "<h1>Goby</h1>").unwrap();
+        for path in ["screenshot1.png", "./screenshot1.png", "/workspace/screenshot1.png"] {
+            let (args, note) = screenshot_request(&root, &json!({"path":path,"height":1200,"expect_text":"Goby"})).unwrap();
+            assert_eq!(args["path"], "index.html");
+            assert_eq!(args["height"], 1200);
+            assert_eq!(args["expect_text"], "Goby");
+            assert!(note.unwrap().contains("not accessed"));
+        }
+        assert_eq!(screenshot_request(&root, &json!({})).unwrap().0["path"], "index.html");
+        assert!(screenshot_request(&root, &json!({"path":"../index.html"})).is_err());
+        assert!(screenshot_request(&root, &json!({"path":"/workspace/index.html"})).is_err());
+        assert!(screenshot_request(&root, &json!({"path":"missing.html"})).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
