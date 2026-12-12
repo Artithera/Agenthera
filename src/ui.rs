@@ -1527,6 +1527,7 @@ enum PreviewValue {
     String(String, bool),
     Object(Vec<(String, PreviewValue)>),
     Array(Vec<PreviewValue>),
+    Number(String),
     Other,
 }
 
@@ -1539,6 +1540,13 @@ impl PreviewValue {
 
     fn string(&self) -> Option<(&str, bool)> {
         if let Self::String(text, complete) = self { Some((text, *complete)) } else { None }
+    }
+
+    fn line_target(&self) -> Option<&str> {
+        match self {
+            Self::String(text, true) | Self::Number(text) => Some(text),
+            _ => None,
+        }
     }
 }
 
@@ -1586,8 +1594,12 @@ fn partial_value(input: &str, depth: usize) -> Option<(PreviewValue, usize, bool
         return Some((if object { PreviewValue::Object(fields) } else { PreviewValue::Array(items) }, leading + pos, complete));
     }
     let end = rest.find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace()).unwrap_or(rest.len());
-    if end == 0 || serde_json::from_str::<serde_json::Value>(&rest[..end]).is_err() { return None; }
-    Some((PreviewValue::Other, leading + end, true))
+    if end == 0 { return None; }
+    let scalar = serde_json::from_str::<serde_json::Value>(&rest[..end]).ok()?;
+    let value = if scalar.as_u64().is_some_and(|n| n > 0) && end < rest.len() {
+        PreviewValue::Number(rest[..end].to_owned())
+    } else { PreviewValue::Other };
+    Some((value, leading + end, true))
 }
 
 fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
@@ -1602,8 +1614,8 @@ fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
             fields.iter().find(|(key, _)| matches!(key.as_str(), "old_text" | "new_text"))
                 .is_some_and(|(key, _)| key == "new_text")
         } else { false };
-        let anchor = item.field("start").and_then(PreviewValue::string).filter(|(_, done)| *done).map(|(start, _)| {
-            let end = item.field("end").and_then(PreviewValue::string).filter(|(_, done)| *done).map(|(end, _)| end);
+        let anchor = item.field("start").and_then(PreviewValue::line_target).map(|start| {
+            let end = item.field("end").and_then(PreviewValue::line_target);
             let op = item.field("op").and_then(PreviewValue::string).filter(|(_, done)| *done).map(|(op, _)| op).unwrap_or("replace");
             format!("{op} {start}{}", end.map_or(String::new(), |end| format!(" through {end}")))
         });
@@ -2457,6 +2469,14 @@ mod activity_tests {
         assert_ne!(token_color(&job, "cargo"), token_color(&job, "42"));
         assert_eq!(token_color(&job, "🦀"), token_color(&job, "cargo"));
         assert_eq!(token_color(&job, "abc"), token_color(&job, "cargo"));
+    }
+
+    #[test]
+    fn numeric_patch_ranges_display_in_streaming_preview() {
+        let raw = r#"{"path":"a.rs","ranges":[{"start":3,"end":7}],"texts":["replacement"#;
+        let preview = partial_edit_preview(raw).unwrap();
+        assert_eq!(preview.fragments[0].anchor.as_deref(), Some("replace 3 through 7"));
+        assert_eq!(preview.fragments[0].new.as_deref(), Some("replacement"));
     }
 
     #[test]
