@@ -311,7 +311,7 @@ pub(crate) struct Preflight {
     depth: usize, pending: Option<String>, key: Option<String>,
     path: Option<String>, expected: Option<String>,
     ranges_start: Option<usize>, ranges: Option<Vec<Value>>,
-    checked: Option<(String, String)>, explicit_atomic: bool,
+    checked: Option<(String, String)>, explicit_atomic: bool, geometry_checked: bool,
 }
 
 impl Preflight {
@@ -363,6 +363,8 @@ impl Preflight {
                             let plan: Vec<Value> = serde_json::from_str(&raw[start..i + 1])
                                 .map_err(|e| format!("Invalid range plan: {e}"))?;
                             self.ranges = Some(plan);
+                            self.geometry_checked = false;
+                            self.checked = None;
                         }
                     }
                     self.depth = self.depth.saturating_sub(1);
@@ -377,7 +379,12 @@ impl Preflight {
         // rejection is only safe when atomic mode was explicitly requested;
         // partial calls must reach final assembly so valid edits can survive.
         if !self.explicit_atomic { return Ok(()); }
-        if let Some(ranges) = &self.ranges { validate_plan(ranges, None)?; }
+        if !self.geometry_checked {
+            if let Some(ranges) = &self.ranges {
+                validate_plan(ranges, None)?;
+                self.geometry_checked = true;
+            }
+        }
         if let (Some(path), Some(expected)) = (&self.path, &self.expected) {
             if let Some((checked_path, checked_rev)) = &self.checked {
                 if path != checked_path || expected != checked_rev {
