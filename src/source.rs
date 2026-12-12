@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{fmt::Write as _, fs, path::{Path, PathBuf}, sync::atomic::{AtomicBool, Ordering}};
 
 pub(crate) const READ_LIMIT: usize = 8 * 1024 * 1024;
-const SINGLE_PATCH: &str = "Exactly one patch per tool call: provide one range and one replacement string. Read the latest revision before each separate patch. No changes saved.";
+const SINGLE_PATCH: &str = "Exactly one patch per tool call: provide one exact old_text and one replacement text (or one legacy range). No changes saved.";
 const MAX_NEW_BYTES: usize = 128 * 1024;
 
 fn hash(text: &str, digits: usize) -> String {
@@ -47,9 +47,9 @@ pub(crate) fn read_text(text: &str, args: &Value, capacity: u32) -> Result<Strin
     let count = line_count(text);
     let start = number(args, "start_line", 1)?;
     if start > count { return Err(format!("start_line {start} exceeds {} addressable lines.", count)); }
-    let requested = number(args, "end_line", start.saturating_add(119))?;
+    let requested = number(args, "end_line", count)?;
     if requested < start { return Err("end_line precedes start_line.".into()); }
-    let end = if whole { count } else { requested.min(count).min(start.saturating_add(499)) };
+    let end = if whole { count } else { requested.min(count) };
     // Explicit whole reads may exceed the normal page budget, but still leave
     // context for instructions and generation. Never label a partial read full.
     let limit = if whole { (capacity as usize).saturating_mul(2).clamp(512, READ_LIMIT) } else { budget(capacity) };
@@ -151,6 +151,13 @@ fn anchor_number(id: &str) -> Result<usize, String> {
 fn validate_plan(ranges: &[Value], source: Option<&str>) -> Result<(), String> {
     if ranges.len() != 1 { return Err(SINGLE_PATCH.into()); }
     let rows = source.map(lines);
+    if ranges[0].get("old_text").is_some() {
+        let mut args = ranges[0].clone();
+        args["text"] = Value::String(String::new());
+        validate_patch_count(&args)?;
+        if let Some(rows) = &rows { exact_lines(&ranges[0], rows)?; }
+        return Ok(());
+    }
     range_lines(&ranges[0], |id| match &rows {
         Some(rows) => resolve_target(rows, id),
         None => target_number(id),
@@ -162,7 +169,7 @@ fn validate_plan(ranges: &[Value], source: Option<&str>) -> Result<(), String> {
 // for older clients, but reject mixed forms and multiple replacements.
 fn patch_parts(args: &Value) -> Result<(&Value, &Value), String> {
     let legacy = args.get("ranges").is_some() || args.get("texts").is_some();
-    let flat = ["start", "end", "op", "text"].iter().any(|key| args.get(*key).is_some());
+    let flat = ["start", "end", "op", "old_text", "text"].iter().any(|key| args.get(*key).is_some());
     let (range, text) = if legacy && !flat {
         let ranges = args["ranges"].as_array().filter(|a| a.len() == 1).ok_or(SINGLE_PATCH)?;
         let texts = args["texts"].as_array().filter(|a| a.len() == 1).ok_or(SINGLE_PATCH)?;
@@ -174,9 +181,52 @@ fn patch_parts(args: &Value) -> Result<(&Value, &Value), String> {
     Ok((range, text))
 }
 
+// The preferred target is the exact text of one or more complete lines,
+// without displayed line labels. An optional start disambiguates identical
+// blocks; it is never silently adjusted. Compare logical lines so a model
+// can use LF even when the original file uses CRLF.
+fn exact_lines<'a>(range: &'a Value, rows: &[&str]) -> Result<(usize, usize, &'a str), String> {
+    let old = field(range, "old_text")?;
+    if old.is_empty() {
+        if rows == [""] && range.get("end").is_none() && range.get("op").is_none() && range.get("start").filter(|v| !v.is_null()).is_none_or(|v| v.as_u64() == Some(1)) { return Ok((1,1,"replace")); }
+        return Err("Empty old_text is permitted only for an empty file.".into());
+    }
+    if range.get("end").is_some() || range.get("op").is_some() {
+        return Err("Use old_text and text with optional start; do not supply end or op with exact text patches.".into());
+    }
+    let normalized = old.replace("\r\n", "\n");
+    let needle: Vec<&str> = normalized.split_terminator('\n').collect();
+    if needle.is_empty() || needle.len() > rows.len() { return Err("old_text does not match a complete source block. Copy exact lines without line labels.".into()); }
+    let matches = |at: usize| rows.get(at..at.saturating_add(needle.len()))
+        .is_some_and(|slice| slice.iter().zip(&needle).all(|(line, expected)| body(line) == *expected));
+    if let Some(start) = range.get("start").filter(|v| !v.is_null()) {
+        let first = resolve_target(rows, start)?;
+        if !matches(first - 1) { return Err(format!("old_text does not match at line {first}. Use the latest numbered source and copy the complete intended block; no changes saved.")); }
+        return Ok((first, first + needle.len() - 1, "replace"));
+    }
+    let mut found = (0..=rows.len()-needle.len()).filter(|&at| matches(at));
+    let first = found.next().ok_or("old_text not found. Copy the exact existing complete lines (including indentation) from current source, without line labels.")?;
+    if let Some(second) = found.next() {
+        return Err(format!("old_text is ambiguous at lines {} and {} (possibly more). Supply start for the intended occurrence or include more surrounding lines.", first+1, second+1));
+    }
+    Ok((first + 1, first + needle.len(), "replace"))
+}
+
+fn resolve_patch<'a>(range: &'a Value, rows: &[&str]) -> Result<(usize, usize, &'a str), String> {
+    if range.get("old_text").is_some() { exact_lines(range, rows) }
+    else { range_lines(range, |id| resolve_target(rows, id)) }
+}
+
 pub(crate) fn validate_patch_count(args: &Value) -> Result<(), String> {
     let (range, _) = patch_parts(args)?;
-    range_lines(range, target_number)?;
+    if range.get("old_text").is_some() {
+        let old = field(range, "old_text")?;
+        if old.len() > MAX_NEW_BYTES { return Err("old_text exceeds 128 KiB; select a smaller source block.".into()); }
+        if range.get("end").is_some() || range.get("op").is_some() { return Err("Exact text patches accept old_text, text and optional start, not end or op.".into()); }
+        if let Some(start) = range.get("start").filter(|v| !v.is_null()) { target_number(start)?; }
+    } else {
+        range_lines(range, target_number)?;
+    }
     Ok(())
 }
 
@@ -196,7 +246,7 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
     let mut total = 0usize;
     for (i, (edit, replacement)) in ranges.iter().zip(texts).enumerate() {
         let result = (|| -> Result<(usize, usize, String, usize), String> {
-            let (first, last, op) = range_lines(edit, |id| resolve_target(&rows, id))?;
+            let (first, last, op) = resolve_patch(edit, &rows)?;
             let input = replacement.as_str().ok_or("Replacement text must be a string.")?;
             total = total.saturating_add(input.len());
             let mut new = if crlf { input.replace("\r\n", "\n").replace('\n', "\r\n") } else { input.to_owned() };
@@ -225,16 +275,43 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
     crate::editing::assemble(text, resolved, Vec::new(), maximum, false)
 }
 
-// Provide the next revision and compact fresh anchors near the first change.
-// Larger changes are inspected with normal line reads.
-pub(crate) fn updated(text: &str, args: &Value, capacity: u32) -> String {
-    let first = patch_parts(args).ok().and_then(|(range, _)| target_number(&range["start"]).ok()).unwrap_or(1);
-    let start = first.saturating_sub(2).max(1).min(line_count(text));
-    let range = serde_json::json!({"start_line":start,"end_line":start.saturating_add(7)});
-    match read_text(text, &range, capacity.min(2048)) {
+// Provide the new revision and actual changed neighborhood, including
+// the end of the replacement and several unchanged surrounding lines.
+pub(crate) fn updated(before: &str, text: &str, args: &Value, capacity: u32) -> String {
+    let (first, last, op, inserted) = patch_parts(args).ok().and_then(|(range, replacement)| {
+        let (first, last, op) = resolve_patch(range, &lines(before)).ok()?;
+        Some((first, last, op, replacement.as_str()?.lines().count()))
+    }).unwrap_or((1, 1, "replace", 0));
+    let start = first.saturating_sub(4).max(1).min(line_count(text));
+    let changed_at = if op == "insert_after" { last.saturating_add(1) } else { first };
+    let end = changed_at.saturating_add(inserted).saturating_add(4).min(line_count(text));
+    let range = serde_json::json!({"start_line":start,"end_line":end.max(start)});
+    match read_text(text, &range, capacity.min(4096)) {
         Ok(page) => format!("\nUpdated source anchors (first changed area):\n{page}"),
-        Err(_) => format!("\nUpdated revision: {}. Read the changed lines for fresh anchors.", revision(text)),
+        Err(_) => format!("\nUpdated revision: {}. Read lines {start} through {end} for the changed area.", revision(text)),
     }
+}
+
+// Read a page's actual covered range, including older hash-labelled output.
+// Restrict parsing to the source block so arbitrary tool prose is not source.
+pub(crate) fn page_span(output: &str) -> Option<(&str, usize, usize, usize, bool)> {
+    let mut rows = output.lines();
+    let header = rows.next()?.strip_prefix("[Source revision: ")?;
+    let (rev, rest) = header.split_once("; ")?;
+    let (count, format) = rest.split_once(" lines; ")?;
+    let count = count.parse::<usize>().ok()?;
+    let anchors = format == "anchors are line:hash]";
+    if !anchors && format != "integer line numbers]" { return None; }
+    let mut first = 0;
+    let mut last = 0;
+    for row in rows {
+        let Some((label, _)) = row.split_once('|') else { break; };
+        let n = label.split(':').next()?.parse::<usize>().ok()?;
+        if n == 0 || (last != 0 && n != last+1) || n > count { return None; }
+        if first == 0 { first = n; }
+        last = n;
+    }
+    (first != 0).then_some((rev, first, last, count, anchors))
 }
 
 fn excluded(path: &Path) -> bool {
@@ -338,7 +415,7 @@ impl Preflight {
                                 match key.as_str() {
                                     "path" => self.path = Some(value),
                                     "revision" => self.expected = Some(value),
-                                    "start" | "end" | "op" => { self.flat.insert(key, Value::String(value)); },
+                                    "start" | "end" | "op" | "old_text" => { self.flat.insert(key, Value::String(value)); },
                                     _ => {}
                                 }
                             } else { self.pending = Some(value); }
@@ -390,7 +467,7 @@ impl Preflight {
             }
         }
         self.offset = raw.len();
-        if !self.legacy && self.flat_ready && self.flat.contains_key("start") {
+        if !self.legacy && self.flat_ready && (self.flat.contains_key("start") || self.flat.contains_key("old_text")) {
             let plan = vec![Value::Object(self.flat.clone())];
             if self.ranges.as_ref() != Some(&plan) {
                 self.ranges = Some(plan);
@@ -415,7 +492,7 @@ impl Preflight {
                 // source. Geometry is still checked for every planned call.
                 if let Some(text) = load(path)? {
                     validate_revision(&text, expected)?;
-                    validate_plan(ranges, Some(&text))?;
+                    if ranges[0].get("old_text").is_none() { validate_plan(ranges, Some(&text))?; }
                 }
                 self.checked = Some((path.clone(), expected.clone()));
             }
@@ -479,7 +556,7 @@ mod tests {
         assert_eq!(patch.text,"same\nchanged\nkeep\n");
         assert_eq!(patch.accepted,vec![1]);
         assert!(apply("changed\nsame\nkeep\n",&args,1024).is_err());
-        assert!(updated(&patch.text,&args,4096).contains("Updated source anchors"));
+        assert!(updated(text,&patch.text,&args,4096).contains("Updated source anchors"));
     }
 
     #[test]
@@ -500,6 +577,45 @@ mod tests {
         assert!(Preflight::default().scan(&bad, |_|Ok(Some(text.to_owned()))).is_err());
         let bad = format!(r#"{{"path":"a.rs","revision":"{}","start":"1:00000000","text":"#,revision(text));
         assert!(Preflight::default().scan(&bad, |_|Ok(Some(text.to_owned()))).is_err());
+    }
+
+    #[test]
+    fn exact_patch_repairs_missing_brace_without_duplicate_lines() {
+        let before = ".hero {\r\n    position: relative;\r\n    overflow: hidden;\r\n\r\n.hero-content {\r\n}\r\n";
+        let args = json!({"revision":revision(before),"old_text":"    position: relative;\n    overflow: hidden;","text":"    position: relative;\n    overflow: hidden;\n}"});
+        let patch = apply(before,&args,4096).unwrap();
+        assert_eq!(patch.text,".hero {\r\n    position: relative;\r\n    overflow: hidden;\r\n}\r\n\r\n.hero-content {\r\n}\r\n");
+        assert!(updated(before,&patch.text,&args,4096).contains("4|}"));
+        assert!(apply(&patch.text,&args,4096).is_err());
+        let delete = json!({"revision":revision(&patch.text),"old_text":"    overflow: hidden;","text":""});
+        assert!(apply(&patch.text,&delete,4096).unwrap().text.contains("    position: relative;\r\n}\r\n"));
+    }
+
+    #[test]
+    fn exact_patch_rejects_wrong_or_ambiguous_source() {
+        let before = "same\nsame\nkeep\n";
+        let mut args = json!({"revision":revision(before),"old_text":"same","text":"new"});
+        assert!(apply(before,&args,1024).err().unwrap().contains("ambiguous"));
+        args["start"] = json!(2);
+        assert_eq!(apply(before,&args,1024).unwrap().text,"same\nnew\nkeep\n");
+        args["start"] = json!(3);
+        assert!(apply(before,&args,1024).is_err());
+        args["old_text"] = json!("invented");
+        assert!(apply(before,&args,1024).is_err());
+        let empty = json!({"revision":revision(""),"old_text":"","text":"new"});
+        assert_eq!(apply("",&empty,1024).unwrap().text,"new");
+        let nonempty = json!({"revision":revision(before),"old_text":"","text":"new"});
+        assert!(apply(before,&nonempty,1024).is_err());
+    }
+
+    #[test]
+    fn default_read_fills_byte_budget_instead_of_120_line_pages() {
+        let text = "a\n".repeat(582);
+        let output = read_text(&text,&json!({}),32768).unwrap();
+        assert_eq!(page_span(&output),Some((revision(&text).as_str(),1,582,582,false)));
+        assert!(output.ends_with("[End of file]"));
+        let page = read_text(&text,&json!({"start_line":101,"end_line":110}),4096).unwrap();
+        assert_eq!(page_span(&page).map(|(_,a,b,_,_)|(a,b)),Some((101,110)));
     }
 
     #[test]

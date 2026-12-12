@@ -220,7 +220,7 @@ impl Scope {
                 let patch = crate::source::apply(current, args, MAX_FILE)?;
                 let report = patch.report();
                 let after = patch.text;
-                let fresh = crate::source::updated(&after, args, capacity);
+                let fresh = crate::source::updated(current, &after, args, capacity);
                 if before == after { edits.remove(&key); }
                 else { edits.insert(key.clone(), Edit { path: key.clone(), before, after }); }
                 let action = if report.is_empty() { "Staged" } else { "Partially staged" };

@@ -1691,8 +1691,8 @@ fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
         let old = item.field("old_text").and_then(PreviewValue::string);
         let new = item.field("new_text").and_then(PreviewValue::string);
         let new_first = if let PreviewValue::Object(fields) = item {
-            fields.iter().find(|(key, _)| matches!(key.as_str(), "old_text" | "new_text"))
-                .is_some_and(|(key, _)| key == "new_text")
+            fields.iter().find(|(key, _)| matches!(key.as_str(), "old_text" | "new_text" | "text"))
+                .is_some_and(|(key, _)| key == "new_text" || key == "text")
         } else { false };
         let anchor = item.field("start").and_then(PreviewValue::line_target).map(|start| {
             let end = item.field("end").and_then(PreviewValue::line_target);
@@ -1719,7 +1719,7 @@ fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
             }
             item
         }).collect()
-    } else if value.field("start").is_some() || value.field("text").is_some() {
+    } else if value.field("start").is_some() || value.field("text").is_some() || (value.field("old_text").is_some() && value.field("revision").is_some()) {
         let mut item = fragment(&value);
         if let Some((text, complete)) = value.field("text").and_then(PreviewValue::string) {
             item.new = Some(text.to_owned());
