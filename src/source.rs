@@ -37,19 +37,32 @@ pub(crate) fn read_text(text: &str, args: &Value, capacity: u32) -> Result<Strin
     if args.get("offset").is_some() || args.get("max_bytes").is_some() {
         return Err("Byte reads are no longer supported; use start_line and end_line.".into());
     }
+    let whole = match args.get("whole_file") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or("whole_file must be a boolean.")?,
+    };
+    if whole && (args.get("start_line").is_some_and(|v| !v.is_null()) || args.get("end_line").is_some_and(|v| !v.is_null())) {
+        return Err("Use whole_file=true without line bounds, or request a line range.".into());
+    }
     let count = line_count(text);
     let start = number(args, "start_line", 1)?;
     if start > count { return Err(format!("start_line {start} exceeds {} addressable lines.", count)); }
     let requested = number(args, "end_line", start.saturating_add(119))?;
     if requested < start { return Err("end_line precedes start_line.".into()); }
-    let end = requested.min(count).min(start.saturating_add(499));
+    let end = if whole { count } else { requested.min(count).min(start.saturating_add(499)) };
+    // Explicit whole reads may exceed the normal page budget, but still leave
+    // context for instructions and generation. Never label a partial read full.
+    let limit = if whole { (capacity as usize).saturating_mul(2).clamp(512, READ_LIMIT) } else { budget(capacity) };
     let rev = revision(text);
     let mut out = format!("[Source revision: {rev}; {} lines; anchors are line:hash]\n", count);
     let mut next = start;
     let rows = text.split_inclusive('\n').chain(text.is_empty().then_some(""));
     for (i, line) in rows.enumerate().take(end).skip(start - 1) {
         let id = anchor(i + 1, line);
-        if out.len() + id.len() + line.len() + 96 > budget(capacity) {
+        if out.len() + id.len() + line.len() + 96 > limit {
+            if whole {
+                return Err(format!("Whole file ({count} lines) exceeds the context read budget of {limit} bytes including anchors. Use line ranges or increase context capacity; no partial file returned."));
+            }
             if next == start {
                 return Err(format!("Line {start} exceeds the source response budget. Increase context capacity or inspect a smaller source file; no partial line anchor was returned."));
             }
@@ -88,11 +101,11 @@ fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args[key].as_str().ok_or_else(|| format!("Missing string field {key}."))
 }
 
-fn range_lines<'a>(range: &'a Value, resolve: impl Fn(&str) -> Result<usize, String>) -> Result<(usize, usize, &'a str), String> {
-    let first = resolve(field(range, "start")?)?;
+fn range_lines<'a>(range: &'a Value, resolve: impl Fn(&Value) -> Result<usize, String>) -> Result<(usize, usize, &'a str), String> {
+    let first = resolve(&range["start"])?;
     let last = match range.get("end") {
         None | Some(Value::Null) => first,
-        Some(_) => resolve(field(range, "end")?)?,
+        Some(v) => resolve(v)?,
     };
     if last < first { return Err("End anchor precedes start anchor.".into()); }
     let op = match range.get("op") {
@@ -103,6 +116,22 @@ fn range_lines<'a>(range: &'a Value, resolve: impl Fn(&str) -> Result<usize, Str
         return Err("Use replace, or insert_before/insert_after with one anchor.".into());
     }
     Ok((first, last, op))
+}
+
+fn target_number(value: &Value) -> Result<usize, String> {
+    if let Some(n) = value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0) {
+        return Ok(n);
+    }
+    anchor_number(value.as_str().ok_or("Expected a positive line number or exact line:hash anchor.")?)
+}
+
+fn resolve_target(rows: &[&str], value: &Value) -> Result<usize, String> {
+    if let Some(id) = value.as_str() {
+        return resolve_anchor(rows, id);
+    }
+    let n = target_number(value)?;
+    if n > rows.len() { return Err(format!("Line {n} exceeds {} addressable lines.", rows.len())); }
+    Ok(n)
 }
 
 fn anchor_number(id: &str) -> Result<usize, String> {
@@ -123,8 +152,8 @@ fn validate_plan(ranges: &[Value], source: Option<&str>) -> Result<(), String> {
     let mut spans = Vec::with_capacity(ranges.len());
     for (i, range) in ranges.iter().enumerate() {
         let (first, last, op) = range_lines(range, |id| match &rows {
-            Some(rows) => resolve_anchor(rows, id),
-            None => anchor_number(id),
+            Some(rows) => resolve_target(rows, id),
+            None => target_number(id),
         }).map_err(|e| format!("Range {}: {e} No changes saved.", i + 1))?;
         let mut span = match op {
             "replace" => (first - 1, last),
@@ -145,7 +174,7 @@ fn validate_plan(ranges: &[Value], source: Option<&str>) -> Result<(), String> {
 
 pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::editing::Patch, String> {
     validate_revision(text, field(args, "revision")?)?;
-    let ranges = args["ranges"].as_array().ok_or("Declare ranges before texts.")?;
+    let ranges = args["ranges"].as_array().ok_or("Missing ranges array.")?;
     let texts = args["texts"].as_array().ok_or("texts must be an array of replacement strings.")?;
     if ranges.is_empty() || ranges.len() > MAX_EDITS || ranges.len() != texts.len() {
         return Err("Provide 1 to 32 anchored ranges and exactly one replacement string per range.".into());
@@ -161,7 +190,7 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
     let mut total = 0usize;
     for (i, (edit, replacement)) in ranges.iter().zip(texts).enumerate() {
         let result = (|| -> Result<(usize, usize, String, usize), String> {
-            let (first, last, op) = range_lines(edit, |id| resolve_anchor(&rows, id))?;
+            let (first, last, op) = range_lines(edit, |id| resolve_target(&rows, id))?;
             let input = replacement.as_str().ok_or("Replacement text must be a string.")?;
             total = total.saturating_add(input.len());
             let mut new = if crlf { input.replace("\r\n", "\n").replace('\n', "\r\n") } else { input.to_owned() };
@@ -194,7 +223,7 @@ pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::e
 // Larger changes are inspected with normal line reads.
 pub(crate) fn updated(text: &str, args: &Value, capacity: u32) -> String {
     let first = args["ranges"].as_array().into_iter().flatten()
-        .filter_map(|e| e["start"].as_str()?.split_once(':')?.0.parse::<usize>().ok()).min().unwrap_or(1);
+        .filter_map(|e| target_number(&e["start"]).ok()).min().unwrap_or(1);
     let start = first.saturating_sub(2).max(1).min(line_count(text));
     let range = serde_json::json!({"start_line":start,"end_line":start.saturating_add(7)});
     match read_text(text, &range, capacity.min(2048)) {
@@ -282,7 +311,7 @@ pub(crate) struct Preflight {
     depth: usize, pending: Option<String>, key: Option<String>,
     path: Option<String>, expected: Option<String>,
     ranges_start: Option<usize>, ranges: Option<Vec<Value>>,
-    checked: Option<(String, String)>, texts_started: bool,
+    checked: Option<(String, String)>, explicit_atomic: bool,
 }
 
 impl Preflight {
@@ -313,22 +342,17 @@ impl Preflight {
             match c {
                 '"' => { self.string_start = Some(i); self.escaped = false; }
                 ':' if self.depth == 1 => { self.key = self.pending.take(); }
+                'f' if self.depth == 1 && self.key.as_deref() == Some("allow_partial") => {
+                    self.explicit_atomic = true;
+                    self.key = None;
+                }
+                't' if self.depth == 1 && self.key.as_deref() == Some("allow_partial") => {
+                    self.explicit_atomic = false;
+                    self.key = None;
+                }
                 '[' => {
-                    if self.depth == 1 {
-                        match self.key.take().as_deref() {
-                            Some("ranges") => {
-                                if self.ranges.is_some() || self.texts_started { return Err("Declare ranges once, before texts.".into()); }
-                                self.ranges_start = Some(i);
-                            }
-                            Some("texts") => {
-                                if self.texts_started || self.ranges.is_none() || self.path.is_none() || self.expected.is_none() {
-                                    return Err("Declare path, revision and all ranges before generating texts.".into());
-                                }
-                                self.texts_started = true;
-                            }
-                            Some("edits") => return Err("Use the current apply_anchored format: ranges first, then texts. Do not use the old edits array.".into()),
-                            _ => {}
-                        }
+                    if self.depth == 1 && self.key.take().as_deref() == Some("ranges") {
+                        self.ranges_start = Some(i);
                     }
                     self.depth += 1;
                 }
@@ -338,7 +362,6 @@ impl Preflight {
                         if let Some(start) = self.ranges_start.take() {
                             let plan: Vec<Value> = serde_json::from_str(&raw[start..i + 1])
                                 .map_err(|e| format!("Invalid range plan: {e}"))?;
-                            validate_plan(&plan, None)?;
                             self.ranges = Some(plan);
                         }
                     }
@@ -350,6 +373,11 @@ impl Preflight {
             }
         }
         self.offset = raw.len();
+        // JSON object key order is not part of the tool contract. Early
+        // rejection is only safe when atomic mode was explicitly requested;
+        // partial calls must reach final assembly so valid edits can survive.
+        if !self.explicit_atomic { return Ok(()); }
+        if let Some(ranges) = &self.ranges { validate_plan(ranges, None)?; }
         if let (Some(path), Some(expected)) = (&self.path, &self.expected) {
             if let Some((checked_path, checked_rev)) = &self.checked {
                 if path != checked_path || expected != checked_rev {
@@ -393,6 +421,36 @@ mod tests {
         assert!(!page.contains("Output truncated"));
     }
     #[test]
+    fn whole_reads_return_all_lines_or_an_explicit_error() {
+        let text = "one\n".repeat(650);
+        let page = read_text(&text, &json!({"whole_file":true}), 32768).unwrap();
+        assert!(page.contains(&format!("{}|one", anchor(650,"one\n"))));
+        assert!(page.ends_with("[End of file]"));
+        assert!(!page.contains("[Next line:"));
+        assert!(read_text(&text, &json!({"whole_file":true}), 512).is_err());
+        assert!(read_text(&text, &json!({"whole_file":true,"start_line":2}), 32768).is_err());
+    }
+
+    #[test]
+    fn revision_bound_line_numbers_and_partial_streams_work() {
+        let text = "same\nsame\nkeep\n";
+        let args = json!({"revision":revision(text),"ranges":[{"start":2},{"start":99}],"texts":["changed","bad"],"allow_partial":true});
+        let raw = format!(r#"{{"texts":["changed","bad"],"ranges":[{{"start":2}},{{"start":99}}],"path":"a.rs","revision":"{}","allow_partial":true}}"#, revision(text));
+        let mut check = Preflight::default();
+        for (i,c) in raw.char_indices() {
+            check.scan(&raw[..i+c.len_utf8()], |_|Ok(Some(text.to_owned()))).unwrap();
+        }
+        let patch = apply(text,&args,1024).unwrap();
+        assert_eq!(patch.text,"same\nchanged\nkeep\n");
+        assert_eq!(patch.accepted,vec![1]);
+        assert!(apply("changed\nsame\nkeep\n",&args,1024).is_err());
+        let mut atomic = args.clone();
+        atomic["allow_partial"] = json!(false);
+        assert!(apply(text,&atomic,1024).is_err());
+        assert!(updated(&patch.text,&args,4096).contains("Updated source anchors"));
+    }
+
+    #[test]
     fn repeated_lines_are_addressed_without_reproducing_source() {
         let text = "same\r\nsame\r\nend\r\n";
         let args = json!({"revision":revision(text),"ranges":[{"start":anchor(2,"same\r\n")}],"texts":["changed"]});
@@ -419,7 +477,7 @@ mod tests {
     #[test]
     fn preflight_rejects_anchor_before_new_text() {
         let text = "a\n";
-        let raw = format!(r#"{{"path":"a.rs","revision":"{}","ranges":[{{"start":"1:00000000"}}],"texts":["#, revision(text));
+        let raw = format!(r#"{{"allow_partial":false,"path":"a.rs","revision":"{}","ranges":[{{"start":"1:00000000"}}],"texts":["#, revision(text));
         let mut check = Preflight::default();
         assert!(check.scan(&raw, |_|Ok(Some(text.to_owned()))).is_err());
     }
@@ -432,7 +490,7 @@ mod tests {
             {"start":anchor(1,rows[0]),"end":anchor(231,rows[230])},
             {"start":anchor(219,rows[218]),"end":anchor(221,rows[220])}
         ]);
-        let raw = format!(r#"{{"path":"index.html","revision":"{}","ranges":{ranges}"#, revision(&text));
+        let raw = format!(r#"{{"allow_partial":false,"path":"index.html","revision":"{}","ranges":{ranges}"#, revision(&text));
         let mut check = Preflight::default();
         let error = check.scan(&raw, |_|Ok(Some(text.clone()))).unwrap_err();
         assert!(error.contains("Ranges 1 and 2 overlap"));
@@ -441,9 +499,9 @@ mod tests {
     }
 
     #[test]
-    fn preflight_requires_plan_before_texts_and_preserves_valid_boundary_insertions() {
+    fn preflight_accepts_out_of_order_fields_and_preserves_valid_boundary_insertions() {
         let mut check = Preflight::default();
-        assert!(check.scan(r#"{"texts":["#, |_|Ok(None)).is_err());
+        assert!(check.scan(r#"{"texts":["#, |_|Ok(None)).is_ok());
         let text = "a\nb\nc\n";
         let ranges = json!([
             {"start":anchor(1,"a\n"),"end":anchor(2,"b\n")},
