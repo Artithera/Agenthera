@@ -10,6 +10,9 @@ $outFile = $null
 $errFile = $null
 try {
     $request = Get-Content -LiteralPath 'C:\AgentheraControl\request.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (!(Test-Path -LiteralPath ([string]$request.program) -PathType Leaf)) {
+        throw "Executable unavailable in the isolated Windows guest: $($request.program). Host-installed tools are not inherited. Use a supported guest system executable or an explicitly provided workspace-relative .exe with its dependencies. For HTML rendering use the screenshot tool; do not retry this unavailable executable."
+    }
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = [string]$request.program
     $info.Arguments = [string]$request.arguments
