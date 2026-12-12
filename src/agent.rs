@@ -101,6 +101,7 @@ pub enum Event {
     ToolOutput { id: u64, text: String, at: Instant },
     ToolFinished { id: u64, detail: String, success: bool },
     Screenshot { id: u64, artifact: screenshot::ScreenshotArtifact },
+    ScreenshotVision { id: u64, detail: String },
     ToolReview { id: u64, detail: String },
     SubagentStarted { id: u64, title: String, detail: String },
     SubagentDelta { id: u64, reasoning: bool, text: String, at: Instant },
@@ -318,8 +319,11 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let mut context = crate::context::Context::new(capacity, &messages, fallback);
     let mut overflow_retries = 0;
     let mut verification = Verification::default();
-    let mut preview = None;
+    let mut preview: Option<(u64, screenshot::Preview)> = None;
     let mut vision = config.vision;
+    if config.semantic.is_none() {
+        status(tx, if vision { "Vision enabled: screenshots will be attached to inference requests." } else if config.managed { "Vision disabled: select a matching mmproj in Models and reload the local model. Screenshots are display only." } else { "Vision disabled: enable screenshot images in Models > Data sharing. Screenshots are display only." });
+    }
     let mut recovery_hint = String::new();
     let mut work = TurnWork::default();
     for round in 1..=max_rounds {
@@ -352,8 +356,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 if work.stalled > 0 { "\nRecent calls made no new progress. Use existing results, choose a materially different next action, or finish with the actual outcome and blockers." } else { "" }));
         }
         let remaining = context.remaining_output(prompt);
-        if let Some(image) = &preview {
+        if let Some((id, image)) = &preview {
             request["messages"].as_array_mut().unwrap().push(screenshot::image_message(image));
+            let _ = tx.send(Event::ScreenshotVision { id: *id, detail: format!("Sending image to model (round {round})") });
         }
         apply_output_budget(&mut request, Some(budget.unwrap_or(remaining).min(remaining)), config.managed);
         let batching = config.batch_tool_calls && length_retries == 0;
@@ -373,11 +378,30 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
         let response = match req.send_string(&request.to_string()) {
-            Ok(response) => { overflow_retries = 0; preview = None; response }
-            Err(ureq::Error::Status(400 | 413 | 415 | 422, _)) if preview.is_some() && round < max_rounds => {
-                preview = None;
+            Ok(response) => {
+                overflow_retries = 0;
+                if let Some((id, _)) = &preview {
+                    let _ = tx.send(Event::ScreenshotVision { id: *id, detail: "Image request accepted by inference server; visual understanding not independently verified.".into() });
+                }
+                response
+            }
+            Err(ureq::Error::Status(code @ (400 | 413 | 415 | 422 | 500), response)) if preview.is_some() => {
+                let mut body = String::new();
+                let _ = response.into_reader().take(8192).read_to_string(&mut body);
+                let lower = body.to_ascii_lowercase();
+                let overflow = ["context length", "context size", "context window", "context_length_exceeded", "prompt is too long", "n_ctx", "exceeds the context"].iter().any(|term| lower.contains(term));
+                if overflow && overflow_retries < 2 && round < max_rounds {
+                    overflow_retries += 1;
+                    context.reject_overflow();
+                    status(tx, format!("Image request exceeded context; compacting and retaining image ({overflow_retries}/2)."));
+                    continue;
+                }
+                if let Some((id, _)) = preview.take() {
+                    let _ = tx.send(Event::ScreenshotVision { id, detail: format!("Image request rejected (HTTP {code}); model did not receive a successful image response.") });
+                }
+                if round == max_rounds { return Err(format!("Image request rejected (HTTP {code}). Check the vision projector, runtime logs and context capacity.")); }
                 vision = false;
-                status(tx, "Model rejected the screenshot request. Continuing with layout measurements.");
+                status(tx, format!("Image request rejected (HTTP {code}). Continuing with text only; check projector and runtime logs."));
                 messages[0]["content"] = json!(format!("{}\nImage request rejected. Use only textual measurements. Do not claim to have seen screenshots.", messages[0]["content"].as_str().unwrap_or("")));
                 continue;
             }
@@ -435,6 +459,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 continue;
             }
         };
+        if let Some((id, _)) = preview.take() {
+            let _ = tx.send(Event::ScreenshotVision { id, detail: "Image included in completed inference response. Server acceptance does not prove correct visual reasoning.".into() });
+        }
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
         if let Some(n) = completion.completion_tokens { let _ = tx.send(Event::CompletionTokens(n)); }
         if let Some(total) = completion.usage {
@@ -530,7 +557,11 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 verification.record(&root, job, &result);
             }
             if let Some(image) = result.image {
-                preview = vision.then_some(image);
+                if let Some((id, _)) = preview.take() {
+                    let _ = tx.send(Event::ScreenshotVision { id, detail: "Superseded by a newer screenshot before inference.".into() });
+                }
+                let _ = tx.send(Event::ScreenshotVision { id: job.activity_id, detail: if vision { "Image queued for the next inference request.".into() } else { "Display only: vision disabled or rejected by inference server.".into() } });
+                preview = vision.then_some((job.activity_id, image));
             }
             messages.push(result.message);
         }
