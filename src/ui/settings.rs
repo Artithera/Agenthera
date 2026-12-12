@@ -541,9 +541,9 @@ impl Agenthera {
                     });
                     ui.add_enabled_ui(!busy && !active, |ui| {
                         group(ui, "Model files", |ui| {
+                            let previous = self.runtime_settings.model_path.clone();
                             path_row(ui, frame, "GGUF model", &mut self.runtime_settings.model_path, Picker::Gguf);
                             if !self.models.is_empty() {
-                                let previous = self.runtime_settings.model_path.clone();
                                 egui::ComboBox::from_id_salt("model_library")
                                     .width(ui.available_width())
                                     .truncate()
@@ -560,8 +560,8 @@ impl Agenthera {
                                             .on_hover_text(path);
                                         }
                                     });
-                                if previous != self.runtime_settings.model_path { self.runtime_settings.projector_path.clear(); }
                             }
+                            if previous != self.runtime_settings.model_path { self.runtime_settings.projector_path.clear(); }
                             ui.checkbox(&mut self.runtime_settings.auto_projector, "Automatically discover nearby vision projector");
                             path_row(
                                 ui,
