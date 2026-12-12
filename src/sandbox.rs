@@ -384,7 +384,12 @@ mod windows {
         let stopped = vm.stop();
         if let Err(error) = stopped { return Err(format!("{error}\nThe sandbox relay is retained at {}. No further host command was executed.", agent::display_path(&relay))); }
         let result = operation.and_then(|exit| {
-            for i in 0..2 { relay_read(&mut output_files[i], &mut output[i])?; }
+            // Read the final pinned streams from their start. A guest error
+            // may have replaced earlier partial stderr with its diagnostic.
+            for i in 0..2 {
+                output[i].clear();
+                relay_read(&mut output_files[i], &mut output[i])?;
+            }
             let stdout = &output[0];
             let stderr = &output[1];
             Ok(format!("Exit: exit code: {exit}\nIsolation: {}\nWorking directory: {}\nGuest executable: {}\nstdout:\n{}\nstderr:\n{}", plan.description(),
