@@ -45,7 +45,7 @@ impl Verdict {
             }
     }
 }
-pub struct ResultData { pub verdict: Verdict, pub usage: Option<u64>, pub completion_tokens: Option<u64> }
+pub struct ResultData { pub verdict: Verdict, pub usage: Option<u64>, pub completion_tokens: Option<u64>, pub metrics: stream::InferenceMetrics }
 
 fn parse(text: &str) -> Result<Verdict, String> {
     let text = text.trim();
@@ -131,12 +131,19 @@ fn infer(config: &Config, payload: String, cancel: &AtomicBool, publish: impl Fn
         .set("Content-Type", "application/json").set("Accept", "text/event-stream");
     let key = if config.managed { config.api_key.clone() } else { std::env::var("AGENTHERA_API_KEY").ok() };
     if let Some(key) = key.filter(|k| !k.is_empty()) { req = req.set("Authorization", &format!("Bearer {key}")); }
+    let started = std::time::Instant::now();
+    let mut first = None;
+    let mut publish = publish;
     let response = req.send_string(&body.to_string()).map_err(|e| format!("Review inference failed: {e}"))?;
     let event_stream = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
-    let result = stream::read(response.into_reader(), event_stream, cancel, publish)?;
+    let result = stream::read(response.into_reader(), event_stream, cancel, |reasoning, text| {
+        if !text.is_empty() && first.is_none() { first = Some(started.elapsed()); }
+        publish(reasoning,text);
+    })?;
+    let metrics = stream::InferenceMetrics::from_completion(&result, started.elapsed(), first);
     if result.length_limited { return Err("Review reached its output token limit; manual approval required.".into()); }
     if !result.calls.is_empty() { return Err("Review agent returned an unexpected tool call.".into()); }
-    Ok(ResultData { verdict: parse(&result.answer)?, usage: result.usage, completion_tokens: result.completion_tokens })
+    Ok(ResultData { verdict: parse(&result.answer)?, usage: result.usage, completion_tokens: result.completion_tokens, metrics })
 }
 
 #[cfg(test)]

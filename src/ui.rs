@@ -127,11 +127,15 @@ struct RunHistory {
     compactions: u32,
     #[serde(default)]
     generation_stats: Option<crate::stream::GenerationStats>,
+    #[serde(default)]
+    inference_totals: crate::stream::InferenceTotals,
+    #[serde(default)]
+    last_inference: Option<crate::stream::InferenceMetrics>,
 }
 impl Default for RunHistory {
     fn default() -> Self { Self { activities: Vec::new(), elapsed: Duration::ZERO, tokens: 0,
         status: "Ready".into(), failed: false, running: false, partial_answer: None,
-        context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, generation_stats: None } }
+        context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, generation_stats: None, inference_totals: Default::default(), last_inference: None } }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -344,6 +348,8 @@ pub struct Agenthera {
     elapsed: Duration,
     tokens: u64,
     generation_stats: Option<crate::stream::GenerationStats>,
+    inference_totals: crate::stream::InferenceTotals,
+    last_inference: Option<crate::stream::InferenceMetrics>,
     context_used: u64, context_capacity: u64, context_estimated: bool, compactions: u32,
     status: String,
     failed: bool,
@@ -446,7 +452,7 @@ impl Agenthera {
             settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None, pending_send: None,
             live_answer: None, live_reasoning: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
-            elapsed: Duration::ZERO, tokens: 0, generation_stats: None, context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, status: "Ready".into(), failed: false,
+            elapsed: Duration::ZERO, tokens: 0, generation_stats: None, inference_totals: Default::default(), last_inference: None, context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, status: "Ready".into(), failed: false,
         };
         if let Err(e) = runtime::ensure_directories() {
             app.settings_notice = e;
@@ -476,7 +482,7 @@ impl Agenthera {
         chat.draft.clone_from(&self.draft);
         chat.run = RunHistory { activities: self.activities.clone(), elapsed, tokens: self.tokens,
             status: self.status.clone(), failed: self.failed, running, partial_answer: self.live_answer,
-            context_used: self.context_used, context_capacity: self.context_capacity, context_estimated: self.context_estimated, compactions: self.compactions, generation_stats: self.generation_stats };
+            context_used: self.context_used, context_capacity: self.context_capacity, context_estimated: self.context_estimated, compactions: self.compactions, generation_stats: self.generation_stats, inference_totals: self.inference_totals, last_inference: self.last_inference };
     }
 
     fn copy_full_chat(&mut self, ctx: &egui::Context, index: usize) {
@@ -496,6 +502,8 @@ impl Agenthera {
         self.elapsed = chat.run.elapsed;
         self.tokens = chat.run.tokens;
         self.generation_stats = chat.run.generation_stats;
+        self.inference_totals = chat.run.inference_totals;
+        self.last_inference = chat.run.last_inference;
         self.context_used = chat.run.context_used; self.context_capacity = chat.run.context_capacity;
         self.context_estimated = chat.run.context_estimated; self.compactions = chat.run.compactions;
         self.status.clone_from(&chat.run.status);
@@ -564,6 +572,8 @@ impl Agenthera {
         self.elapsed = Duration::ZERO;
         self.tokens = 0;
         self.generation_stats = None;
+        self.inference_totals = Default::default();
+        self.last_inference = None;
         self.context_used = 0; self.context_capacity = 0; self.context_estimated = true; self.compactions = 0;
         self.failed = false;
         self.status = "Ready".into();
@@ -716,6 +726,7 @@ impl Agenthera {
                 Event::WorkspaceChanged(path) => self.files.tool_changed(path.as_deref()),
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
                 Event::GenerationStats(stats) => { self.generation_stats = Some(stats); }
+                Event::InferenceMetrics(metrics) => { self.inference_totals.add(metrics); self.last_inference = Some(metrics); }
                 Event::CompletionTokens(_) => {},
                 Event::Context { used, capacity, estimated, compactions } => {
                     self.context_used = used; self.context_capacity = capacity;
@@ -821,8 +832,8 @@ impl Agenthera {
                 ui.separator();
                 muted(ui, "Programming workspace");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{} processed tokens", self.tokens)).color(MUTED).size(12.0))
-                        .on_hover_text("Cumulative server-reported input and output tokens across this task, including repeated context and review subagent requests. This is not the current context window usage.");
+                    ui.label(RichText::new(if self.inference_totals.requests > 0 { self.inference_totals.label() } else { format!("{} reported tokens", self.tokens) }).color(MUTED).size(12.0))
+                        .on_hover_text("Cumulative input (including cached input), cached input subset, and generated tokens across reported inference requests. Not current context occupancy. n/a means the server did not report a value.");
                     ui.label(RichText::new(if self.busy() { "Active" } else { "Idle" })
                         .color(if self.busy() { GREEN } else { MUTED }).size(12.0));
                 });
@@ -1037,9 +1048,12 @@ impl Agenthera {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         muted(ui, format!("Elapsed  {}m {:02}s", elapsed / 60, elapsed % 60));
-                        muted(ui, format!("Processed tokens  {}", self.tokens));
+                        muted(ui, format!("Requests  {}", self.inference_totals.requests));
                     });
-                    if let Some(stats) = self.generation_stats { muted(ui, format!("Last inference: {}", stats.label())); }
+                    if self.inference_totals.requests > 0 { muted(ui, self.inference_totals.label()); }
+                    else if self.tokens > 0 { muted(ui, format!("Legacy reported tokens: {}", self.tokens)); }
+                    if let Some(metrics) = self.last_inference { muted(ui, format!("Last request: {}", metrics.label())); }
+                    if let Some(stats) = self.generation_stats { muted(ui, format!("Last generation: {}", stats.label())); }
                     else if self.runtime.connection.as_ref().is_some_and(|c| c.mtp) { muted(ui, "MTP enabled; waiting for server timing data."); }
                     if self.busy() && ui.button("Stop task").clicked() { self.stop(); }
                 });
@@ -1275,7 +1289,7 @@ impl Agenthera {
                                             } else { None };
                                             let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) } else { None };
                                             let lines = source.map(|text| if text.starts_with("[Source revision:") {
-                                                text.lines().skip(1).filter(|line| line.split_once('|').is_some_and(|(id, _)| id.split_once(':').is_some_and(|(n, h)| n.parse::<usize>().is_ok() && h.len() == 8))).count()
+                                                text.lines().skip(1).filter(|line| line.split_once('|').is_some_and(|(id, _)| source_label(id))).count()
                                             } else { source_line_count(text) }).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
                                             let lines = tool.finished_lines.or(lines);
                                             if tool.output.is_some() && !tool.draft { tool.finished_lines = lines; }
@@ -2016,6 +2030,10 @@ fn read_page_parts(text: &str) -> (&str, Option<&str>) {
     (text, None)
 }
 
+fn source_label(id: &str) -> bool {
+    id.parse::<usize>().is_ok_and(|n| n > 0) || id.split_once(':').is_some_and(|(n,h)| n.parse::<usize>().is_ok_and(|n| n > 0) && h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn source_line_count(text: &str) -> usize {
     // Count physical source lines, not visual rows, JSON escapes or the empty
     // cursor position after a final line ending.
@@ -2095,7 +2113,7 @@ fn highlighted_job(text: &str, language: &str, numbered: bool) -> egui::text::La
     let anchored = text.starts_with("[Source revision:");
     for (index, raw_line) in LinesWithEndings::from(text).enumerate() {
         let line = if anchored {
-            if let Some((id, code)) = raw_line.split_once('|').filter(|(id, _)| id.split_once(':').is_some_and(|(n,h)| n.parse::<usize>().is_ok() && h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))) {
+            if let Some((id, code)) = raw_line.split_once('|').filter(|(id, _)| source_label(id)) {
                 job.append(&format!("{id} │ "), 0.0, egui::text::TextFormat { font_id: FontId::monospace(13.0), color: PURPLE, ..Default::default() });
                 code
             } else {

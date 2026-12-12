@@ -54,14 +54,16 @@ pub(crate) fn read_text(text: &str, args: &Value, capacity: u32) -> Result<Strin
     // context for instructions and generation. Never label a partial read full.
     let limit = if whole { (capacity as usize).saturating_mul(2).clamp(512, READ_LIMIT) } else { budget(capacity) };
     let rev = revision(text);
-    let mut out = format!("[Source revision: {rev}; {} lines; anchors are line:hash]\n", count);
+    let anchored = args["anchors"].as_bool().unwrap_or(false);
+    let format = if anchored { "anchors are line:hash" } else { "integer line numbers" };
+    let mut out = format!("[Source revision: {rev}; {count} lines; {format}]\n");
     let mut next = start;
     let rows = text.split_inclusive('\n').chain(text.is_empty().then_some(""));
     for (i, line) in rows.enumerate().take(end).skip(start - 1) {
-        let id = anchor(i + 1, line);
+        let id = if anchored { anchor(i + 1, line) } else { (i + 1).to_string() };
         if out.len() + id.len() + line.len() + 96 > limit {
             if whole {
-                return Err(format!("Whole file ({count} lines) exceeds the context read budget of {limit} bytes including anchors. Use line ranges or increase context capacity; no partial file returned."));
+                return Err(format!("Whole file ({count} lines) exceeds the context read budget of {limit} bytes including line labels. Use line ranges or increase context capacity; no partial file returned."));
             }
             if next == start {
                 return Err(format!("Line {start} exceeds the source response budget. Increase context capacity or inspect a smaller source file; no partial line anchor was returned."));
@@ -431,17 +433,25 @@ mod tests {
         for text in ["", "\n", "a\r\n", "a\n\n", "a\r\nb", "🌿\nλ"] {
             let rows = lines(text);
             assert_eq!(line_count(text), rows.len());
-            let page = read_text(text, &json!({"start_line":rows.len()}), 512).unwrap();
+            let page = read_text(text, &json!({"start_line":rows.len(),"anchors":true}), 512).unwrap();
             assert!(page.contains(&anchor(rows.len(), rows.last().unwrap())));
             assert!(page.ends_with("[End of file]"));
         }
     }
 
     #[test]
+    fn default_reads_use_compact_revision_bound_line_numbers() {
+        let page = read_text("one\ntwo\n", &json!({"whole_file":true}), 4096).unwrap();
+        assert!(page.contains("\n1|one\n2|two\n"));
+        let patch = apply("one\ntwo\n", &json!({"revision":revision("one\ntwo\n"),"start":2,"text":"three"}), 1024).unwrap();
+        assert_eq!(patch.text,"one\nthree\n");
+    }
+
+    #[test]
     fn numbered_reads_resume_at_complete_lines() {
         let text = "one\n".repeat(200);
         let page = read_text(&text, &json!({"start_line":2,"end_line":200}), 512).unwrap();
-        assert!(page.contains(&format!("{}|one", anchor(2,"one\n"))));
+        assert!(page.contains("2|one"));
         assert!(page.contains("[Next line:"));
         assert!(!page.contains("Output truncated"));
     }
@@ -449,7 +459,7 @@ mod tests {
     fn whole_reads_return_all_lines_or_an_explicit_error() {
         let text = "one\n".repeat(650);
         let page = read_text(&text, &json!({"whole_file":true}), 32768).unwrap();
-        assert!(page.contains(&format!("{}|one", anchor(650,"one\n"))));
+        assert!(page.contains("650|one"));
         assert!(page.ends_with("[End of file]"));
         assert!(!page.contains("[Next line:"));
         assert!(read_text(&text, &json!({"whole_file":true}), 512).is_err());

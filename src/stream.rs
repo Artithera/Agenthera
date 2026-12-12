@@ -79,6 +79,12 @@ impl Text {
 pub struct GenerationStats {
     pub predicted: u64,
     pub generation_ms: f64,
+    #[serde(default)]
+    pub cached_prompt: Option<u64>,
+    #[serde(default)]
+    pub evaluated_prompt: Option<u64>,
+    #[serde(default)]
+    pub prompt_ms: Option<f64>,
     pub drafted: Option<u64>,
     pub accepted: Option<u64>,
 }
@@ -89,7 +95,7 @@ impl GenerationStats {
         let generation_ms = t["predicted_ms"].as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
         let drafted = t["draft_n"].as_u64();
         let accepted = t["draft_n_accepted"].as_u64().filter(|n| drafted.is_some_and(|d| *n <= d));
-        Some(Self { predicted, generation_ms, drafted, accepted })
+        Some(Self { predicted, generation_ms, drafted, accepted, cached_prompt: t["cache_n"].as_u64(), evaluated_prompt: t["prompt_n"].as_u64(), prompt_ms: t["prompt_ms"].as_f64().filter(|v| v.is_finite() && *v >= 0.0) })
     }
     pub fn label(self) -> String {
         let speed = if self.generation_ms > 0.0 { format!("{:.1} tok/s", self.predicted as f64 * 1000.0 / self.generation_ms) } else { "Speed unavailable".into() };
@@ -101,12 +107,68 @@ impl GenerationStats {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct InferenceMetrics {
+    pub input: Option<u64>,
+    pub cached: Option<u64>,
+    pub generated: Option<u64>,
+    pub evaluated: Option<u64>,
+    pub prompt_ms: Option<f64>,
+    pub generation_ms: Option<f64>,
+    pub first_output_ms: Option<f64>,
+    pub request_ms: f64,
+}
+impl InferenceMetrics {
+    pub fn from_completion(c: &Completion, elapsed: std::time::Duration, first: Option<std::time::Duration>) -> Self {
+        let stats = c.stats;
+        let generated = c.completion_tokens.or_else(|| stats.map(|s| s.predicted));
+        let input = c.prompt_tokens.or_else(|| c.usage.zip(generated).map(|(t,g)| t.saturating_sub(g)))
+            .or_else(|| stats.and_then(|s| s.cached_prompt.zip(s.evaluated_prompt).map(|(a,b)| a.saturating_add(b))));
+        let cached = c.cached_tokens.or_else(|| stats.and_then(|s| s.cached_prompt)).filter(|n| input.is_none_or(|i| *n <= i));
+        let evaluated = stats.and_then(|s| s.evaluated_prompt).or_else(|| input.zip(cached).map(|(i,c)| i.saturating_sub(c)));
+        Self { input, cached, generated, evaluated, prompt_ms: stats.and_then(|s| s.prompt_ms),
+            generation_ms: stats.map(|s| s.generation_ms), first_output_ms: first.map(|t| t.as_secs_f64()*1000.0), request_ms: elapsed.as_secs_f64()*1000.0 }
+    }
+    pub fn label(self) -> String {
+        let count = |n: Option<u64>| n.map_or("n/a".into(), |n| n.to_string());
+        let ms = |n: Option<f64>| n.map_or("n/a".into(), |n| format!("{:.2}s", n/1000.0));
+        let hit = self.cached.zip(self.input).filter(|(_,i)| *i > 0).map_or("n/a".into(), |(c,i)| format!("{:.1}%", 100.0*c as f64/i as f64));
+        format!("Input {} · cached {} ({hit}) · evaluated {} · generated {} · prefill {} · first output {} · decode {} · total {:.2}s",
+            count(self.input), count(self.cached), count(self.evaluated), count(self.generated), ms(self.prompt_ms), ms(self.first_output_ms), ms(self.generation_ms), self.request_ms/1000.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct InferenceTotals {
+    pub requests: u64,
+    pub input: u64,
+    pub cached: u64,
+    pub generated: u64,
+    pub input_known: u64,
+    pub cached_known: u64,
+    pub generated_known: u64,
+}
+impl InferenceTotals {
+    pub fn add(&mut self, m: InferenceMetrics) {
+        self.requests += 1;
+        if let Some(n) = m.input { self.input = self.input.saturating_add(n); self.input_known += 1; }
+        if let Some(n) = m.cached { self.cached = self.cached.saturating_add(n); self.cached_known += 1; }
+        if let Some(n) = m.generated { self.generated = self.generated.saturating_add(n); self.generated_known += 1; }
+    }
+    pub fn label(self) -> String {
+        let count = |n: u64, known: u64| if known == 0 { "n/a".into() } else if known < self.requests { format!("{n} (partial)") } else { n.to_string() };
+        format!("Input {} · cached {} · generated {}", count(self.input,self.input_known), count(self.cached,self.cached_known), count(self.generated,self.generated_known))
+    }
+}
+
 #[derive(Default)]
 pub struct Completion {
     pub answer: String,
     pub calls: Vec<Value>,
     pub usage: Option<u64>,
     pub completion_tokens: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
     pub stats: Option<GenerationStats>,
     pub length_limited: bool,
     pub interrupted: Option<String>,
@@ -119,6 +181,8 @@ struct Decoder {
     calls: Vec<Option<Call>>,
     usage: Option<u64>,
     completion_tokens: Option<u64>,
+    prompt_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
     stats: Option<GenerationStats>,
     finish: Option<String>,
     done: bool,
@@ -137,6 +201,8 @@ impl Decoder {
         if let Some(stats) = GenerationStats::parse(&v) { self.stats = Some(stats); }
         if let Some(n) = v["usage"]["total_tokens"].as_u64() { self.usage = Some(n); }
         if let Some(n) = v["usage"]["completion_tokens"].as_u64() { self.completion_tokens = Some(n); }
+        if let Some(n) = v["usage"]["prompt_tokens"].as_u64() { self.prompt_tokens = Some(n); }
+        if let Some(n) = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64() { self.cached_tokens = Some(n); }
         let Some(choice) = v["choices"].as_array().and_then(|a| a.iter().find(|c| c["index"].as_u64().unwrap_or(0) == 0)) else { return Ok(()); };
         self.saw_choice = true;
         if let Some(reason) = choice["finish_reason"].as_str() { self.finish = Some(reason.to_owned()); }
@@ -201,14 +267,14 @@ impl Decoder {
         let calls = self.completed_write_prefix();
         if calls.is_empty() { return Err(reason); }
         self.text.content("", true, publish);
-        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, stats: self.stats,
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens, stats: self.stats,
             interrupted: Some(reason), ..Default::default() })
     }
 
     fn deferred(mut self, publish: &mut impl FnMut(bool, &str)) -> Completion {
         let calls = self.completed_write_prefix().into_iter().take(1).collect();
         self.text.content("", true, publish);
-        Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, stats: self.stats,
+        Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens, stats: self.stats,
             deferred: true, ..Default::default() }
     }
 
@@ -219,7 +285,7 @@ impl Decoder {
         self.text.content("", true, publish);
         if self.finish.as_deref() == Some("length") {
             let calls = self.completed_write_prefix();
-            return Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, stats: self.stats, length_limited: true, ..Default::default() });
+            return Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens, stats: self.stats, length_limited: true, ..Default::default() });
         }
         if !self.calls.is_empty() && !matches!(self.finish.as_deref(), Some("tool_calls" | "stop")) {
             return Err("Model did not finish generating tool calls. No incomplete calls were executed.".into());
@@ -230,7 +296,7 @@ impl Decoder {
             Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
         }).collect::<Result<Vec<_>, String>>()?;
         let calls = validate_calls(calls)?;
-        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, stats: self.stats, length_limited: false, ..Default::default() })
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens, stats: self.stats, length_limited: false, ..Default::default() })
     }
 }
 
@@ -306,13 +372,13 @@ pub fn read_agent_checked(
         };
         if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
         if choice["finish_reason"].as_str() == Some("length") {
-            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: true, ..Default::default() });
+            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: true, ..Default::default() });
         }
         if !calls.is_empty() && !matches!(choice["finish_reason"].as_str(), Some("tool_calls" | "stop")) {
             return Err("Incomplete tool calls were not executed.".into());
         }
         let calls = validate_calls(calls)?;
-        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: false, ..Default::default() });
+        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: false, ..Default::default() });
     }
     let mut decoder = Decoder::default();
     let mut line = String::new();
@@ -504,6 +570,16 @@ mod tests {
 #[cfg(test)]
 mod generation_stats_tests {
     use super::*;
+    #[test]
+    fn separates_cached_input_from_generated_tokens() {
+        let v = json!({"timings":{"cache_n":900,"prompt_n":100,"prompt_ms":500,"predicted_n":50,"predicted_ms":2000}});
+        let c = Completion { stats: GenerationStats::parse(&v), ..Default::default() };
+        let m = InferenceMetrics::from_completion(&c, std::time::Duration::from_secs(3), Some(std::time::Duration::from_millis(600)));
+        assert_eq!((m.input,m.cached,m.evaluated,m.generated),(Some(1000),Some(900),Some(100),Some(50)));
+        assert!(m.label().contains("90.0%"));
+        let mut totals = InferenceTotals::default(); totals.add(m); totals.add(InferenceMetrics::default());
+        assert!(totals.label().contains("900 (partial)"));
+    }
     #[test]
     fn reads_server_timings_from_usage_only_sse_and_json() {
         let v = json!({"choices":[],"timings":{"predicted_n":100,"predicted_ms":2500,"draft_n":80,"draft_n_accepted":60}});

@@ -48,7 +48,7 @@ Already running a model server? Skip the runtime installation and [configure the
 
 > Find the application entry point. Explain what runs at startup, cite the files you read, and leave the source unchanged.
 
-Core tools are available throughout the turn; browser screenshots load for visual tasks, after detected web edits, or when the model calls `enable_screenshot`. Existing files are changed with one revision bound patch per call (`start`, optional `end` and `op`, and `text`), not whole file rewrites. Earlier single patch argument formats remain readable and supported.
+The normal tool schema and system prompt remain stable throughout a turn to maximize prompt cache reuse. Source reads use compact line numbers and exact file revisions by default; optional line hashes are available via `anchors: true`. The run log reports input, cached input, evaluated and generated tokens, prefill time, first output latency, decode time and total request duration where the server supplies them. Existing files are changed with one revision bound patch per call (`start`, optional `end` and `op`, and `text`), not whole file rewrites. Earlier single patch argument formats remain readable and supported.
 
 Expand a `read_file` card to compare the answer with the source. If the model only describes what it would do, check [tool calling support](https://github.com/Artithera/Agenthera/wiki/Troubleshooting#the-model-describes-a-tool-without-running-it).
 

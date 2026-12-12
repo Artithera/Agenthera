@@ -109,6 +109,7 @@ pub enum Event {
     Tokens(u64),
     CompletionTokens(u64),
     GenerationStats(crate::stream::GenerationStats),
+    InferenceMetrics(crate::stream::InferenceMetrics),
     Context { used: u64, capacity: u64, estimated: bool, compactions: u32 },
     WorkspaceChanged(Option<PathBuf>),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
@@ -144,13 +145,13 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 
 fn tools() -> Vec<Value> {
     let path = json!({"type":"string","description":"Workspace-relative path; . is the root."});
-    let target = json!({"oneOf":[{"type":"integer","minimum":1},{"type":"string"}],"description":"Observed line number or exact line:hash from read_file."});
+    let target = json!({"oneOf":[{"type":"integer","minimum":1},{"type":"string"}],"description":"Observed integer line number, or exact line:hash when requested."});
     let language = json!({"type":"string","description":"Source language for highlighting, e.g. rust, css, javascript."});
     vec![
         tool("list_files", "Discover files or directories, not file contents. List one directory.",
             json!({"path":path}), &["path"]),
-        tool("read_file", "Inspect source before editing. Returns revision, numbered anchors and next line. Use whole_file only when the entire file fits.",
-            json!({"path":path,"language":language,"whole_file":{"type":"boolean","description":"Read entire file; omit line bounds."},"start_line":{"type":"integer","minimum":1,"description":"First line, default 1."},"end_line":{"type":"integer","minimum":1,"description":"Last line, inclusive."}}), &["path"]),
+        tool("read_file", "Inspect source before editing. Returns revision, line numbers and next line. Use whole_file only when the entire file fits.",
+            json!({"path":path,"language":language,"anchors":{"type":"boolean","description":"Include per-line hashes only if needed; default false."},"whole_file":{"type":"boolean","description":"Read entire file; omit line bounds."},"start_line":{"type":"integer","minimum":1,"description":"First line, default 1."},"end_line":{"type":"integer","minimum":1,"description":"Last line, inclusive."}}), &["path"]),
         tool("search_files", "Locate symbols, text or references across files. Literal, not regex. Read matches before editing; skips sensitive/generated paths.",
             json!({"path":path,"query":{"type":"string","description":"Nonempty single-line literal."},"extension":{"type":"string","description":"Optional extension, e.g. rs."},"case_sensitive":{"type":"boolean","default":true},"max_results":{"type":"integer","minimum":1,"maximum":100}}), &["path","query"]),
         tool("apply_anchored", "Edit one contiguous range in an existing file. Read the current revision and affected lines first; reread after each edit. Emit metadata before text. Empty text deletes; insertion requires one line and nonempty text.",
@@ -164,22 +165,8 @@ fn tools() -> Vec<Value> {
     ]
 }
 
-// Keep the core coding tools stable. Specialized browser tooling is enabled
-// once per turn, based on objective, actual web edits, or explicit discovery.
-fn visual_requested(objective: &str) -> bool {
-    let lower = objective.to_ascii_lowercase();
-    ["website", "web page", "webpage", "html", "css", "screenshot", "browser", "rendered page", "visual inspection", "frontend", "front end", "portfolio", "landing page"]
-        .iter().any(|term| lower.contains(term))
-}
-
-fn available_tools(base: &[Value], semantic: bool, visual: bool) -> Vec<Value> {
-    let mut definitions: Vec<_> = base.iter().filter(|t| visual || t["function"]["name"] != "screenshot").cloned().collect();
-    if !semantic && !visual {
-        definitions.push(tool("enable_screenshot", "Enable browser screenshot and HTML rendering for subsequent calls when visual inspection is needed.", json!({}), &[]));
-    }
-    definitions
-}
-
+// The same tool definitions are sent throughout a normal turn to retain the
+// llama.cpp prompt prefix. Semantic runs keep their restricted subset.
 fn output_budget(configured: i32) -> Option<u32> {
     if configured == -1 { None } else { Some(configured.clamp(1, 32768) as u32) }
 }
@@ -295,7 +282,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After edits run real tests and smoke checks; website edits require screenshot (enable_screenshot if absent). Render existing HTML, not an output image path. CLI exit zero alone is not visual or assertion evidence. Inspect screenshot pixels only when attached; otherwise report textual checks. CSS delimiter checks are structural only. Text assertions check the entire document, not just the viewport.",
+        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After edits run real tests and smoke checks; website edits require screenshot. Render existing HTML, not an output image path. CLI exit zero alone is not visual or assertion evidence. Inspect screenshot pixels only when attached; otherwise report textual checks. CSS delimiter checks are structural only. Text assertions check the entire document, not just the viewport.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -320,7 +307,6 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     }
     messages.extend(history);
     let mut definitions = tools();
-    let mut visual_enabled = visual_requested(&objective);
     if let Some(scope) = &config.semantic {
         definitions.retain(|t| match t["function"]["name"].as_str() {
             Some("read_file" | "list_files") => true,
@@ -348,10 +334,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let mut work = TurnWork::default();
     for round in 1..=max_rounds {
         check_cancel(cancel)?;
-        let definitions = available_tools(&definitions, config.semantic.is_some(), visual_enabled);
         let before = context.count();
         let extra = if preview.is_some() { 512 } else { 0 }
-            + if verification.missing().is_some() { 72 } else { 0 }
+            + if verification.reminded { 96 } else { 0 }
             + (recovery_hint.len() as u64).div_ceil(3)
             + if work.stalled > 0 { 64 } else { 0 };
         let prompt = context.prepare(&mut messages, &definitions, budget, extra)? + extra;
@@ -365,16 +350,20 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             "tools":definitions,"tool_choice":"auto","stream":true,
             "stream_options":{"include_usage":true},
             "temperature":config.temperature,"top_p":config.top_p,"seed":config.generation_seed()?});
-        // Even unlimited generation must fit in the remaining model context.
-        if let Some(missing) = verification.missing() {
-            let system = &mut request["messages"][0]["content"];
-            let reminder = if verification.reminded { "Your previous final answer was premature. " } else { "" };
-            *system = json!(format!("{}\n{reminder}Verification pending after latest change: {missing}. Run missing checks now. If blocked, report why. Do not repeat denied requests.", system.as_str().unwrap_or("")));
+        // Keep the system and tools immutable. Rare recovery instructions are
+        // appended at the tail; normal verification reminders travel with the
+        // new tool result instead of changing an already cached prefix.
+        let mut reminder = recovery_hint.clone();
+        if verification.reminded {
+            if let Some(missing) = verification.missing() {
+                reminder.push_str(&format!("\nVerification pending: {missing}. Run missing checks or report the blocker."));
+            }
         }
-        if !recovery_hint.is_empty() || work.stalled > 0 {
-            let system = &mut request["messages"][0]["content"];
-            *system = json!(format!("{}\n{}{}", system.as_str().unwrap_or(""), recovery_hint,
-                if work.stalled > 0 { "\nRecent calls made no new progress. Use existing results, choose a materially different next action, or finish with the actual outcome and blockers." } else { "" }));
+        if work.stalled > 0 {
+            reminder.push_str("\nRecent calls made no progress. Reuse results or choose a different action.");
+        }
+        if !reminder.trim().is_empty() {
+            request["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":format!("[Agenthera runtime feedback; continue the original objective]\n{reminder}")}));
         }
         let remaining = context.remaining_output(prompt);
         if let Some((id, image)) = &preview {
@@ -384,6 +373,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         apply_output_budget(&mut request, Some(budget.unwrap_or(remaining).min(remaining)), config.managed);
         let batching = config.batch_tool_calls && length_retries == 0;
         if config.managed {
+            request["cache_prompt"] = json!(true);
             request["parallel_tool_calls"] = json!(batching);
             request["top_k"] = json!(config.top_k);
             request["min_p"] = json!(config.min_p);
@@ -398,6 +388,8 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         if let Some(key) = key.filter(|k| !k.is_empty()) {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
+        let request_started = Instant::now();
+        let first_output = std::cell::Cell::new(None::<Duration>);
         let response = match req.send_string(&request.to_string()) {
             Ok(response) => {
                 overflow_retries = 0;
@@ -407,6 +399,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 response
             }
             Err(ureq::Error::Status(code @ (400 | 413 | 415 | 422 | 500), response)) if preview.is_some() => {
+                status(tx, format!("Inference {round}: HTTP {code} after {:.2}s", request_started.elapsed().as_secs_f64()));
                 let mut body = String::new();
                 let _ = response.into_reader().take(8192).read_to_string(&mut body);
                 let lower = body.to_ascii_lowercase();
@@ -423,10 +416,11 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 if round == max_rounds { return Err(format!("Image request rejected (HTTP {code}). Check the vision projector, runtime logs and context capacity.")); }
                 vision = false;
                 status(tx, format!("Image request rejected (HTTP {code}). Continuing with text only; check projector and runtime logs."));
-                messages[0]["content"] = json!(format!("{}\nImage request rejected. Use only textual measurements. Do not claim to have seen screenshots.", messages[0]["content"].as_str().unwrap_or("")));
+                recovery_hint = "Image request rejected. Use textual measurements only; do not claim to have seen screenshots.".into();
                 continue;
             }
             Err(ureq::Error::Status(code @ (400 | 413), response)) => {
+                status(tx, format!("Inference {round}: HTTP {code} after {:.2}s", request_started.elapsed().as_secs_f64()));
                 let mut body = String::new();
                 let _ = response.into_reader().take(8192).read_to_string(&mut body);
                 let lower = body.to_ascii_lowercase();
@@ -440,14 +434,16 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 return Err(format!("Model request failed (HTTP {code}). {}",
                     if overflow { "The server context is too small for the current request. Increase the context capacity or shorten the objective." } else { "Confirm endpoint and model tool calling compatibility." }));
             }
-            Err(e) => return Err(format!("Model request failed: {e}. Confirm the endpoint, loaded model and tool calling support.")),
+            Err(e) => { status(tx, format!("Inference {round}: failed after {:.2}s", request_started.elapsed().as_secs_f64())); return Err(format!("Model request failed: {e}. Confirm the endpoint, loaded model and tool calling support.")); },
         };
         let is_sse = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
         let mut tool_ids = [0u64; 16];
         let mut preflights: [crate::source::Preflight; 16] = std::array::from_fn(|_| Default::default());
         let decoded = stream::read_agent_checked(response.into_reader(), is_sse, cancel, !batching, |reasoning, text| {
+            if !text.is_empty() && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
             let _ = tx.send(Event::Delta { reasoning, text: text.to_owned(), at: Instant::now() });
         }, |index, name, arguments| {
+            if (!name.is_empty() || !arguments.is_empty()) && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
             if tool_ids[index] == 0 { tool_ids[index] = NEXT_TOOL.fetch_add(1, Ordering::Relaxed); }
             let _ = tx.send(Event::ToolDraft { id: tool_ids[index], name: name.to_owned(), arguments: arguments.to_owned(), at: Instant::now() });
         }, |index, name, raw| {
@@ -468,6 +464,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let completion = match decoded {
             Ok(completion) => completion,
             Err(error) => {
+                status(tx, format!("Inference {round}: interrupted after {:.2}s", request_started.elapsed().as_secs_f64()));
                 let _ = tx.send(Event::RoundTools);
                 let had_tools = tool_ids.iter().any(|id| *id != 0);
                 for id in tool_ids.into_iter().filter(|id| *id != 0) {
@@ -483,6 +480,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         if let Some((id, _)) = preview.take() {
             let _ = tx.send(Event::ScreenshotVision { id, detail: "Inference completed with screenshot attached to request. Visual understanding not independently verified.".into() });
         }
+        let metrics = stream::InferenceMetrics::from_completion(&completion, request_started.elapsed(), first_output.get());
+        status(tx, format!("Inference {round}: {}", metrics.label()));
+        let _ = tx.send(Event::InferenceMetrics(metrics));
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
         if let Some(n) = completion.completion_tokens { let _ = tx.send(Event::CompletionTokens(n)); }
         if let Some(stats) = completion.stats { let _ = tx.send(Event::GenerationStats(stats)); }
@@ -579,10 +579,6 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         for (job, result) in jobs.iter().zip(results) {
             if config.semantic.is_none() {
                 verification.record(&root, job, &result);
-                if !visual_enabled && (verification.web_changed || (job.name == "enable_screenshot" && result.success)) {
-                    visual_enabled = true;
-                    status(tx, "Browser screenshot tool enabled for subsequent inference.");
-                }
             }
             if let Some(image) = result.image {
                 if let Some((id, _)) = preview.take() {
@@ -592,6 +588,13 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 preview = vision.then_some((job.activity_id, image));
             }
             messages.push(result.message);
+        }
+        if let Some(missing) = verification.missing() {
+            if let Some(last) = messages.last_mut() {
+                if let Some(content) = last["content"].as_str() {
+                    last["content"] = json!(format!("{content}\n[Agenthera verification pending: {missing}. Run missing checks before finishing.]"));
+                }
+            }
         }
         if work.stalled >= 3 {
             return Err("Stopped a repeated tool loop: three consecutive rounds returned no new results. Inspect the last results and unresolved blockers before continuing.".into());
@@ -1183,7 +1186,6 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
     if let Some(scope) = &config.semantic { return scope.tool(name, args, tx, cancel, activity_id, config.context_capacity); }
     let review_settings = config.review;
     match name {
-        "enable_screenshot" => Ok("Browser screenshot is enabled for the next model request. Call screenshot with an existing HTML input path.".into()),
         "list_files" => {
             let path = existing(root, argument(args, "path")?)?;
             if config.auto_approve_workspace || review_settings.enabled { status(tx, "Automatically approved directory listing: workspace path validated"); }
@@ -1384,6 +1386,8 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 let (allowed, detail, success, tokens, completion_tokens) = match result {
                     Ok(result) => {
                         if let Some(n) = result.usage { let _ = tx.send(Event::Tokens(n)); }
+                        status(tx, format!("Review inference: {}", result.metrics.label()));
+                        let _ = tx.send(Event::InferenceMetrics(result.metrics));
                         let verdict = result.verdict;
                         let allowed = verdict.permits(&assessment);
                         (allowed, format!("Reviewer risk: {}\nReviewer recommendation: {}\nReviewer reason: {}\nPolicy outcome: {}",
@@ -2060,7 +2064,7 @@ mod tests {
         assert!(execute(&root, "write_file", &json!({"path":"package.json","content":"{}"}), &config, "", &tx, &cancel, 1, &gate).is_ok());
         let read = execute(&root, "read_file", &json!({"path":"package.json"}), &config, "", &tx, &cancel, 2, &gate).unwrap();
         let revision = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
-        let anchor = read.lines().nth(1).unwrap().split('|').next().unwrap();
+        let anchor: usize = read.lines().nth(1).unwrap().split('|').next().unwrap().parse().unwrap();
         assert!(execute(&root, "apply_anchored", &json!({"path":"package.json","revision":revision,"ranges":[{"start":anchor}],"texts":["{\"name\":\"test\"}"]}), &config, "", &tx, &cancel, 3, &gate).is_ok());
         assert!(execute(&root, "write_file", &json!({"path":"package.json","content":"{}","overwrite":true}), &config, "", &tx, &cancel, 4, &gate).is_err());
         assert_eq!(fs::read_to_string(root.join("package.json")).unwrap(), "{\"name\":\"test\"}");
@@ -2083,15 +2087,10 @@ mod tests {
     }
 
     #[test]
-    fn specialized_browser_tools_are_deferred_and_discoverable() {
+    fn normal_tools_include_browser_without_discovery() {
         let base = tools();
-        let names = |defs: &[Value]| defs.iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-        let normal = names(&available_tools(&base, false, visual_requested("Fix the Rust compiler error")));
-        assert!(normal.contains(&"enable_screenshot".into()) && !normal.contains(&"screenshot".into()));
-        let web = names(&available_tools(&base, false, visual_requested("Fix the website CSS")));
-        assert!(web.contains(&"screenshot".into()) && !web.contains(&"enable_screenshot".into()));
-        let scoped = base.into_iter().filter(|t| t["function"]["name"] == "read_file").collect::<Vec<_>>();
-        assert_eq!(names(&available_tools(&scoped, true, false)), vec!["read_file".to_owned()]);
+        assert!(base.iter().any(|t| t["function"]["name"] == "screenshot"));
+        assert!(!base.iter().any(|t| t["function"]["name"] == "enable_screenshot"));
     }
 
     #[test]
