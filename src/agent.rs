@@ -108,6 +108,7 @@ pub enum Event {
     SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64>, completion_tokens: Option<u64> },
     Tokens(u64),
     CompletionTokens(u64),
+    GenerationStats(crate::stream::GenerationStats),
     Context { used: u64, capacity: u64, estimated: bool, compactions: u32 },
     WorkspaceChanged(Option<PathBuf>),
     Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
@@ -464,6 +465,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         }
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
         if let Some(n) = completion.completion_tokens { let _ = tx.send(Event::CompletionTokens(n)); }
+        if let Some(stats) = completion.stats { let _ = tx.send(Event::GenerationStats(stats)); }
         if let Some(total) = completion.usage {
             context.observe(prompt, total, completion.completion_tokens);
             let _ = tx.send(Event::Context { used: total, capacity: capacity as u64, estimated: false, compactions: context.count() });
