@@ -22,6 +22,7 @@ const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 300.0;
 const READ_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const CLI_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const REASONING_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
+const ADVISOR_MIN_SCROLL_HEIGHT: f32 = 300.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -1274,12 +1275,12 @@ impl Agenthera {
                                                 Some(result) if result.success => ("Completed", GREEN, result.elapsed),
                                                 Some(result) => ("Interrupted / error", RED, result.elapsed),
                                             };
-                                            let label = if agent.advisor { "Team" } else { "Subagent" };
+                                            let prefix = if agent.advisor { "" } else { "Subagent: " };
                                             let portrait = (agent.advisor && chat.avatars).then_some(agent.title.as_str());
                                             activity_header(ui, &mut message.expanded,
-                                                &format!("{label}: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref(), portrait);
+                                                &format!("{prefix}{}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref(), portrait);
                                             if message.expanded {
-                                                activity_body(ui, |ui| {
+                                                activity_body_sized(ui, None, agent.advisor, |ui| {
                                                 if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, if agent.advisor { "Preparing recommendation" } else { "Assessing command" }); }); }
                                                 muted(ui, "Assigned task");
                                                 plain_output(ui, "subagent_task", &message.text);
@@ -1345,7 +1346,7 @@ impl Agenthera {
                                                     else if tool.name == "read_file" || tool.title.starts_with("Read ") { Some(READ_ACTIVITY_MAX_HEIGHT) }
                                                     else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
                                                     else { None };
-                                                activity_body_sized(ui, height, |ui| {
+                                                activity_body_sized(ui, height, false, |ui| {
                                                     if let Some(review) = &tool.review {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
@@ -1589,18 +1590,16 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
     }
 }
 
-fn activity_body(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    activity_body_sized(ui, None, body);
-}
-
-fn activity_body_sized(ui: &mut egui::Ui, source_height: Option<f32>, body: impl FnOnce(&mut egui::Ui)) {
+fn activity_body_sized(ui: &mut egui::Ui, source_height: Option<f32>, advisor: bool, body: impl FnOnce(&mut egui::Ui)) {
     let viewport = ui.ctx().content_rect().height();
-    let height = source_height.unwrap_or_else(|| (viewport * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT));
+    let default_height = (viewport * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT);
+    let height = if advisor { default_height * 1.15 } else { source_height.unwrap_or(default_height) };
     let mut scroll = egui::ScrollArea::vertical().id_salt("activity_body").max_height(height)
         .auto_shrink([false, true]).stick_to_bottom(true);
     // A maximum alone cannot expand a nested scroll area beyond available space.
-    // Reserve the larger scrolling viewport for source previews, shrinking for short files.
-    if source_height.is_some() { scroll = scroll.min_scrolled_height(height); }
+    // Keep several lines visible near the bottom of chat, while short replies still shrink.
+    if advisor { scroll = scroll.min_scrolled_height(ADVISOR_MIN_SCROLL_HEIGHT); }
+    else if source_height.is_some() { scroll = scroll.min_scrolled_height(height); }
     scroll.show(ui, body);
 }
 
@@ -2318,6 +2317,22 @@ impl Drop for Agenthera {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn advisor_cards_show_more_text_in_limited_space_and_shrink_for_short_replies() {
+        let height = |advisor, content_height| {
+            let mut measured = 0.0;
+            egui::__run_test_ui(|ui| {
+                ui.set_height(160.0);
+                let top = ui.next_widget_position().y;
+                activity_body_sized(ui, None, advisor, |ui| { ui.add_space(content_height); });
+                measured = ui.next_widget_position().y - top;
+            });
+            measured
+        };
+        assert!(height(true, 800.0) > height(false, 800.0));
+        assert!(height(true, 40.0) < 160.0);
+    }
 
     #[test]
     fn team_avatars_are_distinct_and_visible_on_collapsed_cards() {
