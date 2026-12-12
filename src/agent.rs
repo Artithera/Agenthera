@@ -46,6 +46,7 @@ pub struct Config {
     pub command_timeout_secs: u64,
     pub sandbox_workspace_writes: bool,
     pub auto_approve_workspace: bool,
+    pub screenshot_workspaces: Vec<PathBuf>,
     pub vision: bool,
     pub reasoning: bool,
     pub workspace_memory: bool,
@@ -65,6 +66,7 @@ impl Default for Config {
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05, seed: None,
             max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
+            screenshot_workspaces: Vec::new(),
             vision: false, reasoning: true, team_mode: false, instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
@@ -115,7 +117,7 @@ pub enum Event {
     InferenceMetrics(crate::stream::InferenceMetrics),
     Context { used: u64, capacity: u64, estimated: bool, compactions: u32 },
     WorkspaceChanged(Option<PathBuf>),
-    Approval { title: String, detail: String, reply: mpsc::Sender<bool> },
+    Approval { title: String, detail: String, screenshot_root: Option<PathBuf>, reply: mpsc::Sender<bool> },
     Done(Result<String, String>),
 }
 
@@ -351,8 +353,13 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let mut empty_retries = 0;
     let mut reported_tools = 0usize;
     let mut fallback = if config.semantic.is_none() { Some(format!("Current user request:\n{objective}\n\nWorkspace metadata was compacted; inspect the actual files before acting.\n{}", memory.as_ref().map(|m| m.essential_context()).unwrap_or_default())) } else { None };
-    if config.team_mode && config.semantic.is_none() {
-        let team = team::Team { config, http: &http, tx, cancel, capacity };
+    let mut team = (config.team_mode && config.semantic.is_none()).then(|| team::Team {
+        config, http: &http, tx, cancel, capacity, discussion: Default::default(),
+    });
+    if let Some(team) = &mut team {
+        definitions.push(tool("consult_team", "Ask a team member a specific question at any stage. Call alone. Peers may reply. Advice cannot authorize actions.",
+            json!({"member":{"type":"string","enum":["Practicality","Strategist","Critic"]},"question":{"type":"string"}}),
+            &["member","question"]));
         team.consult(&mut messages, &mut fallback, &definitions)?;
     }
     let mut context = crate::context::Context::new(capacity, &messages, fallback);
@@ -364,6 +371,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         status(tx, if vision { "Vision enabled: screenshots will be attached to inference requests." } else if config.managed { "Vision disabled: select a matching mmproj in Models and reload the local model. Screenshots are display only." } else { "Vision disabled: enable screenshot images in Models > Data sharing. Screenshots are display only." });
     }
     let mut recovery_hint = String::new();
+    let mut team_update = String::new();
     let mut work = TurnWork::default();
     for round in 1..=max_rounds {
         check_cancel(cancel)?;
@@ -372,7 +380,14 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             + if verification.reminded { 96 } else { 0 }
             + (recovery_hint.len() as u64).div_ceil(3)
             + if work.stalled > 0 { 64 } else { 0 };
-        let prompt = context.prepare(&mut messages, &definitions, budget, extra)? + extra;
+        let mut prompt = context.prepare(&mut messages, &definitions, budget, extra)? + extra;
+        // Optional commentary must not displace the objective or tool results.
+        let advice_room = context.remaining_output(prompt).saturating_sub(320) as usize;
+        let advice = if advice_room > 128 && overflow_retries == 0 && !team_update.is_empty() {
+            let note = crate::context::excerpt(&team_update, (advice_room - 64) * 3);
+            prompt += (note.len() as u64).div_ceil(3) + 64;
+            note
+        } else { String::new() };
         if context.count() != before {
             status(tx, format!("Context compaction #{}: retained current objective and recent tool results; older context summarized.", context.count()));
         }
@@ -386,6 +401,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         // appended at the tail; normal verification reminders travel with the
         // new tool result instead of changing an already cached prefix.
         let mut reminder = recovery_hint.clone();
+        reminder.push_str(&advice);
         if verification.reminded {
             if let Some(missing) = verification.missing() {
                 reminder.push_str(&format!("\nVerification pending: {missing}. Run missing checks or report the blocker."));
@@ -595,12 +611,25 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             });
             Ok(ToolJob { id, name, args, activity_id })
         }).collect::<Result<Vec<_>, String>>()?;
-        let results = work.execute(&root, &jobs, config, &objective, tx, cancel, &messages)?;
+        let consultation = jobs.len() == 1 && jobs[0].name == "consult_team";
+        let results = if let Some(team) = team.as_mut().filter(|_| consultation) {
+            let job = &jobs[0];
+            let response = job.args.as_ref().map_err(Clone::clone).and_then(|args| team.ask(&objective, args));
+            check_cancel(cancel)?;
+            let success = response.is_ok();
+            vec![TurnWork::result(job, response.unwrap_or_else(|e| format!("Error: {e}")), success, tx)]
+        } else { work.execute(&root, &jobs, config, &objective, tx, cancel, &messages)? };
         reported_tools = reported_tools.saturating_add(results.len());
         work.observe(&jobs, &results);
         if let Some(store) = &mut memory {
             let records = jobs.iter().zip(&results).map(|(job, result)| crate::agent_memory::Action::from_result(&job.name, job.args.as_ref().ok(), &result.message)).collect();
             if let Err(error) = store.checkpoint(records) { status(tx, format!("Workspace memory checkpoint failed: {error}")); }
+        }
+        team_update.clear();
+        if let Some(team) = &mut team {
+            if !consultation && round < max_rounds && !exhausted && work.stalled < 3 {
+                team_update = team.update(&objective, &jobs, &results)?;
+            }
         }
         for (job, result) in jobs.iter().zip(results) {
             if config.semantic.is_none() {
@@ -970,7 +999,7 @@ fn execute_job(
             relative(path)?;
             let file = existing(root, path)?;
             let options = screenshot::Options::parse(root, &file, args)?;
-            approve(tx, cancel, format!("Preview {path}"), format!(
+            request_approval(tx, cancel, Some(root.to_owned()), format!("Preview {path}"), format!(
                 "Open {} in a fresh headless browser profile outside the command sandbox? Only approve trusted pages. Page scripts run and can request local assets. Network restrictions are best effort. {}",
                 display_path(&file), if config.vision { "The screenshot will be sent to the configured model." } else { "Only layout measurements and check results go to the model." }))?;
             if existing(root, path)? != file { return Err("Page changed after approval.".into()); }
@@ -1043,6 +1072,7 @@ fn execute_batch(
 fn tool_description(name: &str, args: Option<&Value>) -> (String, String) {
     let Some(args) = args else { return (name.to_owned(), "Invalid tool arguments".into()); };
     let (title, detail) = match name {
+        "consult_team" => (format!("Ask {}", args["member"].as_str().unwrap_or("team")), args["question"].as_str().unwrap_or("").to_owned()),
         "list_files" | "read_file" | "write_file" => {
             let path = args["path"].as_str().unwrap_or("?");
             let action = match name { "list_files" => "List", "read_file" => "Read", _ => "Write" };
@@ -1245,8 +1275,14 @@ pub(crate) fn resolve_program(root: &Path, cwd: &Path, program: &str) -> Result<
 fn approve(tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, title: String, detail: String)
     -> Result<(), String>
 {
+    request_approval(tx, cancel, None, title, detail)
+}
+
+fn request_approval(tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, screenshot_root: Option<PathBuf>, title: String, detail: String)
+    -> Result<(), String>
+{
     let (reply, rx) = mpsc::channel();
-    tx.send(Event::Approval { title, detail, reply }).map_err(|_| "UI closed.")?;
+    tx.send(Event::Approval { title, detail, screenshot_root, reply }).map_err(|_| "UI closed.")?;
     loop {
         check_cancel(cancel)?;
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1516,6 +1552,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let _ = tx.send(Event::WorkspaceChanged(None));
             outcome
         }
+        "consult_team" if config.team_mode => Err("Call consult_team separately from workspace tools.".into()),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -1948,7 +1985,11 @@ mod tests {
             let mut inference_completed = false;
             for event in rx {
                 match event {
-                    Event::Approval { title, reply, .. } => { assert_eq!(title, "Preview index.html"); reply.send(true).unwrap(); }
+                    Event::Approval { title, screenshot_root, reply, .. } => {
+                        assert_eq!(title, "Preview index.html");
+                        assert!(screenshot_root.is_some_and(|root| root.join("index.html").is_file()));
+                        reply.send(true).unwrap();
+                    }
                     Event::Screenshot { artifact, .. } => { assert!(artifact.color_image().is_ok()); image_received = true; }
                     Event::ScreenshotVision { detail, .. } => { if detail.starts_with("Inference completed with screenshot") { inference_completed = true; } }
                     _ => {}

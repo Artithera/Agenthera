@@ -308,7 +308,16 @@ impl Session {
     }
 }
 enum ConversationAction { Select(usize), Rename(usize), Pin(usize), Duplicate(usize), Delete(usize) }
-struct Approval { title: String, detail: String, reply: mpsc::Sender<bool> }
+struct Approval {
+    title: String, detail: String, reply: mpsc::Sender<bool>,
+    screenshot_root: Option<std::path::PathBuf>, save_error: Option<String>,
+}
+
+impl Approval {
+    fn remembered(&self, config: &Config) -> bool {
+        self.screenshot_root.as_ref().is_some_and(|root| config.screenshot_workspaces.contains(root))
+    }
+}
 
 pub struct Agenthera {
     config: Config,
@@ -814,11 +823,13 @@ impl Agenthera {
                         if success { tool.live_output = String::new(); }
                     }
                 }
-                Event::Approval { title, detail, reply } => {
-                    if self.cancel.load(Ordering::Relaxed) { let _ = reply.send(false); }
+                Event::Approval { title, detail, screenshot_root, reply } => {
+                    let request = Approval { title, detail, screenshot_root, reply, save_error: None };
+                    if self.cancel.load(Ordering::Relaxed) { let _ = request.reply.send(false); }
+                    else if request.remembered(&self.config) { let _ = request.reply.send(true); }
                     else {
                         self.status = "Awaiting approval".into();
-                        self.approval = Some(Approval { title, detail, reply });
+                        self.approval = Some(request);
                     }
                 }
                 Event::Done(result) => { self.finish(result); break; }
@@ -1169,7 +1180,7 @@ impl Agenthera {
 
     fn team_toggle(&mut self, ui: &mut egui::Ui, busy: bool) {
         if ui.add_enabled(!busy, Self::composer_button("Team", self.config.team_mode))
-            .on_hover_text("Practicality and Strategist propose solutions. Critic reviews them. Agenthera combines their advice. Adds three model requests per message.")
+            .on_hover_text("Practicality, Strategist and Critic review the task, respond to new tool results and answer each other. Each contribution uses another model request.")
             .clicked() {
             self.config.team_mode = !self.config.team_mode;
         }
@@ -1289,8 +1300,12 @@ impl Agenthera {
                                                     activity_text(ui, &mut self.markdown, &agent.reasoning);
                                                 }
                                                 if agent.advisor && !agent.response.is_empty() {
-                                                    muted(ui, "Recommendation");
-                                                    activity_text(ui, &mut self.markdown, &agent.response);
+                                                    if agent.response.trim().eq_ignore_ascii_case("PASS") {
+                                                        muted(ui, "No new recommendation");
+                                                    } else {
+                                                        muted(ui, "Recommendation");
+                                                        activity_text(ui, &mut self.markdown, &agent.response);
+                                                    }
                                                 } else if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
                                                     muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Raw model output" });
                                                     highlighted_output(ui, "subagent_response", &agent.response, Some("json"));
@@ -1451,7 +1466,7 @@ impl Agenthera {
 
     fn approval(&mut self, ctx: &egui::Context) {
         let mut decision = None;
-        if let Some(a) = &self.approval {
+        if let Some(a) = &mut self.approval {
             egui::Window::new("Tool approval required").collapsible(false)
                 .default_width(580.0).show(ctx, |ui| {
                     ui.label(RichText::new(&a.title).strong().color(PURPLE));
@@ -1459,9 +1474,24 @@ impl Agenthera {
                         ui.add(egui::Label::new(RichText::new(&a.detail).monospace().size(12.0)).wrap());
                     });
                     ui.separator();
-                    ui.horizontal(|ui| {
+                    if let Some(root) = &a.screenshot_root {
+                        muted(ui, format!("Always allow applies to every HTML preview in this workspace, including future chats. Revoke in Settings → Agent.\n{}", agent::display_path(root)));
+                    }
+                    if let Some(error) = &a.save_error { ui.colored_label(RED, error); }
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Deny").clicked() { decision = Some(false); }
                         if primary(ui, "Approve once").clicked() { decision = Some(true); }
+                        if let Some(root) = &a.screenshot_root {
+                            if ui.button("Always allow screenshots").clicked() {
+                                match runtime::remember_screenshots(root) {
+                                    Ok(()) => {
+                                        self.config.screenshot_workspaces.push(root.clone());
+                                        decision = Some(true);
+                                    }
+                                    Err(e) => a.save_error = Some(format!("Could not save screenshot permission. {e}")),
+                                }
+                            }
+                        }
                     });
                 });
         }
@@ -2317,6 +2347,26 @@ impl Drop for Agenthera {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn screenshot_grants_only_match_typed_requests_in_the_same_workspace() {
+        let (reply, _) = mpsc::channel();
+        let root = std::env::current_dir().unwrap();
+        let mut request = Approval { title: "Preview index.html".into(), detail: String::new(),
+            reply, screenshot_root: Some(root.clone()), save_error: None };
+        let mut config: Config = serde_json::from_str("{}").unwrap();
+        assert!(!request.remembered(&config));
+        config.screenshot_workspaces.push(root.clone());
+        let mut saved: Config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert!(request.remembered(&saved));
+        request.screenshot_root = Some(root.join("nested"));
+        assert!(!request.remembered(&saved));
+        request.screenshot_root = None;
+        assert!(!request.remembered(&saved));
+        request.screenshot_root = Some(root);
+        saved.screenshot_workspaces.clear();
+        assert!(!request.remembered(&saved));
+    }
 
     #[test]
     fn advisor_cards_show_more_text_in_limited_space_and_shrink_for_short_replies() {

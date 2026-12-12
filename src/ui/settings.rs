@@ -7,7 +7,7 @@ use egui::{pos2, vec2, Rect, Ui, UiBuilder};
 const PAGES: [(&str, &str, &str); 8] = [
     ("Models", "Choose a provider and manage your model library.", "gguf vision projector server endpoint api key llama executable scan"),
     ("Inference", "Tune hardware, context and sampling.", "temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens"),
-    ("Agent", "Set team mode, tool limits and permissions.", "team practicality strategist critic instructions approval auto review command isolation sandbox trust timeout parallel rounds batch"),
+    ("Agent", "Set team mode, tool limits and permissions.", "team practicality strategist critic instructions approval auto review command isolation sandbox trust timeout parallel rounds batch screenshot preview revoke"),
     ("Workspace", "Choose a project folder and manage persistent memory.", "directory files refresh objectives"),
     ("Runtime logs", "Inspect output from the local model server.", "diagnostics errors console filter"),
     ("Profile", "Manage your local profile picture.", "avatar image import"),
@@ -769,7 +769,7 @@ impl Agenthera {
                         ui.checkbox(&mut self.config.team_mode, "Use team mode for chat");
                         team_roster(ui, self.chat_settings.avatars);
                         muted(ui, "Practicality finds a workable solution. Strategist weighs alternatives. Critic reviews both proposals. Agenthera combines their advice and handles all tools.");
-                        muted(ui, "Adds three requests to the selected model per message. Local models run them in sequence. External servers receive the first two together.");
+                        muted(ui, "Members also review new tool results and answer questions from Agenthera or each other. Each contribution uses another model request. External servers receive the first two together.");
                     });
                     group(ui, "Tool execution", |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -799,6 +799,17 @@ impl Agenthera {
                             "Allow commands to modify the selected workspace",
                         );
                         muted(ui, "Commands always run in a sandbox without network or host home access. If the sandbox is unavailable, commands cannot run.");
+                    });
+                    group(ui, "Screenshot permissions", |ui| {
+                        muted(ui, "Choose Always allow screenshots in a preview prompt to trust a workspace. Previews run outside the command sandbox. Save settings after revoking access.");
+                        if self.config.screenshot_workspaces.is_empty() { muted(ui, "All workspaces require approval."); }
+                        self.config.screenshot_workspaces.retain(|root| {
+                            ui.horizontal_wrapped(|ui| {
+                                let revoke = ui.button("Revoke").clicked();
+                                ui.label(agent::display_path(root));
+                                !revoke
+                            }).inner
+                        });
                     });
                     group(ui, "Tool approval", |ui| {
                         ui.checkbox(

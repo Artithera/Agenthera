@@ -53,7 +53,9 @@ The normal tool schema and system prompt remain stable throughout a turn to maxi
 Expand a `read_file` card to compare the answer with the source. If the model only describes what it would do, check [tool calling support](https://github.com/Artithera/Agenthera/wiki/Troubleshooting#the-model-describes-a-tool-without-running-it).
 
 > [!IMPORTANT]
-> Workspace tools are approved automatically by default. Writes and sandboxed commands can change or delete project files. For manual review, turn off **Automatically approve workspace tools** and leave **Auto Review** off in **Settings → Agent**. Commands require [Windows Sandbox or Bubblewrap](https://github.com/Artithera/Agenthera/wiki/Command-Isolation). Browser previews run outside that sandbox and require approval.
+> Workspace tools are approved automatically by default. Writes and sandboxed commands can change or delete project files. For manual review, turn off **Automatically approve workspace tools** and leave **Auto Review** off in **Settings → Agent**. Commands require [Windows Sandbox or Bubblewrap](https://github.com/Artithera/Agenthera/wiki/Command-Isolation).
+
+Browser previews run outside the command sandbox. Choose **Approve once** for a single preview or **Always allow screenshots** for all HTML previews in the displayed workspace, including future chats. Only trust workspaces whose scripts you trust. Vision settings still control whether images go to the model. To remove a grant, open **Settings → Agent → Screenshot permissions**, select **Revoke** and save settings.
 
 ## Team mode
 
@@ -61,7 +63,9 @@ Select **Team** beside the model picker before sending a message. **Practicality
 
 Team mode is off by default. The toggle applies to future chat messages across conversations. To keep it after restarting, use **Settings → Agent → Use team mode for chat** and select **Save settings**.
 
-Each turn adds three requests to your selected model. The managed local server runs them in sequence. External servers receive the first two requests in parallel. If a member fails, Agenthera continues with the available recommendations. Semantic Engine tasks run independently of team mode.
+The opening discussion uses three model requests. The managed local server runs them in sequence. External servers receive the first two in parallel. Members can ask each other questions, with up to two additional replies during the opening discussion.
+
+After each batch of tools, one member reviews a text summary before Agenthera continues. Members rotate after successful batches and Critic reviews failures. Agenthera can also call `consult_team` to ask a specific member a question. A member can end a message with a line such as `@Critic: Which edge case is missing?` to invite a reply. Each update or consultation allows up to three contributions, one per member. Each contribution uses another model request. Advisors can pass when they have nothing to add. Semantic Engine tasks remain independent.
 
 ## Customize Agenthera
 

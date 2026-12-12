@@ -70,15 +70,15 @@ fn external_proposals_overlap_and_only_answers_reach_the_lead() {
         assert_eq!(body["seed"], 42);
         assert_eq!(body["max_tokens"], 512);
         let system = body["messages"][0]["content"].as_str().unwrap();
-        let note = if system.contains("Practicality") { "Use fixture A" } else {
-            assert!(system.contains("Strategist"));
+        let note = if system.starts_with("You are Practicality,") { "Use fixture A" } else {
+            assert!(system.starts_with("You are Strategist,"));
             "Use fixture B"
         };
         reply(socket, json!({"content":note, "reasoning_content":"private draft"}));
     }
     let (socket, critic) = request(&server);
     assert!(critic.get("tools").is_none());
-    assert!(critic["messages"][0]["content"].as_str().unwrap().contains("Critic"));
+    assert!(critic["messages"][0]["content"].as_str().unwrap().starts_with("You are Critic,"));
     reply(socket, json!({"content":"Include case C"}));
     let (socket, lead) = request(&server);
     assert!(lead["tools"].is_array());
@@ -102,11 +102,11 @@ fn managed_team_omits_failed_and_tool_calling_advisors() {
     let (server, config) = fixture(true, true);
     let (rx, _, dir) = launch(config);
     let (socket, first) = request(&server);
-    assert!(first.to_string().contains("Practicality"));
+    assert!(first.to_string().contains("You are Practicality,"));
     reply(socket, json!({"content":"discard this", "tool_calls":[{"type":"function","id":"bad",
         "function":{"name":"write_file","arguments":"{}"}}]}));
     let (mut socket, second) = request(&server);
-    assert!(second.to_string().contains("Strategist"));
+    assert!(second.to_string().contains("You are Strategist,"));
     write!(socket, "HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
     let (socket, critic) = request(&server);
     assert!(!critic.to_string().contains("discard this"));
@@ -119,6 +119,53 @@ fn managed_team_omits_failed_and_tool_calling_advisors() {
     assert!(!events.iter().any(|e| matches!(e, Event::ToolStarted { .. } | Event::Approval { .. })));
     assert_eq!(events.iter().filter(|e| matches!(e, Event::SubagentFinished { success: false, .. })).count(), 2);
     assert!(matches!(events.last(), Some(Event::Done(Ok(_)))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn bounded_reports_retain_directed_questions() {
+    let report = format!("{}\n@Critic: Is this safe?", "evidence ".repeat(100));
+    assert!(brief(&[("Strategist", report)], 192).contains("@Critic: Is this safe?"));
+    assert!(addressed("Mention @Critic: in passing").is_none());
+    assert!(addressed("@SomeoneElse: Please reply").is_none());
+}
+
+#[test]
+fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
+    let (server, mut config) = fixture(true, true);
+    config.max_rounds = 4;
+    let (rx, _, dir) = launch(config);
+    let advisor = |name: &str, expected: &str, answer: &str| {
+        let (socket, body) = request(&server);
+        assert!(body.get("tools").is_none());
+        assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {name},")));
+        assert!(body["messages"][1]["content"].as_str().unwrap().contains(expected), "missing {expected}");
+        assert!(!body.to_string().contains("hidden draft"));
+        reply(socket, json!({"content":answer,"reasoning_content":"hidden draft"}));
+    };
+    let lead = |expected: &str, name: &str, args: Value| {
+        let (socket, body) = request(&server);
+        assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "consult_team"));
+        assert!(body["messages"].to_string().contains(expected), "missing {expected}");
+        reply(socket, json!({"tool_calls":[{"type":"function","id":name,
+            "function":{"name":name,"arguments":args.to_string()}}]}));
+    };
+    advisor("Practicality", "parser", "Start with samples");
+    advisor("Strategist", "parser", "Plan A");
+    advisor("Critic", "Plan A", "Check edge cases\n@Strategist: Which first?");
+    advisor("Strategist", "Which first?", "Begin with empty input");
+    lead("Begin with empty input", "list_files", json!({"path":"."}));
+    advisor("Practicality", "list_files", "Check the fixture\n@Critic: Is coverage sufficient?");
+    advisor("Critic", "Is coverage sufficient?", "Missing unicode\n@Strategist: Which cases?");
+    advisor("Strategist", "Missing unicode", "Try emoji\n@Practicality: Loop back?");
+    lead("Try emoji", "consult_team", json!({"member":"Strategist","question":"What about null?"}));
+    advisor("Strategist", "What about null?", "Reject null");
+    lead("Reject null", "read_file", json!({"path":"missing.rs"}));
+    advisor("Critic", "missing.rs", "Check the directory");
+    let (socket, body) = request(&server);
+    assert!(body["messages"].to_string().contains("Check the directory"));
+    reply(socket, json!({"content":"Combined"}));
+    assert!(matches!(rx.iter().last(), Some(Event::Done(Ok(answer))) if answer == "Combined"));
     fs::remove_dir(dir).unwrap();
 }
 
@@ -168,9 +215,10 @@ fn local_team_smoke() {
         context_capacity: model.context, reasoning: false, team_mode: true, ..Default::default()
     });
     let mut completed = 0;
+    let mut started = Vec::new();
     let result = loop {
         match rx.recv_timeout(Duration::from_secs(180)).unwrap() {
-            Event::SubagentStarted { title, .. } => println!("{title}"),
+            Event::SubagentStarted { title, .. } => { println!("{title}"); started.push(title); }
             Event::SubagentFinished { success, detail, elapsed, .. } => {
                 println!("{elapsed:?} {detail}");
                 completed += usize::from(success);
@@ -182,5 +230,6 @@ fn local_team_smoke() {
     };
     fs::remove_dir(dir).unwrap();
     println!("{}", result.unwrap());
-    assert_eq!(completed, 3);
+    assert!(started.starts_with(&["Practicality".into(), "Strategist".into(), "Critic".into()]));
+    assert_eq!(completed, started.len());
 }

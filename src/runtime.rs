@@ -179,6 +179,16 @@ pub fn load_preferences() -> Result<Preferences, String> {
     }
 }
 
+// A permission decision must not persist unrelated edits in the settings panel.
+pub fn remember_screenshots(root: &Path) -> Result<(), String> {
+    let mut saved = load_preferences()?;
+    if !saved.agent.screenshot_workspaces.iter().any(|p| p == root) {
+        saved.agent.screenshot_workspaces.push(root.to_owned());
+        save_preferences(&saved.agent, &saved.runtime, saved.chat)?;
+    }
+    Ok(())
+}
+
 pub fn save_preferences(agent: &Config, runtime: &Settings, chat: ChatSettings) -> Result<(), String> {
     let path = preferences_path();
     fs::create_dir_all(path.parent().ok_or("Invalid settings path")?).map_err(|e| e.to_string())?;
