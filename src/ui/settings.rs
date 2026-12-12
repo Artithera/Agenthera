@@ -7,7 +7,7 @@ use egui::{pos2, vec2, Rect, Ui, UiBuilder};
 const PAGES: [(&str, &str, &str); 8] = [
     ("Models", "Choose a provider and manage your model library.", "gguf vision projector server endpoint api key llama executable scan"),
     ("Inference", "Tune hardware, context and sampling.", "temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens"),
-    ("Agent", "Set team mode, tool limits and permissions.", "team practicality strategist critic instructions approval auto review command isolation sandbox trust timeout parallel rounds batch screenshot preview revoke"),
+    ("Agent", "Set team mode, tool limits and permissions.", "team practicality strategist critic system prompts instructions approval auto review command isolation sandbox trust timeout parallel rounds batch screenshot preview revoke"),
     ("Workspace", "Choose a project folder and manage persistent memory.", "directory files refresh objectives"),
     ("Runtime logs", "Inspect output from the local model server.", "diagnostics errors console filter"),
     ("Profile", "Manage your local profile picture.", "avatar image import"),
@@ -770,6 +770,29 @@ impl Agenthera {
                         team_roster(ui, self.chat_settings.avatars);
                         muted(ui, "Practicality finds a workable solution. Strategist weighs alternatives. Critic reviews both proposals. Agenthera combines their advice and handles all tools.");
                         muted(ui, "Members also review new tool results and answer questions from Agenthera or each other. Each contribution uses another model request. External servers receive the first two together.");
+                    });
+                    group(ui, "Team system prompts", |ui| {
+                        muted(ui, "Edit each member’s instructions for future tasks. Shared instructions below still apply. Keep the @Name: question format for peer replies. Select Save settings to keep changes after restart.");
+                        for role in agent::team::MEMBERS {
+                            egui::CollapsingHeader::new(role.name).id_salt(("team_prompt", role.name)).show(ui, |ui| {
+                                let prompts = &mut self.config.team_prompts;
+                                let mut default = String::new();
+                                let prompt = prompts.get_mut(role.name).unwrap_or_else(|| {
+                                    default = role.default_prompt();
+                                    &mut default
+                                });
+                                let changed = ui.add(egui::TextEdit::multiline(prompt)
+                                    .id_salt(("team_prompt_text", role.name))
+                                    .desired_rows(8).desired_width(f32::INFINITY)).changed();
+                                if prompt.trim().is_empty() { muted(ui, "An empty prompt uses the default instructions."); }
+                                if changed && !prompts.contains_key(role.name) {
+                                    prompts.insert(role.name.into(), default);
+                                }
+                                if ui.add_enabled(prompts.contains_key(role.name), egui::Button::new("Reset to default")).clicked() {
+                                    prompts.remove(role.name);
+                                }
+                            });
+                        }
                     });
                     group(ui, "Tool execution", |ui| {
                         ui.horizontal_wrapped(|ui| {

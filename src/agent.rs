@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod team;
+pub(crate) mod team;
 
 #[cfg(target_os = "linux")]
 const OUTPUT_LIMIT: usize = 32_768;
@@ -42,6 +42,8 @@ pub struct Config {
     pub max_parallel_tools: usize,
     pub batch_tool_calls: bool,
     pub team_mode: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub team_prompts: std::collections::BTreeMap<String, String>,
     pub timeout_secs: u64,
     pub command_timeout_secs: u64,
     pub sandbox_workspace_writes: bool,
@@ -67,6 +69,7 @@ impl Default for Config {
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05, seed: None,
             max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
             screenshot_workspaces: Vec::new(),
+            team_prompts: Default::default(),
             vision: false, reasoning: true, team_mode: false, instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }

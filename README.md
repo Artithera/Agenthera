@@ -59,7 +59,9 @@ Browser previews run outside the command sandbox. Choose **Approve once** for a 
 
 ## Team mode
 
-Select **Team** beside the model picker before sending a message. **Practicality** proposes a workable solution and **Strategist** weighs alternatives. **Critic** reviews their proposals for risks and missing checks. Expand each card to see the recommendation. Agenthera combines the advice into one response and handles all tools under your existing approval settings.
+Select **Team** beside the model picker before sending a message. **Practicality** proposes a workable solution and **Strategist** weighs alternatives. **Critic** reviews their proposals for risks and missing checks. Each member replies in a separate chat message with their name and avatar. Mentions such as `@Critic` appear in blue. Agenthera combines the advice into one response and handles all tools under your existing approval settings.
+
+Open **Settings → Agent → Team system prompts** and expand a member’s name to edit their prompt. **Reset to default** restores that member’s instructions. A blank prompt also uses the default. Shared project instructions still apply. Select **Save settings** to keep edits after restarting.
 
 Team mode is off by default. The toggle applies to future chat messages across conversations. To keep it after restarting, use **Settings → Agent → Use team mode for chat** and select **Save settings**.
 

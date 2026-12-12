@@ -60,6 +60,34 @@ fn reply(mut socket: TcpStream, message: Value) {
 }
 
 #[test]
+fn custom_system_prompts_round_trip_and_reach_only_the_selected_member() {
+    let (server, mut config) = fixture(true, true);
+    config.instructions = "Follow project conventions.".into();
+    for role in MEMBERS {
+        config.team_prompts.insert(role.name.into(), format!("Custom instructions for {}", role.name));
+    }
+    let mut restored: Config = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+    restored.team_prompts.remove(CRITIC.name);
+    assert!(CRITIC.system_prompt(&restored).starts_with(&CRITIC.default_prompt()));
+    restored.team_prompts.insert(CRITIC.name.into(), "  ".into());
+    assert!(CRITIC.system_prompt(&restored).starts_with(&CRITIC.default_prompt()));
+    let (rx, _, dir) = launch(config);
+    for role in MEMBERS {
+        let (socket, body) = request(&server);
+        assert_eq!(body["messages"][0]["content"], format!("Custom instructions for {}\n\nAdditional project instructions:\nFollow project conventions.", role.name));
+        assert!(body.get("tools").is_none());
+        reply(socket, json!({"content":"Advice"}));
+    }
+    let (socket, body) = request(&server);
+    assert!(!body.to_string().contains("Custom instructions"));
+    reply(socket, json!({"content":"Done"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert!(matches!(events.last(), Some(Event::Done(Ok(_)))));
+    assert!(!events.iter().any(|e| matches!(e, Event::SubagentStarted {detail, ..} if detail.contains("Custom instructions"))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn external_proposals_overlap_and_only_answers_reach_the_lead() {
     let (server, config) = fixture(false, true);
     let (rx, _, dir) = launch(config);

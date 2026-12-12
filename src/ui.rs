@@ -22,7 +22,6 @@ const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 300.0;
 const READ_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const CLI_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const REASONING_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
-const ADVISOR_MIN_SCROLL_HEIGHT: f32 = 300.0;
 const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
 const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
@@ -1253,6 +1252,11 @@ impl Agenthera {
                     ui.style_mut().text_styles.insert(egui::TextStyle::Body, FontId::proportional(f32::from(chat.text_size)));
                     let width = ui.available_width();
                     for (i, message) in self.sessions[self.selected].messages.iter_mut().enumerate() {
+                        let advisor = message.subagent.as_ref().filter(|agent| agent.advisor);
+                        if advisor.is_some_and(|a| a.result.as_ref().is_some_and(|r| r.success) && a.response.trim().eq_ignore_ascii_case("PASS")) {
+                            continue;
+                        }
+                        let is_advisor = advisor.is_some();
                         let expanded = message.expanded;
                         ui.add_space(f32::from(chat.spacing));
                         ui.push_id(i, |ui| {
@@ -1272,7 +1276,7 @@ impl Agenthera {
                                     });
                                     if chat.avatars { self.profile.show(ui, avatar); }
                                 });
-                            } else if matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
+                            } else if !is_advisor && matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
                                 let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
                                 let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || tool.title.starts_with("Screenshot "));
@@ -1286,34 +1290,25 @@ impl Agenthera {
                                                 Some(result) if result.success => ("Completed", GREEN, result.elapsed),
                                                 Some(result) => ("Interrupted / error", RED, result.elapsed),
                                             };
-                                            let prefix = if agent.advisor { "" } else { "Subagent: " };
-                                            let portrait = (agent.advisor && chat.avatars).then_some(agent.title.as_str());
                                             activity_header(ui, &mut message.expanded,
-                                                &format!("{prefix}{}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref(), portrait);
+                                                &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref());
                                             if message.expanded {
-                                                activity_body_sized(ui, None, agent.advisor, |ui| {
-                                                if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, if agent.advisor { "Preparing recommendation" } else { "Assessing command" }); }); }
+                                                activity_body_sized(ui, None, |ui| {
+                                                if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
                                                 muted(ui, "Assigned task");
                                                 plain_output(ui, "subagent_task", &message.text);
                                                 if !agent.reasoning.is_empty() {
                                                     muted(ui, "Reasoning");
                                                     activity_text(ui, &mut self.markdown, &agent.reasoning);
                                                 }
-                                                if agent.advisor && !agent.response.is_empty() {
-                                                    if agent.response.trim().eq_ignore_ascii_case("PASS") {
-                                                        muted(ui, "No new recommendation");
-                                                    } else {
-                                                        muted(ui, "Recommendation");
-                                                        activity_text(ui, &mut self.markdown, &agent.response);
-                                                    }
-                                                } else if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
+                                                if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
                                                     muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Raw model output" });
                                                     highlighted_output(ui, "subagent_response", &agent.response, Some("json"));
                                                 }
                                                 if let Some(result) = &agent.result {
                                                     if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
                                                     if !result.detail.is_empty() {
-                                                        muted(ui, if agent.advisor { "Team status" } else { "Review result" });
+                                                        muted(ui, "Review result");
                                                         plain_output(ui, "subagent_result", &result.detail);
                                                     }
                                                 }
@@ -1350,7 +1345,7 @@ impl Agenthera {
                                             } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
                                             } else { tool.title.clone() };
-                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref(), None);
+                                            activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref());
                                             if message.expanded {
                                                 // Reserve the image in the outer chat layout. Never put it in
                                                 // the nested activity scroll area that follows streamed text.
@@ -1361,7 +1356,7 @@ impl Agenthera {
                                                     else if tool.name == "read_file" || tool.title.starts_with("Read ") { Some(READ_ACTIVITY_MAX_HEIGHT) }
                                                     else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
                                                     else { None };
-                                                activity_body_sized(ui, height, false, |ui| {
+                                                activity_body_sized(ui, height, |ui| {
                                                     if let Some(review) = &tool.review {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
@@ -1415,7 +1410,7 @@ impl Agenthera {
                                                 });
                                             } else { tool.screenshot = None; }
                                         } else {
-                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, None, message.meter.label(false).as_deref(), None);
+                                            activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, None, message.meter.label(false).as_deref());
                                             if message.expanded {
                                                 egui::ScrollArea::vertical().id_salt("activity_body")
                                                     .max_height(REASONING_ACTIVITY_MAX_HEIGHT)
@@ -1427,24 +1422,7 @@ impl Agenthera {
                                     });
                                 });
                             } else {
-                                let spacing = ui.spacing().item_spacing.x;
-                                let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
-                                let assistant = matches!(message.role.as_str(), "assistant" | "progress");
-                                let label = if assistant { "Agenthera" } else { "Task error" };
-                                let bubble = message_bubble_width(ui, &message.text, max_bubble)
-                                    .max(message_bubble_width(ui, label, max_bubble).max(112.0).min(max_bubble));
-                                ui.horizontal_top(|ui| {
-                                    if chat.avatars { crate::profile::bot(ui, avatar); }
-                                    ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                                        ui.set_width(bubble);
-                                        ui.set_max_width(bubble);
-                                        card().inner_margin(10).show(ui, |ui| {
-                                            ui.set_max_width((bubble - 22.0).max(1.0));
-                                            ui.label(RichText::new(label).strong().color(if assistant { PURPLE } else { RED }));
-                                            render_message(ui, &mut self.markdown, &message.text);
-                                        });
-                                    });
-                                });
+                                reply_bubble(ui, &mut self.markdown, message, width, avatar);
                             }
                         });
                         expansion_changed |= message.expanded != expanded;
@@ -1546,7 +1524,8 @@ fn team_roster(ui: &mut egui::Ui, avatars: bool) {
     let layout = Layout::left_to_right(Align::Center);
     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 22.0), layout.with_main_wrap(true), |ui| {
         muted(ui, "Team");
-        for name in ["Practicality", "Strategist", "Critic"] {
+        for role in agent::team::MEMBERS {
+            let name = role.name;
             let label = ui.painter().layout_no_wrap(name.into(), FontId::proportional(12.0), MUTED);
             // Wrap the portrait and its name as a single unit.
             ui.allocate_ui_with_layout(Vec2::new(26.0 + label.size().x, 22.0), layout, |ui| {
@@ -1558,19 +1537,17 @@ fn team_roster(ui: &mut egui::Ui, avatars: bool) {
     });
 }
 
-fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32, lines: Option<usize>, metrics: Option<&str>, portrait: Option<&str>) {
+fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: Color32, lines: Option<usize>, metrics: Option<&str>) {
     let symbol = if *expanded { "-" } else { "+" };
     let mut toggle = false;
-    let compact = portrait.is_some() && ui.available_width() < 410.0;
     ui.horizontal(|ui| {
         toggle |= ui.small_button(symbol).clicked();
-        if let Some(name) = portrait { crate::profile::advisor(ui, name, 28.0); }
         if let Some(lines) = lines {
             ui.label(RichText::new(format!("{lines} ln")).monospace().size(11.0).color(MUTED))
                 .on_hover_text("Logical source lines currently shown (not wrapped display rows).");
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(metrics) = metrics.filter(|_| !compact) {
+            if let Some(metrics) = metrics {
                 ui.label(RichText::new(metrics).monospace().size(11.0).color(MUTED))
                     .on_hover_text("Generated output token count and average streaming speed. ~ means estimated from UTF-8 bytes; text indicates tool output rather than model inference.");
             }
@@ -1579,9 +1556,6 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
             });
         });
     });
-    if let Some(metrics) = metrics.filter(|_| compact) {
-        ui.label(RichText::new(metrics).monospace().size(11.0).color(MUTED));
-    }
     if toggle { *expanded = !*expanded; }
     if *expanded { ui.separator(); }
 }
@@ -1620,16 +1594,15 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
     }
 }
 
-fn activity_body_sized(ui: &mut egui::Ui, source_height: Option<f32>, advisor: bool, body: impl FnOnce(&mut egui::Ui)) {
+fn activity_body_sized(ui: &mut egui::Ui, source_height: Option<f32>, body: impl FnOnce(&mut egui::Ui)) {
     let viewport = ui.ctx().content_rect().height();
     let default_height = (viewport * 1.10).clamp(480.0, ACTIVITY_MAX_HEIGHT);
-    let height = if advisor { default_height * 1.15 } else { source_height.unwrap_or(default_height) };
+    let height = source_height.unwrap_or(default_height);
     let mut scroll = egui::ScrollArea::vertical().id_salt("activity_body").max_height(height)
         .auto_shrink([false, true]).stick_to_bottom(true);
     // A maximum alone cannot expand a nested scroll area beyond available space.
     // Keep several lines visible near the bottom of chat, while short replies still shrink.
-    if advisor { scroll = scroll.min_scrolled_height(ADVISOR_MIN_SCROLL_HEIGHT); }
-    else if source_height.is_some() { scroll = scroll.min_scrolled_height(height); }
+    if source_height.is_some() { scroll = scroll.min_scrolled_height(height); }
     scroll.show(ui, body);
 }
 
@@ -1858,6 +1831,87 @@ fn render_edit_preview(ui: &mut egui::Ui, preview: &EditPreview, patch: bool) {
             }
         });
     }
+}
+
+const MENTION_BLUE: Color32 = Color32::from_rgb(91, 175, 255);
+const MENTION_TARGET: &str = "#agenthera-team-mention";
+
+// Use an internal CommonMark link hook to style mentions without opening URLs
+// or changing the original text used for routing, persistence and export.
+fn mention_markdown(text: &str) -> std::borrow::Cow<'_, str> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    if !text.contains('@') { return text.into(); }
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut skip = 0;
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for (event, span) in Parser::new(text).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => skip += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => skip -= 1,
+            Event::Text(_) if skip == 0 => {
+                for (offset, _) in text[span.clone()].match_indices('@') {
+                    let start = span.start + offset;
+                    if text[..start].ends_with(word) || text[..start].ends_with(['/', '@', '\\']) { continue; }
+                    let rest = &text[start + 1..span.end];
+                    let Some(role) = agent::team::MEMBERS.iter().find(|r| {
+                        rest.get(..r.name.len()).is_some_and(|s| s.eq_ignore_ascii_case(r.name))
+                    }) else { continue };
+                    let end = start + 1 + role.name.len();
+                    if text[end..].starts_with(word) || text[end..].strip_prefix('.').is_some_and(|s| s.starts_with(word)) { continue; }
+                    output.push_str(&text[copied..start]);
+                    output.push_str(&format!("[{}]({MENTION_TARGET})", &text[start..end]));
+                    copied = end;
+                }
+            }
+            _ => {}
+        }
+    }
+    if copied == 0 { return text.into(); }
+    output.push_str(&text[copied..]);
+    output.into()
+}
+
+fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Message, width: f32, avatar: f32) {
+    let advisor = message.subagent.as_ref().filter(|agent| agent.advisor);
+    let (label, text, color) = match advisor {
+        Some(agent) => (agent.title.as_str(), agent.response.as_str(), PURPLE),
+        None if message.role == "error" => ("Task error", message.text.as_str(), RED),
+        None => ("Agenthera", message.text.as_str(), PURPLE),
+    };
+    let maximum = (width * 0.76).min((width - avatar - ui.spacing().item_spacing.x).max(1.0));
+    let bubble = message_bubble_width(ui, text, maximum)
+        .max(message_bubble_width(ui, label, maximum).max(112.0).min(maximum));
+    ui.horizontal_top(|ui| {
+        if avatar > 0.0 {
+            if advisor.is_some() { crate::profile::advisor(ui, label, avatar); }
+            else { crate::profile::bot(ui, avatar); }
+        }
+        ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.set_width(bubble);
+            ui.set_max_width(bubble);
+            card().inner_margin(10).show(ui, |ui| {
+                ui.set_max_width((bubble - 22.0).max(1.0));
+                ui.label(RichText::new(label).strong().color(color));
+                if advisor.is_some() && text.contains('@') {
+                    cache.add_link_hook(MENTION_TARGET);
+                    ui.visuals_mut().hyperlink_color = MENTION_BLUE;
+                    ui.visuals_mut().override_text_color = None;
+                    ui.visuals_mut().widgets.noninteractive.fg_stroke.color = TEXT;
+                    render_message(ui, cache, &mention_markdown(text));
+                } else if !text.is_empty() {
+                    render_message(ui, cache, text);
+                }
+                if let Some(agent) = advisor {
+                    match &agent.result {
+                        None if text.is_empty() => { ui.spinner(); }
+                        Some(result) if !result.success => { ui.colored_label(RED, &result.detail); }
+                        _ => {}
+                    }
+                }
+            });
+        });
+    });
 }
 
 fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
@@ -2349,6 +2403,35 @@ mod activity_tests {
     use super::*;
 
     #[test]
+    fn team_mentions_highlight_only_known_names_in_prose() {
+        let text = "Hi **@Critic**, ask @strategist.\n@Practicality: Ready?";
+        let rendered = mention_markdown(text);
+        assert_eq!(rendered.matches(MENTION_TARGET).count(), 3);
+        let literal = "user@Critic.org @Critics @Nobody @Critic_2 [@Critic](https://example.org) ";
+        assert_eq!(mention_markdown(literal), literal);
+        let code = "\u{60}@Critic\u{60}\n\n    @Strategist: sample";
+        assert_eq!(mention_markdown(code), code);
+    }
+
+    #[test]
+    fn rendered_advisor_mention_is_blue() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.visuals.override_text_color = Some(TEXT));
+        let mut cache = CommonMarkCache::default();
+        let mut chat = session();
+        chat.start_subagent(1, "Strategist".into(), "Assignment".into(), true);
+        chat.subagent_delta(1, false, "@Critic: Ready?", Instant::now());
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            reply_bubble(ui, &mut cache, &chat.messages[0], 520.0, 32.0);
+        });
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        assert!(primitives.iter().any(|shape| match &shape.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == MENTION_BLUE),
+            _ => false,
+        }));
+    }
+
+    #[test]
     fn screenshot_grants_only_match_typed_requests_in_the_same_workspace() {
         let (reply, _) = mpsc::channel();
         let root = std::env::current_dir().unwrap();
@@ -2369,30 +2452,39 @@ mod activity_tests {
     }
 
     #[test]
-    fn advisor_cards_show_more_text_in_limited_space_and_shrink_for_short_replies() {
-        let height = |advisor, content_height| {
-            let mut measured = 0.0;
-            egui::__run_test_ui(|ui| {
-                ui.set_height(160.0);
-                let top = ui.next_widget_position().y;
-                activity_body_sized(ui, None, advisor, |ui| { ui.add_space(content_height); });
-                measured = ui.next_widget_position().y - top;
-            });
-            measured
-        };
-        assert!(height(true, 800.0) > height(false, 800.0));
-        assert!(height(true, 40.0) < 160.0);
+    fn saved_advisor_replies_render_in_full_without_activity_controls() {
+        let mut chat = session();
+        chat.start_subagent(1, "Critic".into(), "Internal assignment".into(), true);
+        chat.subagent_delta(1, true, "Private reasoning", Instant::now());
+        chat.subagent_delta(1, false, &format!("{}Last line", "Reply text\n\n".repeat(30)), Instant::now());
+        chat.messages[0].expanded = false;
+        let restored: Session = serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = CommonMarkCache::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            reply_bubble(ui, &mut cache, &restored.messages[0], 600.0, 32.0);
+            assert!(ui.min_rect().height() > 300.0);
+        });
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.contains(&"Critic") && labels.contains(&"Last line"));
+        assert!(!labels.iter().any(|s| matches!(*s, "+" | "-" | "Internal assignment" | "Private reasoning")));
     }
 
     #[test]
-    fn team_avatars_are_distinct_and_visible_on_collapsed_cards() {
+    fn team_avatars_are_distinct_and_match_their_chat_messages() {
         let render = |avatars: bool, width: f32| {
             let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(width);
                 team_roster(ui, avatars);
-                for name in ["Practicality", "Strategist", "Critic"] {
-                    let mut expanded = false;
-                    activity_header(ui, &mut expanded, name, GREEN, None, Some("30 tokens"), avatars.then_some(name));
+                let mut chat = session();
+                let mut cache = CommonMarkCache::default();
+                for (i, name) in ["Practicality", "Strategist", "Critic"].into_iter().enumerate() {
+                    chat.start_subagent(i as u64, name.into(), "Assignment".into(), true);
+                    chat.subagent_delta(i as u64, false, "Hello", Instant::now());
+                    reply_bubble(ui, &mut cache, &chat.messages[i], width, if avatars { 32.0 } else { 0.0 });
                 }
             });
             output.shapes.into_iter().filter_map(|shape| match shape.shape {
