@@ -155,7 +155,7 @@ fn tools() -> Vec<Value> {
         tool("run_command", "Isolated command. Use a real executable and supported arguments. purpose: inspect, change source, test assertions, smoke behavior, or verify both. For HTML rendering use screenshot, not CLI commands or invented Node flags.",
             json!({"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}),
             &["program","args","purpose"]),
-        tool("screenshot", "Render an existing HTML input file, e.g. index.html. path is the source HTML, NEVER a PNG output filename. Omit path to render workspace index.html. The tool creates and attaches its screenshot automatically. Required after website edits. Optional expect_text checks normalized body text across the whole document. Crop in viewport pixels.",
+        tool("screenshot", "Render an existing HTML input file, e.g. index.html. path is the source HTML, NEVER a PNG output filename. Omit path to render workspace index.html. The tool creates and attaches its screenshot automatically. Required after website edits. Automatically checks local stylesheet delimiters and reports source lines. For visual inspection omit expect_text; only use it for a known literal body text requirement. Crop in viewport pixels.",
             screenshot::schema(), &[]),
     ]
 }
@@ -275,7 +275,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot with path set to the existing HTML source (usually index.html), or omit path for workspace index.html. Never supply an image filename such as screenshot1.png or an output path; screenshot automatically attaches the image. On a path error use an actual HTML file from the inventory rather than retrying variations of the same nonexistent file. A CLI command cannot substitute for browser rendering. Include expect_text for a meaningful rendered body text assertion when applicable. A document title in the head is not body text; choose actual visible text from the page. A missing expected text assertion is not a screenshot capture failure; it checks the entire document, including below the fold. Do not retry by scrolling unless evidence suggests content loads on scroll. Inspect the expected literal and actual source or captured pixels instead. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only with pixels.",
+        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After changes run real tests and smoke checks. Use verify only for both. After website edits call screenshot with path set to the existing HTML source (usually index.html), or omit path for workspace index.html. Never supply an image filename such as screenshot1.png or an output path; screenshot automatically attaches the image. On a path error use an actual HTML file from the inventory rather than retrying variations of the same nonexistent file. A CLI command cannot substitute for browser rendering. For general visual inspection or CSS repair omit expect_text; screenshot automatically checks local assets and structural CSS delimiters, and reports exact source locations for errors. Only use expect_text for a specific text requirement verified against the actual source, never invent or combine text. A document title in the head is not body text. Treat delimiter checks as structural only, not full syntax, functionality or design validation. Inspect captured pixels if vision is available and run additional tests appropriate to the user request. A missing expected text assertion is not a screenshot capture failure; it checks the entire document, including below the fold. Do not retry by scrolling unless evidence suggests content loads on scroll. Inspect the expected literal and actual source or captured pixels instead. Never invent executable arguments (node --check-html is invalid). Empty output and exit zero alone do not prove rendering or assertions. Claim visual inspection only with pixels.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -699,6 +699,10 @@ impl Verification {
             self.rendered = self.smoked && result.image.is_some();
             if args["expect_text"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                 self.tested = result.success;
+            } else if self.web_changed && self.rendered && output.contains("Local CSS delimiter checks passed (") {
+                // Automatic structural checks are baseline evidence for CSS work;
+                // do not force a model to fabricate a text assertion.
+                self.tested = true;
             }
         }
     }
@@ -1612,6 +1616,22 @@ mod tests {
         let preview = screenshot::Preview::test_image();
         assert_eq!(record("screenshot", json!({"expect_text":"OK"}), true, Some(preview)), None);
         assert!(record("apply_anchored", json!({"path":"styles.css"}), true, None).unwrap().contains("screenshot"));
+    }
+
+    #[test]
+    fn website_screenshot_structural_check_does_not_require_invented_text() {
+        let mut state = Verification { changed: true, web_changed: true, ..Default::default() };
+        let job = ToolJob { id: String::new(), name: "screenshot".into(), args: Ok(json!({"path":"index.html"})), activity_id: 1 };
+        state.record(Path::new("."), &job, &JobResult {
+            message: json!({"content":"Render smoke check passed. Local CSS delimiter checks passed (1 stylesheet(s); structural check only)."}),
+            success: true, image: Some(screenshot::Preview::test_image()),
+        });
+        assert_eq!(state.missing(), None);
+        state.record(Path::new("."), &job, &JobResult {
+            message: json!({"content":"Error: Screenshot captured; local CSS structural check failed: line 20: unclosed block."}),
+            success: false, image: Some(screenshot::Preview::test_image()),
+        });
+        assert!(state.missing().unwrap().contains("screenshot"));
     }
 
     #[test]
