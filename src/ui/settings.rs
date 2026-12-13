@@ -905,11 +905,11 @@ impl Agenthera {
                             ui.selectable_value(&mut team.opening, Opening::OnDemand, "On demand");
                         });
                         muted(ui, match team.opening {
-                            Opening::Full => "Practicality and Strategist propose solutions. Critic checks both. A tagged advisor responds next, before the normal sequence resumes.",
+                            Opening::Full => "Strategist opens with the plan and may consult a specialist. Practicality checks feasibility; Critic reviews risks. A directed answer can replace that specialist’s opening contribution.",
                             Opening::Critic => "One independent risk review before Agenthera starts. Skip opening proposals and peer replies.",
                             Opening::OnDemand => "Agenthera starts immediately and consults members only when it asks a specific question.",
                         });
-                        ui.checkbox(&mut team.reasoning, "Enable advisor reasoning (stream live)");
+                        muted(ui, "Advisors use direct responses without a separate reasoning stream. Lead reasoning is unchanged.");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Tokens per advisor");
                             ui.add(egui::DragValue::new(&mut team.reply_tokens).range(0..=32768).speed(16));
@@ -925,10 +925,10 @@ impl Agenthera {
                                 ui.add(egui::DragValue::new(&mut team.failure_reviews).range(0..=4));
                             }
                         });
-                        muted(ui, "Each reply uses one model request. Mentions immediately prioritize the named advisor within the reply budget. Set peer replies to zero to skip followups. Only Agenthera can use tools.");
+                        muted(ui, "Only Strategist can mention another advisor, and only for consequential questions. The recipient speaks next within the reply budget. Set peer replies to zero to disable mentions. Only Agenthera can use tools.");
                     });
                     group(ui, "Team system prompts", |ui| {
-                        muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and should be reserved for important decisions or uncertainties. Reasoning and replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
+                        muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and should be reserved for important decisions or uncertainties. Replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
                         for role in agent::team::MEMBERS {
                             egui::CollapsingHeader::new(role.name).id_salt(("team_prompt", role.name)).show(ui, |ui| {
                                 let prompts = &mut self.config.team_prompts;

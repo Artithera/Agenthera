@@ -98,7 +98,8 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
     let (server, config) = fixture(true, true);
     let (rx, _, dir) = launch(config);
     let (mut socket, first) = request(&server);
-    assert_eq!(first["messages"][0]["content"], format!("{}{RESPONSE_CONTRACT}", PRACTICALITY.default_prompt()));
+    assert_eq!(first["messages"][0]["content"], format!("{}{RESPONSE_CONTRACT}", STRATEGIST.default_prompt()));
+    assert_eq!(first["chat_template_kwargs"]["enable_thinking"], false);
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
     let prefix = "Check café in C:\\project\\src\\main.rs\n```rust\nlet n = 1;\n```\n";
     for delta in [json!({"reasoning_content":"private"}), json!({"content":format!("{prefix}@Cri")})] {
@@ -106,11 +107,9 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
     }
     socket.flush().unwrap();
     // Withhold the rest of the response until the UI has received actual prose.
-    let mut received_reasoning = false;
     let (id, mut shown) = loop {
         if let Event::SubagentDelta { id, reasoning, text, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            if reasoning { assert_eq!(text, "private"); received_reasoning = true; continue; }
-            assert!(received_reasoning, "Reasoning must arrive before the final answer");
+            assert!(!reasoning, "Advisors must not publish reasoning");
             assert_eq!(text, prefix);
             break (id, text);
         }
@@ -120,14 +119,15 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
     }
     write!(socket, "data: [DONE]\n\n").unwrap();
     drop(socket);
-    for name in ["Critic", "Strategist", "Critic"] {
+    for name in ["Critic", "Practicality"] {
         let (socket, body) = request(&server);
         assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {name},")));
-        if name == "Critic" && body["messages"][1]["content"].as_str().unwrap().contains("Reply to Practicality: Is this ready?") {
+        if name == "Critic" && body["messages"][1]["content"].as_str().unwrap().contains("Reply to Strategist: Is this ready?") {
             reply(socket, json!({"content":"Check the parser against the fixture."}));
         } else { reply(socket, json!({"content":"PASS"})); }
     }
     let (socket, lead) = request(&server);
+    assert!(lead["chat_template_kwargs"].is_null(), "Lead reasoning must remain enabled");
     let expected = format!("{prefix}@Critic: Is this ready?");
     assert!(lead["messages"][1]["content"].as_str().unwrap().contains(&serde_json::to_string(&expected).unwrap()));
     reply(socket, json!({"content":"Done"}));
@@ -150,11 +150,13 @@ fn external_proposals_are_ordered_and_only_answers_reach_the_lead() {
     config.max_tokens = 1536;
     let (rx, _, dir) = launch(config);
     // External servers also serialize speakers so a directed reply can run next.
-    for _ in 0..2 {
+    for role in [&STRATEGIST, &PRACTICALITY] {
         let (socket, body) = request(&server);
+        assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {},", role.name)));
         assert!(body.get("tools").is_none());
         assert_eq!(body["seed"], 42);
         assert_eq!(body["max_tokens"], 1536);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         let system = body["messages"][0]["content"].as_str().unwrap();
         let note = if system.starts_with("You are Practicality,") { "Use fixture A" } else {
             assert!(system.starts_with("You are Strategist,"));
@@ -189,8 +191,6 @@ fn unlimited_advisors_share_streamed_partial_text_without_scheduling_cut_off_que
     config.max_tokens = -1;
     let capacity = u64::from(config.context_capacity);
     let (rx, _, dir) = launch(config);
-    let (socket, _) = request(&server);
-    reply(socket, json!({"content":"PASS"}));
     let (mut socket, strategist) = request(&server);
     assert!(strategist.to_string().contains("You are Strategist,"));
     let budget = strategist["max_tokens"].as_u64().unwrap();
@@ -202,7 +202,7 @@ fn unlimited_advisors_share_streamed_partial_text_without_scheduling_cut_off_que
         "usage":{"total_tokens":1238,"completion_tokens":512}})).unwrap();
     write!(socket, "data: [DONE]\n\n").unwrap();
     drop(socket);
-    for response in ["PASS", "Done"] {
+    for response in ["PASS", "PASS", "Done"] {
         let (socket, body) = request(&server);
         assert_eq!(body["tools"].is_array(), response == "Done");
         assert!(body["messages"][1]["content"].as_str().unwrap().contains("[Partial reply at token limit] Check valid inputs first."));
@@ -248,11 +248,11 @@ fn managed_team_omits_failed_and_tool_calling_advisors() {
     let (server, config) = fixture(true, true);
     let (rx, _, dir) = launch(config);
     let (socket, first) = request(&server);
-    assert!(first.to_string().contains("You are Practicality,"));
+    assert!(first.to_string().contains("You are Strategist,"));
     reply(socket, json!({"content":"discard this", "tool_calls":[{"type":"function","id":"bad",
         "function":{"name":"write_file","arguments":"{}"}}]}));
     let (mut socket, second) = request(&server);
-    assert!(second.to_string().contains("You are Strategist,"));
+    assert!(second.to_string().contains("You are Practicality,"));
     write!(socket, "HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
     let (socket, critic) = request(&server);
     assert!(!critic.to_string().contains("discard this"));
@@ -290,16 +290,14 @@ fn question_only_opening_routes_immediately_without_polluting_advice() {
     let (rx, _, dir) = launch(config);
     let (socket, first) = request(&server);
     assert!(first["messages"][0]["content"].as_str().unwrap().contains("Independently solve"));
-    reply(socket, json!({"content":"@Strategist: Which test?"}));
+    reply(socket, json!({"content":"@Practicality: Which test?"}));
     let (socket, peer) = request(&server);
-    assert!(peer["messages"][0]["content"].as_str().unwrap().starts_with("You are Strategist,"));
-    assert!(peer.to_string().contains("Reply to Practicality: Which test?"));
+    assert!(peer["messages"][0]["content"].as_str().unwrap().starts_with("You are Practicality,"));
+    assert!(peer.to_string().contains("Reply to Strategist: Which test?"));
     reply(socket, json!({"content":"Test malformed input against the parser contract."}));
-    let (socket, opening) = request(&server);
-    assert!(opening["messages"][0]["content"].as_str().unwrap().starts_with("You are Strategist,"));
-    reply(socket, json!({"content":"Use table-driven fixtures."}));
     let (socket, critic) = request(&server);
-    assert!(!critic.to_string().contains("@Strategist: Which test?"));
+    assert!(critic["messages"][0]["content"].as_str().unwrap().starts_with("You are Critic,"));
+    assert!(!critic.to_string().contains("@Practicality: Which test?"));
     reply(socket, json!({"content":"Include empty input."}));
     let (socket, lead) = request(&server);
     assert!(lead["tools"].is_array());
@@ -335,7 +333,9 @@ fn mentions_respect_remaining_turns_even_across_stream_chunks() {
     }
     output.push_str(&speaker.filter(&mut pending, "", output.chars().next_back(), true));
     assert_eq!(output, "Ask CriTic: why?\nStrategist: self\n@Practicality: Ready?");
-    let last = Speaker::new(&PRACTICALITY, &[], 0);
+    let last = Speaker::new(&PRACTICALITY, &[], 3);
+    assert!(Speaker::new(&CRITIC, &[], 3).peers.is_empty());
+    assert!(peer_request(&last, &Advice { text: "@Strategist: Check this".into(), partial: false }).is_none());
     assert!(last.peers.is_empty());
     assert_eq!(last.filter(&mut pending, "@Critic: Verify @Strategist", None, true), "Critic: Verify Strategist");
     assert_eq!(last.filter(&mut pending, "@critic.org", Some('x'), true), "@critic.org");
@@ -362,10 +362,9 @@ fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
         reply(socket, json!({"tool_calls":[{"type":"function","id":name,
             "function":{"name":name,"arguments":args.to_string()}}]}));
     };
-    advisor("Practicality", "parser", "Start with samples");
-    advisor("Strategist", "parser", "Plan A");
-    advisor("Critic", "Plan A", "Check edge cases\n@Strategist: Which first?");
-    advisor("Strategist", "Which first?", "Begin with empty input");
+    advisor("Strategist", "parser", "Plan A\n@Critic: Which first?");
+    advisor("Critic", "Which first?", "Begin with empty input\n@Strategist: Should we retry?");
+    advisor("Practicality", "Plan A", "Start with samples");
     lead("Begin with empty input", "list_files", json!({"path":"."}));
     // A successful directory listing goes directly back to the lead.
     lead("list_files", "consult_team", json!({"member":"Strategist","question":"What about null?"}));
@@ -380,7 +379,7 @@ fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
     assert!(body["messages"].to_string().contains("Check the directory"));
     reply(socket, json!({"content":"Combined"}));
     let events: Vec<_> = rx.iter().collect();
-    assert!(!events.iter().any(|e| matches!(e, Event::SubagentDelta {text, ..} if text.contains("@Practicality: No more turns"))));
+    assert!(!events.iter().any(|e| matches!(e, Event::SubagentDelta {text, ..} if text.contains("@Practicality: No more turns") || text.contains("@Strategist: Should we retry?"))));
     assert!(matches!(events.last(), Some(Event::Done(Ok(answer))) if answer == "Combined"));
     fs::remove_dir(dir).unwrap();
 }
@@ -422,11 +421,11 @@ fn on_demand_consultations_share_evidence_and_reuse_answers() {
     call(socket,"read_file",json!({"path":"missing.rs"}));
     let (socket, lead) = request(&server);
     assert!(lead["tools"].is_array());
-    let question = json!({"member":"Practicality","question":"How should we proceed?"});
+    let question = json!({"member":"Strategist","question":"How should we proceed?"});
     call(socket,"consult_team",question.clone());
     let (socket, first) = request(&server);
     assert!(first.to_string().contains("missing.rs"));
-    reply(socket,json!({"content":"Check paths.\n@Strategist: What first?"}));
+    reply(socket,json!({"content":"Check paths.\n@Practicality: What first?"}));
     let (socket, peer) = request(&server);
     assert!(peer.to_string().contains("What first?") && peer.to_string().contains("No peer turns remain"));
     assert!(peer.to_string().contains("How should we proceed?"));
@@ -602,7 +601,7 @@ fn local_team_smoke() {
     };
     fs::remove_dir(dir).unwrap();
     println!("{}", result.unwrap());
-    assert_eq!(started.first().map(String::as_str), Some("Practicality"));
+    assert_eq!(started.first().map(String::as_str), Some("Strategist"));
     assert!(MEMBERS.iter().all(|role| started.iter().any(|name| name == role.name)));
     assert!(completed > 0, "At least one advisor must provide useful advice.");
 }
