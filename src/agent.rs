@@ -168,7 +168,7 @@ fn tools() -> Vec<Value> {
             json!({"path":path,"language":language,"revision":{"type":"string","description":"Latest exact revision from read_file or patch result."},"start":{"type":"integer","minimum":1,"description":"Optional starting line for duplicate old_text; must match exactly."},"old_text":{"type":"string","description":"Exact existing complete source line(s), without line labels; empty only for an empty file."},"text":{"type":"string","description":"Complete replacement for old_text; empty deletes it."}}), &["path","language","revision","old_text","text"]),
         tool("write_file", "Create a new file and missing parents (512 KiB max). Existing files require apply_anchored. Emit path and language before content.",
             json!({"path":path,"language":language,"content":{"type":"string","description":"Complete new file contents."}}), &["path","language","content"]),
-        tool("run_command", if cfg!(windows) { "Run a native Windows command from the selected workspace. Every command requires approval; host tools and network are available. Raw argv; Bash: -c SCRIPT." } else { "Run a command in the offline workspace sandbox. Raw argv; Bash: -c SCRIPT." },
+        tool("run_command", if cfg!(windows) { "Run native Windows command; independent review before execution. Raw argv; Bash: -c SCRIPT." } else { "Run offline sandbox command after independent review. Raw argv." },
             json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"One raw string per argument; quote only inside shell scripts."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"allow_reextract":{"type":"boolean","description":"Top-level boolean for intentional fresh extraction only (purpose=change); never a CLI argument or guard bypass."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
         tool("web_search","Search public web for current information. Returns URLs and snippets; open sources.",json!({"query":{"type":"string"}}),&["query"]),
         tool("web_open","Read static public HTTPS page as text; retain page ID for web_find.",json!({"url":{"type":"string"}}),&["url"]),
@@ -321,7 +321,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         Inspect source before edits. Use one exact replacement per call, latest revision and known line shifts; reuse unchanged source. Refresh only affected ranges after patch rejection. Preserve unrelated work. \
         Use workspace-relative paths and raw argv. {} Executables resolve relative to cwd. ISO is not ZIP; read boot manifests and use existing ELF. \
         Discover tools before use. Prefer installed tools and compatible binary distributions before source builds. Use direct git clone with workspace-relative destination. Use web search and open sources for current documentation; cite source URLs. Read documentation and verify dependencies. Never invent paths, APIs or remotes, or assign a dependency as project origin. Reuse evidence; retry only when something changes. Report verified outcomes and blockers.",
-        std::env::consts::OS, std::env::consts::ARCH, display_path(&root), if cfg!(windows) { "Windows commands run natively with approval. Downloads and installations use run_command. AGENTHERA_TOOL_CACHE persists across projects." } else { "Commands run in the offline workspace sandbox." })})];
+        std::env::consts::OS, std::env::consts::ARCH, display_path(&root), if cfg!(windows) { "Windows commands run natively after independent review. AGENTHERA_TOOL_CACHE persists." } else { "Commands run in the offline workspace sandbox." })})];
     if !config.instructions.trim().is_empty() {
         messages[0]["content"] = json!(format!("{}\n\nAdditional instructions:\n{}", messages[0]["content"].as_str().unwrap_or(""), config.instructions));
     }
@@ -369,6 +369,18 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     }
     messages.extend(history);
     let mut definitions = tools();
+    // Preserve all tools at small contexts; omit redundant per-property prose.
+    if capacity <= 4096 {
+        for tool in &mut definitions {
+            if let Some(props)=tool["function"]["parameters"]["properties"].as_object_mut() {
+                for (key,value) in props {
+                    if matches!(key.as_str(),"language"|"start_line"|"end_line"|"binary"|"offset"|"id"|"query"|"extension"|"repository"|"tag"|"program"|"start"|"whole_file"|"anchors"|"content") {
+                        if let Some(p)=value.as_object_mut(){p.remove("description");}
+                    }
+                }
+            }
+        }
+    }
     if !config.web_browsing { definitions.retain(|t| !crate::web_browse::is_tool(t["function"]["name"].as_str().unwrap_or(""))); }
     if let Some(scope) = &config.semantic {
         definitions.retain(|t| match t["function"]["name"].as_str() {
@@ -931,7 +943,7 @@ impl TurnWork {
                         fs::symlink_metadata(p).is_err_and(|e| e.kind()==std::io::ErrorKind::NotFound)
                     })
                 });
-            let skip = if denied { Some(("Repeated denied action: user approval was denied earlier in this turn. Do not request the same operation again.".to_owned(), false)) }
+            let skip = if denied { Some(("Repeated denied action: review or user approval was denied earlier in this turn. Do not request the same operation again.".to_owned(), false)) }
                 else if missing {
                     Some(("Repeated missing path: this path still does not exist. Inspect its existing parent or use a verified path; do not repeat the lookup until a successful operation creates it.".to_owned(), false))
                 } else if job.name == "run_command" && Self::key(job).is_some_and(|key| self.invalid_commands.contains_key(&key)) {
@@ -969,7 +981,7 @@ impl TurnWork {
         for (job, result) in jobs.iter().zip(results) {
             let Some(key) = Self::key(job) else { continue };
             let output = result.message["content"].as_str().unwrap_or("");
-            if output == "Error: User denied approval." || output == "Error: Approval dismissed." {
+            if output == "Error: User denied approval." || output == "Error: Approval dismissed." || output.starts_with("Error: Independent reviewer denied command.") {
                 self.denied.insert(key.clone());
             }
             if output.starts_with("Reused unchanged source") || output.starts_with("Repeated denied action") || output.starts_with("Repeated invalid command") || output.starts_with("Repeated missing path") {
@@ -1543,6 +1555,47 @@ fn reviewed_approval(
     }
 }
 
+// Every executable command must pass through this gate, irrespective of team
+// mode or file auto-approval. Review cannot grant additional OS permissions.
+fn review_command(config:&Config,root:&Path,cwd:&Path,program:&str,args:&[String],objective:&str,
+    resolved:&Path,verified:bool,plan_detail:&str,tx:&mpsc::SyncSender<Event>,cancel:&AtomicBool,activity_id:u64,approval_gate:&Mutex<()>) -> Result<(),String>{
+    let _guard=approval_gate.lock().map_err(|_|"Approval gate poisoned.")?;
+    check_cancel(cancel)?;
+    let assessment=review::resolved_command(config.review,root,cwd,program,args,resolved,verified);
+    let local_detail=format!("Local risk: {}\nLocal finding: {}\nPolicy eligibility: {}\n{}",
+        assessment.risk.label(),assessment.reason,if assessment.auto_approved{"Eligible for reviewer acceptance"}else{"Manual approval required"},plan_detail);
+    let id=NEXT_SUBAGENT.fetch_add(1,Ordering::Relaxed);
+    let start=Instant::now();
+    let _=tx.send(Event::SubagentStarted{id,title:"CLI Auto Review".into(),advisor:false,
+        detail:format!("Review exact command before execution.\n{local_detail}")});
+    status(tx,format!("Independent reviewer assessing {program}"));
+    let _=tx.send(Event::ToolReview{id:activity_id,detail:format!("{local_detail}\nReview in progress...")});
+    let result=review_agent::spawn(config,root,program,args,objective,cwd,&assessment,plan_detail,cancel,id,tx.clone());
+    let (allowed,denied,detail,success,tokens,completion_tokens)=match result{
+        Ok(result)=>{
+            if let Some(n)=result.usage{let _=tx.send(Event::Tokens(n));}
+            status(tx,format!("Review inference: {}",result.metrics.label()));
+            let _=tx.send(Event::InferenceMetrics(result.metrics));
+            let verdict=result.verdict;
+            let allowed=verdict.permits(&assessment);
+            let denied=verdict.denies();
+            (allowed,denied,format!("Reviewer risk: {}\nRecommendation: {}\nReason: {}",verdict.risk.label(),
+                if denied{"Deny"}else if verdict.recommends_accept(){"Accept"}else{"Ask"},verdict.reason),true,result.usage,result.completion_tokens)
+        }
+        Err(e)=>(false,false,format!("Reviewer unavailable or inconclusive: {e}"),false,None,None),
+    };
+    let decision=if denied{"Denied"}else if allowed{"Auto approved"}else{"Manual approval required"};
+    let detail=format!("{detail}\nPolicy outcome: {decision}");
+    let _=tx.send(Event::SubagentFinished{id,detail:detail.clone(),success,elapsed:start.elapsed(),tokens,completion_tokens});
+    let review_detail=format!("{local_detail}\n{detail}");
+    let _=tx.send(Event::ToolReview{id:activity_id,detail:review_detail.clone()});
+    status(tx,format!("CLI review {program}: {decision}"));
+    check_cancel(cancel)?;
+    if denied{return Err("Independent reviewer denied command. Do not retry or bypass the denial; choose a different authorized approach.".into());}
+    if !allowed{approve(tx,cancel,format!("Run {program}"),review_detail)?;}
+    check_cancel(cancel)
+}
+
 fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &str, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, activity_id: u64, approval_gate: &Mutex<()>)
     -> Result<String, String>
 {
@@ -1819,11 +1872,8 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 #[cfg(windows)]
                 {
                     let plan = crate::sandbox::HostPlan::new(root, &cwd, program, &args)?;
-                    let detail = plan.description();
-                    let _ = tx.send(Event::ToolReview { id: activity_id, detail: detail.clone() });
-                    let guard = approval_gate.lock().map_err(|_| "Approval gate poisoned.")?;
-                    approve(tx, cancel, format!("Run on host: {program}"), detail)?;
-                    drop(guard);
+                    let resolved=PathBuf::from(plan.executable_path());
+                    review_command(config,root,&cwd,program,&args,objective,&resolved,true,&plan.description(),tx,cancel,activity_id,approval_gate)?;
                     check_cancel(cancel)?;
                     if existing(root, cwd_value)? != cwd || plan != crate::sandbox::HostPlan::new(root, &cwd, program, &args)? {
                         return Err("Host executable or working directory changed after approval.".into());
@@ -1842,69 +1892,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 return Err("Host backend is currently available only on Windows. Use sandbox.".into());
             }
             let plan = crate::sandbox::Plan::new(root, &cwd, program, &args, config.sandbox_workspace_writes)?;
-            if config.auto_approve_workspace {
-                // The user explicitly trusts this workspace, not the host.
-                // Plan creation, revalidation and OS isolation still fail closed.
-                let detail = format!("Auto approved: validated workspace command. {}", plan.description());
-                let _ = tx.send(Event::ToolReview { id: activity_id, detail: detail.clone() });
-                status(tx, detail);
-                check_cancel(cancel)?;
-                if existing(root, cwd_value)? != cwd || !plan.revalidate(root, &cwd, program, &args)? {
-                    return Err("Command directory or executable changed before launch.".into());
-                }
-                let outcome = plan.run(config.command_timeout_secs, cancel, tx, activity_id, false);
-                let _ = tx.send(Event::WorkspaceChanged(None));
-                return outcome;
-            }
-            let resolved = plan.review_path();
-            let mut assessment = review::command(review_settings, root, &cwd, program, &args);
-            // Bind auto approval to the same executable that will actually run.
-            if assessment.auto_approved && (!plan.identity_verified() || assessment.executable.as_deref().map(Path::new) != Some(resolved)) {
-                assessment.auto_approved = false;
-            }
-            assessment.executable = Some(resolved.to_str().ok_or("Executable path is not valid UTF-8.")?.to_owned());
-            let local_detail = format!("Local risk: {}\nLocal finding: {}\nPolicy eligibility: {}\nSandbox: {}\nResolved executable: {}",
-                assessment.risk.label(), assessment.reason,
-                if assessment.auto_approved { "Eligible for reviewer acceptance" } else { "Requires user confirmation (risk, permission or executable resolution)" },
-                plan.description(), display_path(resolved));
-            let (auto_approved, agent_detail) = if review_settings.enabled {
-                let id = NEXT_SUBAGENT.fetch_add(1, Ordering::Relaxed);
-                let start = Instant::now();
-                let _ = tx.send(Event::SubagentStarted {
-                    id,
-                    title: "CLI Auto Review".into(),
-                    advisor: false,
-                    detail: format!("Assess the proposed command before execution.\n\nExecutable: {program}\nArguments: {args:?}\nWorkspace: {}\nWorking directory: {}", display_path(root), display_path(&cwd)),
-                });
-                status(tx, format!("Independent review agent assessing {program}"));
-                let _ = tx.send(Event::ToolReview { id: activity_id, detail: format!("{local_detail}\nReview agent: assessing command...") });
-                let result = review_agent::spawn(config, root, program, &args, objective, &cwd, &assessment, cancel, id, tx.clone());
-                let (allowed, detail, success, tokens, completion_tokens) = match result {
-                    Ok(result) => {
-                        if let Some(n) = result.usage { let _ = tx.send(Event::Tokens(n)); }
-                        status(tx, format!("Review inference: {}", result.metrics.label()));
-                        let _ = tx.send(Event::InferenceMetrics(result.metrics));
-                        let verdict = result.verdict;
-                        let allowed = verdict.permits(&assessment);
-                        (allowed, format!("Reviewer risk: {}\nReviewer recommendation: {}\nReviewer reason: {}\nPolicy outcome: {}",
-                            verdict.risk.label(), if verdict.recommends_accept() { "Accept" } else { "Ask" }, verdict.reason,
-                            if allowed { "Auto approved" } else { "Manual approval required" }), true, result.usage, result.completion_tokens)
-                    }
-                    Err(e) => (false, format!("Reviewer unavailable or inconclusive: {e}"), false, None, None),
-                };
-                let _ = tx.send(Event::SubagentFinished { id, detail: detail.clone(), success, elapsed: start.elapsed(), tokens, completion_tokens });
-                check_cancel(cancel)?;
-                (allowed, detail)
-            } else { (false, "Review agent disabled (manual approval mode)".into()) };
-            let review_detail = format!("{local_detail}\n{agent_detail}\nFinal decision: {}",
-                if auto_approved { "Auto approved" } else { "Manual approval required" });
-            let _ = tx.send(Event::ToolReview { id: activity_id, detail: review_detail.clone() });
-            status(tx, format!("CLI review {program}: {}", if auto_approved { "Auto approved" } else { "Manual approval required" }));
-            if !auto_approved {
-                approve(tx, cancel, format!("Run {program}"), format!(
-                    "{review_detail}\n\nDirectory: {}\nExecutable: {program}\nArguments: {args:?}\n\n\
-                    Isolation: {}. Network access is disabled. Workspace files can be modified only when workspace writes are enabled; guest output is untrusted.", display_path(&cwd), plan.description()))?;
-            }
+            review_command(config,root,&cwd,program,&args,objective,plan.review_path(),plan.identity_verified(),&plan.description(),tx,cancel,activity_id,approval_gate)?;
             check_cancel(cancel)?;
             if existing(root, cwd_value)? != cwd || !plan.revalidate(root, &cwd, program, &args)? {
                 return Err("Command directory or executable changed after review; submit a new command.".into());

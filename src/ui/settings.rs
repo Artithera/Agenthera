@@ -819,10 +819,10 @@ impl Agenthera {
                         ui.label(crate::sandbox::backend_label());
                         ui.checkbox(
                             &mut self.config.sandbox_workspace_writes,
-                            if cfg!(windows) { "Enable native commands (manual approval required)" } else { "Allow commands to modify the selected workspace" },
+                            if cfg!(windows) { "Enable native commands (independent review required)" } else { "Allow commands to modify the selected workspace" },
                         );
                         muted(ui, if cfg!(windows) {
-                            "File tools stay within the selected workspace. Native commands start there but are not OS isolated; each requires approval and may access host files, tools and the network. Disable native commands to use file tools only."
+                            "File tools stay within the selected workspace. Native commands start there but are not OS isolated; each requires independent review and may access host files, tools and the network. Disable native commands to use file tools only."
                         } else {
                             "Sandbox commands run without network or host home access. There is no fallback to host execution."
                         });
@@ -847,20 +847,20 @@ impl Agenthera {
                             &mut self.config.auto_approve_workspace,
                             "Automatically approve workspace tools",
                         );
-                        muted(ui, "Trusted tools can change or delete project files. Turn this off to review commands and writes. Sensitive file access and semantic proposals still require approval.");
+                        muted(ui, "File tools can change project files. Sensitive file access and semantic proposals still require approval.");
                         ui.add_enabled_ui(!self.config.auto_approve_workspace, |ui| {
-                            ui.checkbox(&mut self.config.review.enabled, "Auto Review");
-                            muted(ui, "The reviewer uses your loaded model. Commands need both local policy and reviewer approval to run automatically.");
+                            ui.checkbox(&mut self.config.review.enabled, "Apply file approval rules");
                             ui.add_enabled_ui(self.config.review.enabled, |ui| {
                                 ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
-                                ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept low risk CLI reviewer verdicts");
-                                ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve trusted Rust project commands");
-                                muted(ui, if cfg!(windows) { "Native commands always require explicit approval regardless of these settings. File tool approval settings still apply." } else { "Enable these only for trusted workspaces. Builds and tests can execute project code inside the sandbox and may modify the selected workspace." });
                             });
-                            if !self.config.review.enabled {
-                                muted(ui, "Manual mode: all file writes and terminal commands require approval.");
-                            }
                         });
+                        ui.separator();
+                        ui.label("CLI Auto Review (always active)");
+                        muted(ui, "Every executable command is assessed by an independent subagent using the loaded model. Denials stop execution. Uncertain or ineligible commands require manual approval.");
+                        ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept eligible low risk commands");
+                        ui.checkbox(&mut self.config.review.rust_commands, "Trust Rust project builds and tests");
+                        ui.checkbox(&mut self.config.review.trusted_builds, "Trust other installed build and package tools");
+                        muted(ui, "Build trust is opt-in. Commands may execute project or dependency code; on Windows they have native host access. Arbitrary shell scripts, external paths and sensitive operations still require manual approval.");
                     });
                 });
             }
