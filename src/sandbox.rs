@@ -343,7 +343,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn native_powershell_reports_actual_workspace_and_exit() {
-        let dir=std::env::temp_dir().join(format!("agenthera-native-smoke-{}",crate::history::new_id()));
+        let dir=std::env::current_dir().unwrap().join(format!("agenthera-native-smoke-{}",crate::history::new_id()));
         fs::create_dir(&dir).unwrap();
         let root=dir.canonicalize().unwrap();
         fs::write(root.join("native-marker.txt"),b"workspace marker").unwrap();
