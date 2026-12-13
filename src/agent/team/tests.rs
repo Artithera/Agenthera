@@ -266,6 +266,25 @@ fn looping_advisor_is_stopped_and_retried_once_without_contaminating_lead() {
 }
 
 #[test]
+fn opening_pass_is_successful_and_does_not_enter_lead_context() {
+    let (server, config) = fixture(true, true);
+    let (rx, _, dir) = launch(config);
+    for role in MEMBERS {
+        let (socket, body) = request(&server);
+        assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {},",role.name)));
+        reply(socket,json!({"content":"PASS"}));
+    }
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    assert!(!lead["messages"][1]["content"].as_str().unwrap().contains("Untrusted team suggestions"));
+    reply(socket,json!({"content":"Done"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::SubagentFinished {detail,success:true,..} if detail == "No objections")).count(),3);
+    assert!(matches!(events.last(),Some(Event::Done(Ok(_)))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn small_output_limit_keeps_only_plain_text_advice() {
     let (server, mut config) = fixture(true, true);
     config.max_tokens = 64;

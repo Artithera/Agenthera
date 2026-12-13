@@ -2207,14 +2207,29 @@ fn mention_markdown(text: &str) -> std::borrow::Cow<'_, str> {
 
 fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Message, width: f32, avatar: f32) {
     let advisor = message.subagent.as_ref().filter(|agent| agent.advisor);
+    // Recognize old saved PASS results without hiding genuine failures.
+    let passed = advisor.is_some_and(|agent| agent.result.as_ref().is_some_and(|result|
+        (result.success && (agent.response.trim().eq_ignore_ascii_case("PASS") || result.detail == "No objections"))
+        || (!result.success && result.detail == "No independent recommendation; contribution omitted."
+            && agent.response.trim().eq_ignore_ascii_case("PASS"))));
     let (label, text, color) = match advisor {
+        Some(agent) if passed => (agent.title.as_str(), "", PURPLE),
         Some(agent) if agent.result.as_ref().is_some_and(|result| !result.success) => (agent.title.as_str(), "", RED),
-        Some(agent) if agent.response.trim().eq_ignore_ascii_case("PASS") => (agent.title.as_str(), "Pass", PURPLE),
         Some(agent) => (agent.title.as_str(), agent.response.as_str(), PURPLE),
         None if message.role == "error" => ("Task error", message.text.as_str(), RED),
         None => ("Agenthera", message.text.as_str(), PURPLE),
     };
     let maximum = (width * 0.76).min((width - avatar - ui.spacing().item_spacing.x).max(1.0));
+    // Include status and metadata in the width estimate, even when there
+    // is no reply body (PASS, pending, error). Keep short cards compact.
+    let advisor_width = advisor.map_or(0.0, |agent| {
+        let detail = if passed { "No objections" } else {
+            agent.result.as_ref().map_or("", |result| result.detail.as_str())
+        };
+        let phase = message.text.lines().next().unwrap_or("");
+        let phase_width = message_bubble_width(ui, &format!("{phase} · 00.0s · 000 tokens"), maximum);
+        message_bubble_width(ui, detail, maximum).max(phase_width).max(200.0).min(maximum)
+    });
     // Code and tables need the available chat width, rather than the width
     // of individual Markdown source lines. This also applies during streaming.
     let bubble = if advisor.is_some_and(|agent| agent.result.is_none() && !agent.reasoning.is_empty()) || (advisor.is_some() && team_markdown_needs_width(text)) {
@@ -2222,6 +2237,7 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
     } else {
         message_bubble_width(ui, text, maximum)
             .max(message_bubble_width(ui, label, maximum).max(112.0).min(maximum))
+            .max(advisor_width)
     };
     ui.horizontal_top(|ui| {
         if avatar > 0.0 {
@@ -2273,6 +2289,7 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
                 if let Some(agent) = advisor {
                     match &agent.result {
                         None if text.is_empty() => { ui.spinner(); }
+                        Some(_) if passed => muted(ui, "No objections"),
                         Some(result) if !result.success => { ui.colored_label(RED, &result.detail); }
                         Some(result) if !result.detail.is_empty() => muted(ui, &result.detail),
                         _ => {}
@@ -2876,10 +2893,36 @@ mod activity_tests {
         });
         // Headless test: no renderer owns these texture deltas.
         output.textures_delta.clear();
-        for expected in ["Critic", "Pass"] {
+        for expected in ["Critic", "No objections"] {
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == expected)));
         }
         assert_eq!(saved.messages[1].role, "reasoning");
+    }
+
+    #[test]
+    fn legacy_pass_is_neutral_and_real_errors_use_readable_width() {
+        for (response, detail, expected, is_error) in [
+            ("PASS", "No independent recommendation; contribution omitted.", "No objections", false),
+            ("", "Advisor decoding loop detected; repetitive reply discarded.", "Advisor decoding loop detected; repetitive reply discarded.", true),
+        ] {
+            let mut chat = session();
+            chat.start_subagent(1, "Critic".into(), "Review opening proposals".into(), true);
+            chat.subagent_delta(1, false, response, Instant::now());
+            chat.finish_subagent(1, SubagentResult { detail: detail.into(), success: false,
+                elapsed: Duration::from_secs(4), tokens: None, completion_tokens: Some(2) });
+            let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                reply_bubble(ui, &mut CommonMarkCache::default(), &chat.messages[0], 600.0, 32.0);
+            });
+            output.textures_delta.clear();
+            let shape = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == expected => Some(t),
+                _ => None,
+            }).expect("status must render");
+            assert!(shape.galley.rows.len() <= 3, "status should not wrap into a narrow column");
+            if is_error {
+                assert!(shape.galley.rect.width() > 160.0);
+            }
+        }
     }
 
     #[test]
