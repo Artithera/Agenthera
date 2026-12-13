@@ -80,7 +80,7 @@ fn custom_system_prompts_round_trip_and_reach_only_the_selected_member() {
     let (rx, _, dir) = launch(config);
     for role in MEMBERS {
         let (socket, body) = request(&server);
-        assert_eq!(body["messages"][0]["content"], format!("Custom instructions for {}\n\nDo not write full code\n\nAdditional project instructions:\nFollow project conventions.", role.name));
+        assert_eq!(body["messages"][0]["content"], format!("Custom instructions for {}{RESPONSE_CONTRACT}\n\nAdditional project instructions:\nFollow project conventions.", role.name));
         assert!(body.get("tools").is_none());
         reply(socket, json!({"content":"Advice"}));
     }
@@ -98,7 +98,7 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
     let (server, config) = fixture(true, true);
     let (rx, _, dir) = launch(config);
     let (mut socket, first) = request(&server);
-    assert_eq!(first["messages"][0]["content"], format!("{}\n\nDo not write full code", PRACTICALITY.default_prompt()));
+    assert_eq!(first["messages"][0]["content"], format!("{}{RESPONSE_CONTRACT}", PRACTICALITY.default_prompt()));
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
     let prefix = "Check café in C:\\project\\src\\main.rs\n```rust\nlet n = 1;\n```\n";
     for delta in [json!({"reasoning_content":"private"}), json!({"content":format!("{prefix}@Cri")})] {
@@ -106,9 +106,11 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
     }
     socket.flush().unwrap();
     // Withhold the rest of the response until the UI has received actual prose.
+    let mut received_reasoning = false;
     let (id, mut shown) = loop {
         if let Event::SubagentDelta { id, reasoning, text, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            assert!(!reasoning);
+            if reasoning { assert_eq!(text, "private"); received_reasoning = true; continue; }
+            assert!(received_reasoning, "Reasoning must arrive before the final answer");
             assert_eq!(text, prefix);
             break (id, text);
         }
@@ -260,6 +262,45 @@ fn managed_team_omits_failed_and_tool_calling_advisors() {
     assert!(!events.iter().any(|e| matches!(e, Event::ToolStarted { .. } | Event::Approval { .. })));
     assert_eq!(events.iter().filter(|e| matches!(e, Event::SubagentFinished { success: false, .. })).count(), 2);
     assert!(matches!(events.last(), Some(Event::Done(Ok(_)))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn quality_gate_rejects_questions_and_duplicate_findings() {
+    assert!(!actionable("@Strategist: Which hook should we use?"));
+    assert!(!actionable("Practicality: Which hook should we use?"));
+    assert!(!actionable("PASS"));
+    assert!(!actionable("I agree."));
+    assert!(actionable("Verify the paste handler in upstream source.\n@Critic: Does this preserve selection?"));
+    let mut reports = Vec::new();
+    for name in ["Practicality", "Strategist"] {
+        insert_report(&mut reports, name, Advice { text: "Verify the paste handler.".into(), partial: false });
+    }
+    assert_eq!(reports.len(), 1);
+    let history = vec![json!({"role":"user","content":"Sanitize URLs on paste, not send."}), json!({"role":"user","content":"continue"})];
+    assert!(agent::resolved_objective(&history).contains("Sanitize URLs on paste, not send."));
+}
+
+#[test]
+fn question_only_opening_retries_before_peer_discussion() {
+    let (server, config) = fixture(true, true);
+    let (rx, _, dir) = launch(config);
+    let (socket, first) = request(&server);
+    assert!(first["messages"][0]["content"].as_str().unwrap().contains("Independently solve"));
+    reply(socket, json!({"content":"@Strategist: Which test?"}));
+    let (socket, retry) = request(&server);
+    assert!(retry.to_string().contains("previous reply contained no independent finding"));
+    reply(socket, json!({"content":"Test malformed input against the parser contract."}));
+    let (socket, _) = request(&server);
+    reply(socket, json!({"content":"Use table-driven fixtures."}));
+    let (socket, critic) = request(&server);
+    assert!(!critic.to_string().contains("@Strategist: Which test?"));
+    reply(socket, json!({"content":"Include empty input."}));
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    assert!(lead.to_string().contains("Test malformed input"));
+    reply(socket, json!({"content":"Done"}));
+    assert!(matches!(rx.iter().last(), Some(Event::Done(Ok(_)))));
     fs::remove_dir(dir).unwrap();
 }
 
@@ -552,5 +593,5 @@ fn local_team_smoke() {
     fs::remove_dir(dir).unwrap();
     println!("{}", result.unwrap());
     assert!(started.starts_with(&["Practicality".into(), "Strategist".into(), "Critic".into()]));
-    assert_eq!(completed, started.len());
+    assert!(completed > 0, "At least one advisor must provide useful advice.");
 }

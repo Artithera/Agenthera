@@ -2217,7 +2217,7 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
     let maximum = (width * 0.76).min((width - avatar - ui.spacing().item_spacing.x).max(1.0));
     // Code and tables need the available chat width, rather than the width
     // of individual Markdown source lines. This also applies during streaming.
-    let bubble = if advisor.is_some() && team_markdown_needs_width(text) {
+    let bubble = if advisor.is_some_and(|agent| agent.result.is_none() && !agent.reasoning.is_empty()) || (advisor.is_some() && team_markdown_needs_width(text)) {
         maximum
     } else {
         message_bubble_width(ui, text, maximum)
@@ -2248,6 +2248,12 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
                         }
                     };
                     if !phase.is_empty() { muted(ui, format!("{phase} · {summary}")); }
+                    if agent.result.is_none() && !agent.reasoning.is_empty() {
+                        muted(ui, "Reasoning");
+                        egui::ScrollArea::vertical().id_salt(("advisor_reasoning", agent.id))
+                            .max_height(REASONING_ACTIVITY_MAX_HEIGHT).stick_to_bottom(true).auto_shrink([false, true])
+                            .show(ui, |ui| { ui.label(RichText::new(&agent.reasoning).color(MUTED)); });
+                    }
                 }
                 if !text.is_empty() {
                     // Share the assistant's full Markdown viewer for live and

@@ -909,6 +909,7 @@ impl Agenthera {
                             Opening::Critic => "One independent risk review before Agenthera starts. Skip opening proposals and peer replies.",
                             Opening::OnDemand => "Agenthera starts immediately and consults members only when it asks a specific question.",
                         });
+                        ui.checkbox(&mut team.reasoning, "Enable advisor reasoning (stream live)");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Tokens per advisor");
                             ui.add(egui::DragValue::new(&mut team.reply_tokens).range(0..=32768).speed(16));
@@ -927,7 +928,7 @@ impl Agenthera {
                         muted(ui, "Each reply uses one model request. Set peer replies to zero to skip followups. Successful tools never trigger reviews. Only Agenthera can use tools.");
                     });
                     group(ui, "Team system prompts", |ui| {
-                        muted(ui, "Agenthera adds “Do not write full code” after each member’s prompt. Shared instructions follow. Keep the @Name: question format for peer replies. Select Save settings to keep changes after restart.");
+                        muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and follow a useful finding. Reasoning and replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
                         for role in agent::team::MEMBERS {
                             egui::CollapsingHeader::new(role.name).id_salt(("team_prompt", role.name)).show(ui, |ui| {
                                 let prompts = &mut self.config.team_prompts;

@@ -326,6 +326,23 @@ fn workspace_inventory_limited(root: &Path, cancel: &AtomicBool, max_bytes: usiz
         "note":"Hidden, sensitive, redirected and generated contents may be omitted. Missing from inventory does not mean nonexistent."}))
 }
 
+// A bare continuation is not a new objective. Preserve the last substantive
+// user request in the lead, advisors, review agents and compaction fallback.
+fn resolved_objective(history: &[Value]) -> String {
+    fn continuation(text: &str) -> bool {
+        let text = text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+        matches!(text.as_str(), "continue" | "continue please" | "please continue" | "resume" | "keep going" | "go on" | "carry on" | "finish it" | "proceed" | "retry")
+    }
+    let mut requests = history.iter().rev().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str());
+    let latest = requests.next().unwrap_or("");
+    if continuation(latest) {
+        if let Some(previous) = requests.find(|text| !continuation(text)) {
+            return format!("{previous}\n\nLatest user instruction: {latest}. Resume unfinished work; verify current state before retrying.");
+        }
+    }
+    latest.to_owned()
+}
+
 fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool)
     -> Result<String, String>
 {
@@ -355,8 +372,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         "Emit one tool call per response. Wait for its result."
     };
     messages[0]["content"] = json!(format!("{}\n{}", messages[0]["content"].as_str().unwrap_or(""), batch_instruction));
-    let objective = history.iter().rev().find(|m| m["role"] == "user")
-        .and_then(|m| m["content"].as_str()).unwrap_or("").to_owned();
+    let objective = resolved_objective(&history);
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     let mut boot_context = String::new();
@@ -381,7 +397,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let count = inventory["entries"].as_array().map_or(0, Vec::len);
         status(tx, format!("Workspace inspected: {count} visible entries{}", if inventory["partial"] == true { " (bounded inventory)" } else { "" }));
         if let Some(latest) = history.iter_mut().rev().find(|m| m["role"] == "user") {
-            let original = latest["content"].as_str().unwrap_or("").to_owned();
+            let original = objective.clone();
             let project = memory.as_ref().map(|m| m.context((capacity as usize / 2).clamp(512, 8192))).unwrap_or_default();
             let names: Vec<String> = inventory["entries"].as_array().into_iter().flatten().filter_map(|entry| {
                 let path = entry["path"].as_str()?;
