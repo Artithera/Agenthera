@@ -1471,7 +1471,7 @@ impl Agenthera {
             let width = (viewport.width() - 64.0).clamp(1.0, 650.0);
             let detail_height = (viewport.height() - 192.0).clamp(1.0, 560.0);
             egui::Window::new("Permission request")
-                .id(egui::Id::new("tool_approval"))
+                .id(egui::Id::unique("tool_approval"))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .order(egui::Order::Foreground)
                 .movable(false).collapsible(false).resizable(false)
