@@ -21,12 +21,14 @@ fn launch(mut config: Config) -> (mpsc::Receiver<Event>, Arc<AtomicBool>, std::p
 fn fixture(managed: bool, team_mode: bool) -> (TcpListener, Config) {
     let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     server.set_nonblocking(true).unwrap();
-    let config = Config {
+    let mut config = Config {
         endpoint: format!("http://{}", server.local_addr().unwrap()), managed, team_mode,
         // These integration tests exercise advisor behavior, not context
         // exhaustion. Tool schemas grow independently of the test fixture.
         context_capacity: 8192, max_rounds: 1, seed: Some(42), ..Default::default()
     };
+    // Protocol fixtures unrelated to research exercise the no-tools mode.
+    config.team_settings.research_calls = 0;
     (server, config)
 }
 
@@ -263,6 +265,34 @@ fn looping_advisor_is_stopped_and_retried_once_without_contaminating_lead() {
     assert!(matches!(events.last(),Some(Event::Done(Ok(_)))));
     assert!(events.iter().any(|e|matches!(e,Event::SubagentFinished {detail,success:false,..} if detail.contains("decoding loop"))));
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn strategist_can_research_before_reporting_without_mutation_tools() {
+    let (server, mut config) = fixture(true, true);
+    config.team_settings.research_calls = 1;
+    let (rx, _, dir) = launch(config);
+    fs::write(dir.join("example.rs"), "fn verified_example() {}").unwrap();
+    let (socket, first) = request(&server);
+    assert!(first["messages"][0]["content"].as_str().unwrap().starts_with("You are Strategist,"));
+    let names: Vec<_> = first["tools"].as_array().unwrap().iter().map(|t|t["function"]["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"read_file"));
+    assert!(!names.contains(&"write_file") && !names.contains(&"run_command") && !names.contains(&"chat_history"));
+    reply(socket,json!({"tool_calls":[{"type":"function","id":"research","function":{"name":"read_file","arguments":"{\"path\":\"example.rs\"}"}}]}));
+    let (socket, followup) = request(&server);
+    assert!(followup["tools"].is_null());
+    assert!(followup["messages"].to_string().contains("verified_example"));
+    reply(socket,json!({"content":"The verified_example function is already present. Test its behavior."}));
+    for role in [&PRACTICALITY,&CRITIC] {
+        let (socket, body) = request(&server);
+        assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {},",role.name)));
+        reply(socket,json!({"content":"PASS"}));
+    }
+    let (socket, lead) = request(&server);
+    assert!(lead["messages"].to_string().contains("The verified_example function is already present"));
+    reply(socket,json!({"content":"Done"}));
+    assert!(matches!(rx.iter().last(),Some(Event::Done(Ok(_)))));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

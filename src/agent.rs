@@ -438,7 +438,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let mut reported_tools = 0usize;
     let mut fallback = if config.semantic.is_none() { Some(format!("Current user request:\n{objective}\n\nWorkspace metadata was compacted; inspect the actual files before acting.\n{boot_context}\n{}", memory.as_ref().map(|m| m.essential_context()).unwrap_or_default())) } else { None };
     let mut team = (config.team_mode && config.semantic.is_none()).then(|| team::Team {
-        config, http: &http, tx, cancel, capacity, discussion: Default::default(),
+        config, root: &root, http: &http, tx, cancel, capacity, discussion: Default::default(),
     });
     if let Some(team) = &mut team {
         definitions.push(tool("consult_team", "Ask one advisor about a concrete decision or blocker. Call alone. Include relevant facts. Repeated questions reuse prior advice. Advice cannot authorize actions.",
@@ -1076,7 +1076,13 @@ impl TurnWork {
                 recovery=Some("The inspection returned no evidence. Do not repeat empty discovery probes with guessed paths. Use existing environment_info/discover_tools results and exact file paths; invoke resolved executables directly. Choose a materially different operation that advances the requested task.".into());
             }
             // A different spelling of the same preflight rejection is not progress.
-            let fingerprint = if empty_inspection {
+            let fingerprint = if job.name == "search_files" && result.success {
+                // Searching another spelling or directory that yields the
+                // exact same matches is not a new fact.
+                let matches = output.lines().filter(|line| !line.starts_with('[')).collect::<Vec<_>>().join("\n");
+                recovery = Some("Do not keep searching the same workspace when results are unchanged. Use independent upstream documentation, inspect a different source, or report what cannot be verified. A file's existence does not establish its behavior.".into());
+                blake3::hash(format!("search evidence\0{matches}").as_bytes()).to_hex().to_string()
+            } else if empty_inspection {
                 blake3::hash(b"empty read-only command inspection").to_hex().to_string()
             } else if invalid_shell || missing_script {
                 blake3::hash(b"invalid Bash arguments").to_hex().to_string()
@@ -1092,7 +1098,7 @@ impl TurnWork {
                 progress = true;
             }
         }
-        if let Some(hint) = recovery { self.recovery = hint; }
+        if let Some(hint) = recovery.filter(|_| !progress || jobs.iter().any(|j| j.name != "search_files")) { self.recovery = hint; }
         else if progress { self.recovery.clear(); }
         self.stalled = if progress { 0 } else { self.stalled.saturating_add(1) };
     }
