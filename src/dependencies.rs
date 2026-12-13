@@ -215,7 +215,7 @@ mod native {
             let resolved=HostPlan::new(workspace,workspace,name,&[]).ok().map(|p|p.executable_path());
             out.push_str(&format!("{name}: {}\n",resolved.unwrap_or_else(||"not resolved".into())));
         }
-        out.push_str("Resolution only; versions and compatibility not checked.");
+        out.push_str("Resolved names work directly as run_command.program, even if absent from shell PATH. Do not repeat discovery using Get-Command or guessed directories. Use AGENTHERA_TOOL_CACHE, not invented cache paths. Versions and compatibility not checked.");
         out
     }
 }
