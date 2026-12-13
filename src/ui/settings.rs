@@ -995,18 +995,16 @@ impl Agenthera {
             3 => {
                 ui.add_enabled_ui(!busy, |ui| {
                     group(ui, "Project", |ui| {
-                        if path_row(
-                            ui,
-                            frame,
-                            "Workspace folder",
-                            &mut self.config.workspace,
-                            Picker::Folder,
-                        ) {
-                            self.refresh_files();
+                        let picked = path_row(ui, frame, "Workspace folder", &mut self.workspace_input, Picker::Folder);
+                        if picked || primary(ui, "Open project folder").clicked() {
+                            let path = self.workspace_input.clone();
+                            match self.switch_project(&path) {
+                                Ok(()) => self.settings_notice = "Project opened.".into(),
+                                Err(error) => self.settings_notice = format!("Unable to open project: {error}"),
+                            }
                         }
-                        if primary(ui, "Refresh workspace").clicked() {
-                            self.refresh_files();
-                        }
+                        if ui.button("Refresh workspace").clicked() { self.refresh_files(); }
+                        muted(ui, "Each directory has its own conversations. Opening a folder restores its saved chats.");
                     });
                     group(ui, "Agent memory", |ui| {
                         ui.checkbox(

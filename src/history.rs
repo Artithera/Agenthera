@@ -67,6 +67,112 @@ impl Index {
     }
 }
 
+// Conversations live in independent application-private project directories.
+// The canonical workspace path is hashed, never used as a storage path.
+pub(crate) fn workspace_path(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() { return Err("Choose a workspace directory.".into()); }
+    let path = Path::new(value).canonicalize().map_err(|e| format!("Cannot open workspace: {e}"))?;
+    if !path.is_dir() || path.to_str().is_none() { return Err("Choose a directory with a valid UTF-8 path.".into()); }
+    Ok(agent::display_path(&path))
+}
+pub(crate) fn project_id(workspace: &str) -> String {
+    blake3::hash(workspace.as_bytes()).to_hex().to_string()
+}
+fn data_dir() -> Result<PathBuf, String> {
+    Ok(runtime::preferences_path().parent().ok_or("Invalid application data directory.")?.to_path_buf())
+}
+fn directory(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || is_redirected(&meta) { return Err("Invalid or redirected project storage.".into()); }
+    Ok(())
+}
+fn projects_root() -> Result<PathBuf, String> {
+    let path = data_dir()?.join("projects");
+    fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    directory(&path)?;
+    Ok(path)
+}
+fn project_by_id(id: &str) -> Result<(PathBuf, String), String> {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("Invalid project ID. Use list_projects.".into());
+    }
+    let dir = projects_root()?.join(id);
+    directory(&dir)?;
+    let workspace: String = read_json(&dir.join("workspace.json"))?;
+    if project_id(&workspace) != id { return Err("Project identity mismatch.".into()); }
+    Ok((dir, workspace))
+}
+pub(crate) fn projects() -> Result<Vec<(String, String)>, String> {
+    let mut result = Vec::new();
+    for entry in fs::read_dir(projects_root()?).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if let Some(id) = entry.file_name().to_str() {
+            if let Ok((_, workspace)) = project_by_id(id) { result.push((id.to_owned(), workspace)); }
+        }
+    }
+    result.sort_by(|a,b| a.1.cmp(&b.1));
+    Ok(result)
+}
+// The old store did not record a workspace per conversation. Move it intact
+// into the previously configured project's directory, without deleting files.
+pub(crate) fn migrate_legacy(workspace: &str) -> Result<(), String> {
+    let old = data_dir()?.join("conversations");
+    match fs::symlink_metadata(&old) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => directory(&old)?,
+    }
+    let (store, _) = Store::open(&old)?;
+    let marker = old.join("workspace.json");
+    let owner: String = if regular_or_missing(&marker)? { read_json(&marker)? } else {
+        write_json(&marker, &workspace)?;
+        workspace.to_owned()
+    };
+    let target = projects_root()?.join(project_id(&owner));
+    if target.exists() { return Err("Legacy history and destination both exist; neither was overwritten.".into()); }
+    drop(store);
+    fs::rename(&old, &target).map_err(|e| format!("Cannot migrate legacy history: {e}"))
+}
+
+pub(crate) fn chat_tool(workspace: &str, active: Option<&str>, args: &serde_json::Value, capacity: u32) -> Result<String, String> {
+    use serde_json::json;
+    let action = args["action"].as_str().ok_or("Specify list_projects, list or read.")?;
+    let start = args["offset"].as_u64().unwrap_or(0).min(usize::MAX as u64) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 25) as usize;
+    let budget = (capacity as usize / 2).clamp(512, 8192);
+    if action == "list_projects" {
+        let projects = projects()?;
+        let entries: Vec<_> = projects.iter().skip(start).take(limit).map(|(id, path)| json!({"project_id":id,"workspace":path})).collect();
+        return Ok(json!({"projects":entries,"next_offset":(start.saturating_add(entries.len()) < projects.len()).then(|| start+entries.len())}).to_string());
+    }
+    let default_id = project_id(workspace);
+    let id = args["project_id"].as_str().unwrap_or(&default_id);
+    let (dir, _) = project_by_id(id)?;
+    let path = dir.join("index.json");
+    let index: Index = if regular_or_missing(&path)? { read_json(&path)? } else { Index::default() };
+    index.validate()?;
+    if action == "list" {
+        let ids: Vec<_> = index.ids.iter().rev().filter(|id| active != Some(id.as_str())).collect();
+        let mut entries = Vec::new();
+        for id in ids.iter().skip(start).take(limit) {
+            let chat: Session = read_json(&dir.join(format!("{id}.json")))?;
+            if chat.id != **id { return Err("Conversation ID mismatch.".into()); }
+            let summary = chat.history_summary();
+            if !entries.is_empty() && serde_json::to_string(&entries).map_err(|e| e.to_string())?.len()+summary.to_string().len() > budget { break; }
+            entries.push(summary);
+        }
+        return Ok(json!({"chats":entries,"next_offset":(start.saturating_add(entries.len()) < ids.len()).then(|| start+entries.len())}).to_string());
+    }
+    if action != "read" { return Err("Unknown chat history action.".into()); }
+    let chat_id = args["chat_id"].as_str().ok_or("Specify a chat_id returned by list.")?;
+    if !valid_id(chat_id) || !index.ids.iter().any(|id| id == chat_id) || active == Some(chat_id) {
+        return Err("Choose another existing chat ID from this project's list.".into());
+    }
+    let chat: Session = read_json(&dir.join(format!("{chat_id}.json")))?;
+    if chat.id != chat_id { return Err("Conversation ID mismatch.".into()); }
+    Ok(chat.history_page(start, limit, budget).to_string())
+}
+
 pub(crate) struct Batch {
     pub ids: Vec<String>, pub selected: String, pub chats: Vec<Session>,
 }
@@ -133,8 +239,15 @@ pub(crate) struct History {
     worker: thread::JoinHandle<()>, busy: bool,
 }
 impl History {
-    pub fn open() -> Result<(Self, Vec<Session>, Option<String>), String> {
-        let path = runtime::preferences_path().parent().ok_or("Invalid application data directory.")?.join("conversations");
+    pub fn open(workspace: &str) -> Result<(Self, Vec<Session>, Option<String>), String> {
+        let path = projects_root()?.join(project_id(workspace));
+        fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        directory(&path)?;
+        let marker = path.join("workspace.json");
+        if regular_or_missing(&marker)? {
+            let stored: String = read_json(&marker)?;
+            if stored != workspace { return Err("Project identity mismatch.".into()); }
+        } else { write_json(&marker, &workspace)?; }
         Self::open_at(&path)
     }
     fn open_at(path: &Path) -> Result<(Self, Vec<Session>, Option<String>), String> {
@@ -205,6 +318,32 @@ mod tests {
         assert_eq!(chats.len(), 1); assert_eq!(selected.as_deref(), Some(b_id.as_str()));
         store.close(Batch { ids: vec![b_id.clone()], selected: b_id, chats: Vec::new() }).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn project_identity_and_independent_stores() {
+        let root = std::env::temp_dir().join(format!("agenthera-projects-{}", new_id()));
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        let a = workspace_path(root.join("a").to_str().unwrap()).unwrap();
+        let alias = workspace_path(root.join("a/../a").to_str().unwrap()).unwrap();
+        let b = workspace_path(root.join("b").to_str().unwrap()).unwrap();
+        assert_eq!(project_id(&a), project_id(&alias));
+        assert_ne!(project_id(&a), project_id(&b));
+        let first = root.join(project_id(&a));
+        let second = root.join(project_id(&b));
+        let (store, _, _) = History::open_at(&first).unwrap();
+        let chat = crate::ui::session();
+        let id = chat.id.clone();
+        store.close(Batch { ids: vec![id.clone()], selected: id.clone(), chats: vec![chat] }).unwrap();
+        let (other, chats, _) = History::open_at(&second).unwrap();
+        assert!(chats.is_empty());
+        let empty = crate::ui::session();
+        other.close(Batch { ids: vec![empty.id.clone()], selected: empty.id.clone(), chats: vec![empty] }).unwrap();
+        let (store, chats, selected) = History::open_at(&first).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(selected, Some(id.clone()));
+        store.close(Batch { ids: vec![id.clone()], selected: id, chats: Vec::new() }).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn corrupt_index_is_not_overwritten() {
