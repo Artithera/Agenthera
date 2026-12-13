@@ -291,6 +291,9 @@ fn mentions_respect_remaining_turns_even_across_stream_chunks() {
 #[test]
 fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
     let (server, mut config) = fixture(true, true);
+    // Exercise the advisory exchange with sufficient room for optional advice.
+    // Small-context recovery has its own context tests.
+    config.context_capacity = 8192;
     config.max_rounds = 4;
     let (rx, _, dir) = launch(config);
     let advisor = |name: &str, expected: &str, answer: &str| {

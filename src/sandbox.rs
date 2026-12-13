@@ -227,9 +227,14 @@ impl HostPlan {
             };
             candidates.extend(paths.iter().map(|path| base.join(path)));
         }
-        if matches!(name, "bash" | "sh") {
-            if let Some(drive) = std::env::var_os("SystemDrive") {
-                candidates.push(PathBuf::from(format!(r"{}\msys64\usr\bin\bash.exe", drive.to_string_lossy())));
+        if let Some(drive) = std::env::var_os("SystemDrive") {
+            let msys = PathBuf::from(format!(r"{}\msys64", drive.to_string_lossy()));
+            if matches!(name, "bash" | "sh") {
+                candidates.push(msys.join("usr/bin/bash.exe"));
+            } else if matches!(name, "objdump" | "readelf" | "llvm-objdump" | "llvm-readelf" | "nm" | "strings" | "ar" | "ld" | "gcc" | "g++" | "clang" | "cmake" | "ninja" | "make" | "file" | "xxd" | "hexdump" | "pacman") {
+                for dir in ["ucrt64/bin", "mingw64/bin", "clang64/bin", "usr/bin"] {
+                    candidates.push(msys.join(dir).join(format!("{name}.exe")));
+                }
             }
         }
         if name == "tar" {
@@ -246,6 +251,7 @@ impl HostPlan {
         }
         Ok(Self { cwd: cwd.to_owned(), program: executable, identity, args: args.to_vec() })
     }
+    pub fn executable_path(&self) -> String { agent::display_path(&self.identity) }
     pub fn description(&self) -> String {
         format!("UNSANDBOXED HOST COMMAND. Runs as your Windows user; may access files outside the workspace, credentials and the network. Approve only if you trust this exact command.\nExecutable: {}\nResolved: {}\nWorking directory: {}\nArguments: {:?}",
             agent::display_path(&self.program), agent::display_path(&self.identity), agent::display_path(&self.cwd), self.args)
