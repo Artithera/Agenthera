@@ -215,6 +215,35 @@ fn exact_lines<'a>(range: &'a Value, rows: &[&str]) -> Result<(usize, usize, &'a
     Ok((first + 1, first + needle.len(), "replace"))
 }
 
+// A whitespace-insensitive lookup is diagnostic only. Never use it to
+// select a write target or to infer replacement indentation.
+pub(crate) fn patch_recovery(text: &str, args: &Value) -> Option<String> {
+    let (range, _) = patch_parts(args).ok()?;
+    let old = range["old_text"].as_str()?;
+    if old.is_empty() || old.len() > 2048 { return None; }
+    let normalized = old.replace("\r\n", "\n");
+    let needle: Vec<_> = normalized.split_terminator('\n').collect();
+    let rows = lines(text);
+    if needle.is_empty() || needle.len() > 16 || needle.len() > rows.len()
+        || needle.iter().all(|line| line.trim().is_empty()) { return None; }
+    fn without_indent(line: &str) -> &str { line.trim_start_matches([' ', '\t']) }
+    let start = range.get("start").filter(|v| !v.is_null());
+    let candidates = 0..=rows.len() - needle.len();
+    let mut found = candidates.filter(|&at| {
+        start.is_none_or(|v| v.as_u64() == Some((at + 1) as u64))
+            && rows[at..at + needle.len()].iter().zip(&needle)
+                .all(|(line, expected)| without_indent(body(line)) == without_indent(expected))
+    });
+    let first = found.next()?;
+    if let Some(second) = found.next() {
+        return Some(format!("Source recovery: matching text ignoring leading indentation is ambiguous at lines {} and {} (possibly more). Read a small current range with refresh=true and choose the intended occurrence; no automatic match was applied.", first+1, second+1));
+    }
+    let exact = rows[first..first + needle.len()].iter().map(|line| body(line)).collect::<Vec<_>>().join("\n");
+    if exact.len() > 2048 { return None; }
+    let value = serde_json::json!({"revision":revision(text),"start":first+1,"old_text":exact});
+    Some(format!("Source recovery: one candidate at lines {}-{}. Copy these exact JSON fields into a corrected patch; preserve the actual leading indentation in replacement text too. Confirm the intended target. No automatic match was applied. {value}", first+1, first+needle.len()))
+}
+
 fn resolve_patch<'a>(range: &'a Value, rows: &[&str]) -> Result<(usize, usize, &'a str), String> {
     if range.get("old_text").is_some() { exact_lines(range, rows) }
     else { range_lines(range, |id| resolve_target(rows, id)) }
@@ -649,6 +678,21 @@ mod tests {
         assert!(apply(&patch.text,&args,4096).is_err());
         let delete = json!({"revision":revision(&patch.text),"old_text":"    overflow: hidden;","text":""});
         assert!(apply(&patch.text,&delete,4096).unwrap().text.contains("    position: relative;\r\n}\r\n"));
+    }
+
+    #[test]
+    fn indentation_mismatch_recovers_exact_candidate_without_mutating_source() {
+        let before = "  <div>\r\n      <img alt=\"cat\">\r\n  </div>\r\n";
+        let args = json!({"revision":revision(before),"old_text":"<img alt=\"cat\">","text":"<img alt=\"dancing cat\">"});
+        assert!(apply(before,&args,1024).is_err());
+        let hint = patch_recovery(before,&args).unwrap();
+        assert!(hint.contains("lines 2-2"));
+        assert!(hint.contains(&serde_json::to_string("      <img alt=\"cat\">").unwrap()));
+        let corrected = json!({"revision":revision(before),"start":2,"old_text":"      <img alt=\"cat\">","text":"      <img alt=\"dancing cat\">"});
+        assert_eq!(apply(before,&corrected,1024).unwrap().text,"  <div>\r\n      <img alt=\"dancing cat\">\r\n  </div>\r\n");
+        let ambiguous = "  <img alt=\"cat\">\n    <img alt=\"cat\">\n";
+        assert!(patch_recovery(ambiguous,&args).unwrap().contains("ambiguous"));
+        assert!(patch_recovery("unrelated\n",&args).is_none());
     }
 
     #[test]
