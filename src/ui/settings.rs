@@ -862,10 +862,37 @@ impl Agenthera {
             2 => {
                 ui.add_enabled_ui(!busy, |ui| {
                     group(ui, "Agent team", |ui| {
+                        use agent::team::Opening;
                         ui.checkbox(&mut self.config.team_mode, "Use team mode for chat");
                         team_roster(ui, self.chat_settings.avatars);
-                        muted(ui, "Practicality finds a workable solution. Strategist weighs alternatives. Critic reviews both proposals. Agenthera combines their advice and handles all tools.");
-                        muted(ui, "Members also review new tool results and answer questions from Agenthera or each other. Each contribution uses another model request. External servers receive the first two together.");
+                        let team = &mut self.config.team_settings;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Start each turn");
+                            ui.selectable_value(&mut team.opening, Opening::Full, "Full team");
+                            ui.selectable_value(&mut team.opening, Opening::Critic, "Critic only");
+                            ui.selectable_value(&mut team.opening, Opening::OnDemand, "On demand");
+                        });
+                        muted(ui, match team.opening {
+                            Opening::Full => "Practicality and Strategist propose solutions. Critic checks both. Local models run these requests in sequence.",
+                            Opening::Critic => "One independent risk review before Agenthera starts. Skip opening proposals and peer replies.",
+                            Opening::OnDemand => "Agenthera starts immediately and consults members only when it asks a specific question.",
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Tokens per advisor");
+                            ui.add(egui::DragValue::new(&mut team.reply_tokens).range(0..=32768).speed(16));
+                            ui.selectable_value(&mut team.reply_tokens, 0, "Use inference limit");
+                            ui.selectable_value(&mut team.reply_tokens, 256, "256");
+                            ui.selectable_value(&mut team.reply_tokens, 512, "512");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Peer replies per discussion");
+                            ui.add(egui::DragValue::new(&mut team.peer_replies).range(0..=3));
+                            if team.opening != Opening::OnDemand {
+                                ui.label("Failure reviews per turn");
+                                ui.add(egui::DragValue::new(&mut team.failure_reviews).range(0..=4));
+                            }
+                        });
+                        muted(ui, "Each reply uses one model request. Set peer replies to zero to skip followups. Successful tools never trigger reviews. Only Agenthera can use tools.");
                     });
                     group(ui, "Team system prompts", |ui| {
                         muted(ui, "Agenthera adds “Do not write full code” after each member’s prompt. Shared instructions follow. Keep the @Name: question format for peer replies. Select Save settings to keep changes after restart.");

@@ -305,6 +305,7 @@ fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
     };
     let lead = |expected: &str, name: &str, args: Value| {
         let (socket, body) = request(&server);
+        assert!(body["messages"].to_string().contains("Plan A"), "Peer clarification lost the original strategy");
         assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "consult_team"));
         assert!(body["messages"].to_string().contains(expected), "missing {expected}");
         reply(socket, json!({"tool_calls":[{"type":"function","id":name,
@@ -330,6 +331,160 @@ fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
     let events: Vec<_> = rx.iter().collect();
     assert!(!events.iter().any(|e| matches!(e, Event::SubagentDelta {text, ..} if text.contains("@Practicality: No more turns"))));
     assert!(matches!(events.last(), Some(Event::Done(Ok(answer))) if answer == "Combined"));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn critic_only_caps_advice_and_keeps_lead_settings() {
+    let (server, mut config) = fixture(true, true);
+    config.team_settings.opening = Opening::Critic;
+    config.team_settings.reply_tokens = 192;
+    config.max_tokens = 1024;
+    let config: Config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+    let (rx, _, dir) = launch(config);
+    let (socket, review) = request(&server);
+    assert!(review["messages"][0]["content"].as_str().unwrap().starts_with("You are Critic,"));
+    assert!(review.to_string().contains("No peer turns remain"));
+    assert_eq!(review["max_tokens"], 192);
+    reply(socket, json!({"content":"Test empty input."}));
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array() && lead.to_string().contains("Test empty input."));
+    assert_eq!(lead["max_tokens"], 1024);
+    reply(socket, json!({"content":"Done"}));
+    assert!(matches!(rx.iter().last(),Some(Event::Done(Ok(_)))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn on_demand_consultations_share_evidence_and_reuse_answers() {
+    let (server, mut config) = fixture(true, true);
+    config.team_settings.opening = Opening::OnDemand;
+    config.team_settings.peer_replies = 1;
+    config.max_rounds = 6;
+    let (rx, _, dir) = launch(config);
+    let call = |socket, name: &str, args: Value| {
+        reply(socket, json!({"tool_calls":[{"type":"function","id":name,
+            "function":{"name":name,"arguments":args.to_string()}}]}));
+    };
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    call(socket,"read_file",json!({"path":"missing.rs"}));
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    let question = json!({"member":"Practicality","question":"How should we proceed?"});
+    call(socket,"consult_team",question.clone());
+    let (socket, first) = request(&server);
+    assert!(first.to_string().contains("missing.rs"));
+    reply(socket,json!({"content":"Check paths.\n@Strategist: What first?"}));
+    let (socket, peer) = request(&server);
+    assert!(peer.to_string().contains("What first?") && peer.to_string().contains("No peer turns remain"));
+    assert!(peer.to_string().contains("How should we proceed?"));
+    reply(socket,json!({"content":"Inspect the parent."}));
+    let (socket, lead) = request(&server);
+    assert!(lead.to_string().contains("Check paths.") && lead.to_string().contains("Inspect the parent."));
+    call(socket,"consult_team",question.clone());
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array(), "Duplicate question should use the cache");
+    call(socket,"list_files",json!({"path":"."}));
+    let (socket, _) = request(&server);
+    call(socket,"consult_team",question);
+    let (socket, fresh) = request(&server);
+    assert!(fresh.get("tools").is_none() && fresh.to_string().contains("list_files"));
+    assert!(!fresh.to_string().contains("missing.rs"));
+    reply(socket,json!({"content":"PASS"}));
+    let (socket, lead) = request(&server);
+    assert!(lead.to_string().contains("No additional advice"));
+    reply(socket,json!({"content":"Done"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::SubagentStarted{..})).count(),3);
+    assert!(matches!(events.last(),Some(Event::Done(Ok(_)))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn long_history_keeps_the_current_task_and_drops_old_payloads() {
+    let (server, mut config) = fixture(true, true);
+    let dir = std::env::temp_dir().join(format!("agenthera-long-team-{}", crate::history::new_id()));
+    fs::create_dir(&dir).unwrap();
+    config.workspace = dir.display().to_string();
+    config.workspace_memory = false;
+    let (tx, rx) = mpsc::sync_channel(256);
+    agent::launch(config,vec![
+        json!({"role":"user","content":"Old request"}),
+        json!({"role":"assistant","content":"irrelevant ".repeat(5000)}),
+        json!({"role":"user","content":"Current task: review the parser."}),
+    ], tx, Arc::new(AtomicBool::new(false)));
+    for answer in ["Inspect invalid input", "Check the grammar", "PASS", "Done"] {
+        let (socket, body) = request(&server);
+        let text = body["messages"].to_string();
+        assert!(text.contains("Current task: review the parser."));
+        assert!(!text.contains(&"irrelevant ".repeat(100)));
+        reply(socket,json!({"content":answer}));
+    }
+    assert!(matches!(rx.iter().last(),Some(Event::Done(Ok(_)))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn only_new_actionable_failures_spend_a_review() {
+    let (server, mut config) = fixture(true, true);
+    config.team_settings.opening = Opening::Critic;
+    config.team_settings.failure_reviews = 1;
+    config.max_rounds = 5;
+    let (rx, _, dir) = launch(config);
+    let (socket, _) = request(&server);
+    reply(socket,json!({"content":"PASS"}));
+    let read = |path: &str| json!({"type":"function","id":path,
+        "function":{"name":"read_file","arguments":json!({"path":path}).to_string()}});
+    let list = json!({"type":"function","id":"list",
+        "function":{"name":"list_files","arguments":"{\"path\":\".\"}"}});
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    reply(socket,json!({"tool_calls":[read("a.rs")]}));
+    let (socket, review) = request(&server);
+    assert!(review.get("tools").is_none() && review.to_string().contains("a.rs"));
+    reply(socket,json!({"content":"Check the path."}));
+    let (socket, lead) = request(&server);
+    assert!(lead.to_string().contains("Check the path."));
+    reply(socket,json!({"tool_calls":[list,read("a.rs")]}));
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    reply(socket,json!({"tool_calls":[read("b.rs")]}));
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    reply(socket,json!({"content":"Done"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert!(matches!(events.last(),Some(Event::Done(Ok(_)))));
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::SubagentStarted{..})).count(),2);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn deterministic_errors_and_denials_never_request_advice() {
+    for reason in ["Error: User denied approval.", "Error: Approval dismissed.",
+        "Error: Independent reviewer denied command. Do not retry.", "Repeated denied action: blocked",
+        "Error: Invalid Bash arguments: bad option"] {
+        assert!(!needs_diagnosis("run_command",reason));
+    }
+    assert!(!needs_diagnosis("apply_anchored","Error: Stale source revision"));
+    assert!(needs_diagnosis("run_command","Exit: exit code: 1"));
+    assert_eq!(Settings {reply_tokens:512,..Default::default()}.budget(64),Some(64));
+    assert_eq!(Settings {reply_tokens:512,..Default::default()}.budget(-1),Some(512));
+}
+
+#[test]
+fn cancellation_does_not_wait_for_stalled_http_headers() {
+    let (server, config) = fixture(true, true);
+    let (rx, cancel, dir) = launch(config);
+    let (socket, _) = request(&server);
+    cancel.store(true,Ordering::Release);
+    loop {
+        if let Event::Done(result) = rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            assert!(result.unwrap_err().contains("cancelled"));
+            break;
+        }
+    }
+    drop(socket);
     fs::remove_dir(dir).unwrap();
 }
 

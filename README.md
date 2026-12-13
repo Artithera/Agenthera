@@ -78,15 +78,21 @@ Select **Team** beside the model picker before sending a message. **Practicality
 
 Team replies stream directly into chat, including directory paths and code snippets. Agenthera adds “Do not write full code” immediately after each member’s default or custom system prompt. This is guidance for the model. Only Agenthera has access to workspace tools.
 
-Each member uses **Maximum output tokens** within the remaining context. If the model reaches a token limit after producing text, Agenthera marks the reply as partial and shares the available advice. A partial reply cannot trigger another member’s turn.
+Use **Settings → Agent → Agent team** to limit advisor tokens independently. Zero inherits **Maximum output tokens**. The smaller limit and remaining context always apply. If a member reaches a token limit after producing text, Agenthera marks the reply as partial and shares the available advice. A partial reply cannot trigger a peer turn.
 
 Open **Settings → Agent → Team system prompts** and expand a member’s name to edit their prompt. **Reset to default** restores that member’s instructions. A blank prompt also uses the default. Shared project instructions still apply. Select **Save settings** to keep edits after restarting.
 
 Team mode is off by default. The toggle applies to future chat messages across conversations. To keep it after restarting, use **Settings → Agent → Use team mode for chat** and select **Save settings**.
 
-The opening discussion uses three model requests. The managed local server runs them in sequence. External servers receive the first two in parallel. Members can ask each other questions, with up to four additional replies during the opening discussion and at most two extra replies per member.
+Choose how each turn starts in **Settings → Agent → Agent team**.
 
-After each batch of tools, one member reviews a text summary before Agenthera continues. Members rotate after successful batches and Critic reviews failures. Agenthera can also call `consult_team` to ask a specific member a question. A member can end a message with a line such as `@Critic: Which edge case is missing?` to invite a reply. Each update or consultation allows up to six contributions, two per member. Each contribution uses another model request. Members can only tag a teammate with a turn available. A **Pass** stays visible in chat and counts as a turn. Semantic Engine tasks remain independent.
+* **Full team** starts with three requests. Managed models process them in sequence. External servers receive the first two in parallel. Critic sees both proposals before responding.
+* **Critic only** starts with a single independent review of the request.
+* **On demand** skips opening requests and automatic failure reviews. The lead can still ask for help.
+
+Successful tools never trigger automatic advice. By default Critic reviews up to two batches with new failures per turn. Denials, repeated failures and routine patch recovery do not trigger a fresh review. Command approval remains independent.
+
+Agenthera can use `consult_team` for up to six fresh consultations per turn. Identical questions reuse the previous answer while the evidence is unchanged. Full team openings and direct consultations allow one peer reply by default. Set the limit from zero to three. Each contribution costs a model request. Members may end a reply with `@Critic: Which edge case is missing?` to request a response. A **Pass** stays visible and consumes a turn. Semantic Engine tasks stay independent.
 
 ## Customize Agenthera
 

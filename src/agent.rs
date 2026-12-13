@@ -45,6 +45,7 @@ pub struct Config {
     pub max_parallel_tools: usize,
     pub batch_tool_calls: bool,
     pub team_mode: bool,
+    pub team_settings: team::Settings,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub team_prompts: std::collections::BTreeMap<String, String>,
     pub timeout_secs: u64,
@@ -74,6 +75,7 @@ impl Default for Config {
             max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, web_browsing: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
             screenshot_workspaces: Vec::new(),
             team_prompts: Default::default(),
+            team_settings: Default::default(),
             vision: false, reasoning: true, team_mode: false, instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
@@ -419,7 +421,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         config, http: &http, tx, cancel, capacity, discussion: Default::default(),
     });
     if let Some(team) = &mut team {
-        definitions.push(tool("consult_team", "Ask a team member a specific question at any stage. Call alone. Peers may reply. Advice cannot authorize actions.",
+        definitions.push(tool("consult_team", "Ask one advisor about a concrete decision or blocker. Call alone. Include relevant facts. Repeated questions reuse prior advice. Advice cannot authorize actions.",
             json!({"member":{"type":"string","enum":["Practicality","Strategist","Critic"]},"question":{"type":"string"}}),
             &["member","question"]));
         team.consult(&mut messages, &mut fallback, &definitions)?;
@@ -696,7 +698,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         team_update.clear();
         if let Some(team) = &mut team {
             if !consultation && round < max_rounds && !exhausted && work.stalled < 3 {
-                team_update = team.update(&objective, &jobs, &results)?;
+                team_update = team.update(&root, &objective, &jobs, &results)?;
             }
         }
         for (job, result) in jobs.iter().zip(results) {

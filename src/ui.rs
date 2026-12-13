@@ -1258,7 +1258,7 @@ impl Agenthera {
 
     fn team_toggle(&mut self, ui: &mut egui::Ui, busy: bool) {
         if ui.add_enabled(!busy, Self::composer_button("Team", self.config.team_mode))
-            .on_hover_text("Practicality, Strategist and Critic review the task, respond to new tool results and answer each other. Each contribution uses another model request.")
+            .on_hover_text("Enable team advice. Choose full team, Critic only or on demand in Settings → Agent.")
             .clicked() {
             self.config.team_mode = !self.config.team_mode;
         }
@@ -2109,6 +2109,7 @@ fn mention_markdown(text: &str) -> std::borrow::Cow<'_, str> {
 fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Message, width: f32, avatar: f32) {
     let advisor = message.subagent.as_ref().filter(|agent| agent.advisor);
     let (label, text, color) = match advisor {
+        Some(agent) if agent.result.as_ref().is_some_and(|result| !result.success) => (agent.title.as_str(), "", RED),
         Some(agent) if agent.response.trim().eq_ignore_ascii_case("PASS") => (agent.title.as_str(), "Pass", PURPLE),
         Some(agent) => (agent.title.as_str(), agent.response.as_str(), PURPLE),
         None if message.role == "error" => ("Task error", message.text.as_str(), RED),
@@ -2134,6 +2135,21 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
             card().inner_margin(10).show(ui, |ui| {
                 ui.set_max_width((bubble - 22.0).max(1.0));
                 ui.label(RichText::new(label).strong().color(color));
+                if let Some(agent) = advisor {
+                    let phase = message.text.lines().next().unwrap_or("");
+                    let phase = if phase == "Consultation" || phase.starts_with("Question from Agenthera:") { "Consultation" }
+                        else if phase.starts_with("Diagnose this new failed") { "Failure review" }
+                        else if matches!(phase, "Opening proposal" | "Independent review" | "Review opening proposals") || phase.starts_with("Reply to ") { phase }
+                        else { "" };
+                    let summary = match &agent.result {
+                        None => "Working".into(),
+                        Some(result) => {
+                            let tokens = result.completion_tokens.map(|n| format!(" · {n} tokens")).unwrap_or_default();
+                            format!("{:.1}s{tokens}", result.elapsed.as_secs_f32())
+                        }
+                    };
+                    if !phase.is_empty() { muted(ui, format!("{phase} · {summary}")); }
+                }
                 if !text.is_empty() {
                     // Share the assistant's full Markdown viewer for live and
                     // restored team responses, including syntax-highlighted code.
