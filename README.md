@@ -12,7 +12,10 @@
 
 [Get started](#getting-started) · [Wiki](https://github.com/Artithera/Agenthera/wiki) · [Troubleshooting](https://github.com/Artithera/Agenthera/wiki/Troubleshooting) · [Contribute](COLLABORATION.md)
 
-<img width="1920" height="1009" alt="Agenthera desktop showing a conversation, tool activity and workspace files" src="https://github.com/user-attachments/assets/6714e75b-3e4a-4e1f-ba5b-091084709515" />
+
+https://github.com/user-attachments/assets/bc799443-b68d-42cb-bbde-bffa35a1048a
+
+
 
 </div>
 
