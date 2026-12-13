@@ -348,6 +348,7 @@ enum ConversationAction { Select(usize), Rename(usize), Pin(usize), Duplicate(us
 struct Approval {
     title: String, detail: String, reply: mpsc::Sender<bool>,
     screenshot_root: Option<std::path::PathBuf>, save_error: Option<String>,
+    command: Option<Box<agent::CommandApproval>>,
 }
 
 impl Approval {
@@ -864,8 +865,8 @@ impl Agenthera {
                         if success { tool.live_output = String::new(); }
                     }
                 }
-                Event::Approval { title, detail, screenshot_root, reply } => {
-                    let request = Approval { title, detail, screenshot_root, reply, save_error: None };
+                Event::Approval { title, detail, screenshot_root, command, reply } => {
+                    let request = Approval { title, detail, screenshot_root, reply, save_error: None, command };
                     if self.cancel.load(Ordering::Relaxed) { let _ = request.reply.send(false); }
                     else if request.remembered(&self.config) { let _ = request.reply.send(true); }
                     else {
@@ -1467,26 +1468,41 @@ impl Agenthera {
         let mut decision = None;
         if let Some(a) = &mut self.approval {
             let viewport = ctx.content_rect();
-            let width = (viewport.width() - 48.0).clamp(1.0, 580.0);
-            let detail_height = (viewport.height() * 0.5).clamp(1.0, 340.0);
-            egui::Window::new("Tool approval required")
+            let width = (viewport.width() - 64.0).clamp(1.0, 650.0);
+            let detail_height = (viewport.height() - 192.0).clamp(1.0, 560.0);
+            egui::Window::new("Permission request")
+                .id(egui::Id::new("tool_approval"))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .order(egui::Order::Foreground)
                 .movable(false).collapsible(false).resizable(false)
                 .default_width(width).show(ctx, |ui| {
                     ui.set_width(width);
-                    ui.label(RichText::new(&a.title).strong().color(PURPLE));
-                    egui::ScrollArea::vertical().max_height(detail_height).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&a.detail).monospace().size(12.0)).wrap());
-                    });
+                    ui.set_max_width(width);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.label(RichText::new(&a.title).size(20.0).strong().color(TEXT));
+                    muted(ui, "Agenthera needs your permission before continuing.");
                     ui.separator();
-                    if let Some(root) = &a.screenshot_root {
-                        muted(ui, format!("Always allow applies to every HTML preview in this workspace, including future chats. Revoke in Settings → Agent.\n{}", agent::display_path(root)));
-                    }
-                    if let Some(error) = &a.save_error { ui.colored_label(RED, error); }
+                    egui::ScrollArea::vertical().id_salt("approval_content").max_height(detail_height)
+                        .auto_shrink([false,true]).stick_to_bottom(false).show(ui, |ui| {
+                            if let Some(command)=&a.command {
+                                command_approval_content(ui,command,&a.detail);
+                            } else {
+                                approval_section(ui,"Requested action");
+                                card().fill(TEXT_BLOCK).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0).color(TEXT)).wrap().selectable(true));
+                                });
+                            }
+                            if let Some(root) = &a.screenshot_root {
+                                approval_section(ui,"Persistent permission");
+                                ui.label("Always allow applies to every HTML preview in this workspace, including future chats. Revoke it in Settings → Agent.");
+                                approval_value(ui,"Workspace",&agent::display_path(root),true);
+                            }
+                            if let Some(error) = &a.save_error { ui.colored_label(RED, error); }
+                        });
+                    ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Deny").clicked() { decision = Some(false); }
-                        if primary(ui, "Approve once").clicked() { decision = Some(true); }
+                        if ui.button("Copy details").clicked() { ui.ctx().copy_text(a.detail.clone()); }
                         if let Some(root) = &a.screenshot_root {
                             if ui.button("Always allow screenshots").clicked() {
                                 match runtime::remember_screenshots(root) {
@@ -1498,6 +1514,11 @@ impl Agenthera {
                                 }
                             }
                         }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary(ui, "Approve once").clicked() { decision = Some(true); }
+                            if ui.add(egui::Button::new(RichText::new("Deny").strong().color(RED))
+                                .min_size(Vec2::new(80.0,32.0))).clicked() { decision = Some(false); }
+                        });
                     });
                 });
         }
@@ -1505,6 +1526,78 @@ impl Agenthera {
             if let Some(a) = self.approval.take() { let _ = a.reply.send(decision); }
         }
     }
+}
+
+fn approval_section(ui: &mut egui::Ui, label: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(label).strong().size(13.0).color(MUTED));
+}
+
+fn approval_value(ui: &mut egui::Ui, label: &str, value: &str, code: bool) {
+    muted(ui,label);
+    let text=RichText::new(value).size(13.0).color(TEXT);
+    let text=if code{text.monospace()}else{text};
+    ui.add(egui::Label::new(text).wrap().selectable(true));
+}
+
+fn approval_risk_color(risk: &str) -> Color32 {
+    match risk {
+        "Low"=>GREEN,
+        "Moderate"=>Color32::from_rgb(224,184,104),
+        "High"|"Critical"=>RED,
+        _=>MUTED,
+    }
+}
+
+fn command_approval_content(ui: &mut egui::Ui, command: &agent::CommandApproval, detail: &str) {
+    approval_section(ui,"Risk assessment");
+    card().inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Local risk: {}",command.local_risk)).strong().color(approval_risk_color(command.local_risk)));
+            ui.separator();
+            ui.label(RichText::new(format!("Reviewer risk: {}",command.reviewer_risk)).strong().color(approval_risk_color(command.reviewer_risk)));
+        });
+        approval_value(ui,"Reviewer recommendation",command.recommendation,false);
+        approval_value(ui,"Why the reviewer needs your decision",&command.reviewer_reason,false);
+        approval_value(ui,"Local policy",command.local_reason,false);
+        muted(ui,if command.eligible {"Local policy permits eligible reviewer acceptance, but this review requires confirmation."}
+            else {"Local policy requires your explicit approval."});
+    });
+    if command.native_host {
+        Frame::default().fill(TEXT_BLOCK).stroke(Stroke::new(1.0,Color32::from_rgb(157,116,60)))
+            .corner_radius(6).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Native host access").strong().color(Color32::from_rgb(224,184,104)));
+                ui.label("Runs as your Windows user without OS isolation. This command may access files outside the workspace, credentials and the network.");
+            });
+    } else {
+        muted(ui,"Runs in the configured workspace sandbox. See the execution plan for its restrictions.");
+    }
+    approval_section(ui,"Command");
+    card().fill(TEXT_BLOCK).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        approval_value(ui,"Program",&command.program,true);
+        approval_value(ui,"Resolved executable",&command.executable,true);
+        approval_value(ui,"Working directory",&command.cwd,true);
+        muted(ui,"Arguments (exact order)");
+        if command.args.is_empty() { ui.label("No arguments"); }
+        else {
+            // One escaped JSON string per row makes literal whitespace,
+            // newlines and shell operators distinguishable from argument splits.
+            for (index,arg) in command.args.iter().enumerate() {
+                let literal=serde_json::to_string(arg).unwrap_or_else(|_|format!("{arg:?}"));
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(format!("{:>2}",index+1)).monospace().color(MUTED).size(12.0));
+                    ui.add(egui::Label::new(RichText::new(literal).monospace().color(TEXT).size(13.0)).wrap().selectable(true));
+                });
+            }
+        }
+    });
+    egui::CollapsingHeader::new("Full execution plan and review diagnostics").id_salt("approval_raw")
+        .default_open(false).show(ui, |ui| {
+            plain_output(ui,"approval_raw_detail",detail);
+        });
 }
 
 fn centered(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui)) {
@@ -2597,7 +2690,7 @@ mod activity_tests {
         let (reply, _) = mpsc::channel();
         let root = std::env::current_dir().unwrap();
         let mut request = Approval { title: "Preview index.html".into(), detail: String::new(),
-            reply, screenshot_root: Some(root.clone()), save_error: None };
+            reply, screenshot_root: Some(root.clone()), save_error: None, command: None };
         let mut config: Config = serde_json::from_str("{}").unwrap();
         assert!(!request.remembered(&config));
         config.screenshot_workspaces.push(root.clone());
