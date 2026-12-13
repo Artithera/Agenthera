@@ -3,10 +3,11 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('cpu', 'cuda')]
-    [string]$Backend = 'cpu',
+    [ValidateSet('auto', 'cpu', 'cuda', 'cuda13', 'vulkan', 'rocm', 'sycl')]
+    [string]$Backend = 'auto',
     [string]$Release = 'latest',
     [switch]$Force,
+    [switch]$SideBySide,
     [switch]$ResolveOnly
 )
 
@@ -17,7 +18,20 @@ if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) {
 }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $root = $PSScriptRoot
-$runtime = Join-Path $root 'runtime'
+$runtimeRoot = Join-Path $root 'runtime'
+if ($Backend -eq 'auto') {
+    # Vulkan is the broad compatibility path for AMD RDNA2 and Intel.
+    # Keep CUDA 12.4 for NVIDIA cards including Pascal; no ROCm gfx overrides.
+    $adapters = @()
+    try { $adapters = @(Get-CimInstance Win32_VideoController -ErrorAction Stop) }
+    catch { Write-Warning "GPU detection unavailable: $_" }
+    $names = @($adapters | ForEach-Object { $_.Name })
+    if (@($names | Where-Object { $_ -match 'NVIDIA' }).Count -gt 0) { $Backend = 'cuda' }
+    elseif (@($names | Where-Object { $_ -match 'AMD|Radeon|Intel' }).Count -gt 0) { $Backend = 'vulkan' }
+    else { $Backend = 'cpu' }
+    Write-Host "Detected adapters: $($names -join ', '); selected $Backend. Override with -Backend."
+}
+$runtime = if ($SideBySide) { Join-Path $runtimeRoot $Backend } else { $runtimeRoot }
 $models = Join-Path $root 'models'
 $server = Join-Path $runtime 'llama-server.exe'
 New-Item -ItemType Directory -Force -Path $models | Out-Null
@@ -30,16 +44,26 @@ $api = 'https://api.github.com/repos/ggml-org/llama.cpp/releases'
 $headers = @{ 'User-Agent' = 'Agenthera-runtime-setup'; 'Accept' = 'application/vnd.github+json' }
 
 function Get-RuntimeAssets($info) {
-    $suffix = if ($Backend -eq 'cuda') { 'win-cuda-12.4-x64.zip' } else { 'win-cpu-x64.zip' }
-    $pattern = '^llama-.+-bin-' + [regex]::Escape($suffix) + '$'
-    $serverAssets = @($info.assets | Where-Object { $_.name -match $pattern })
-    if ($serverAssets.Count -ne 1) { return }
-    if ($Backend -eq 'cuda') {
-        $cudaAssets = @($info.assets | Where-Object { $_.name -match '^cudart-llama(?:-.+)?-bin-win-cuda-12\.4-x64\.zip$' })
-        if ($cudaAssets.Count -ne 1) { return }
-        return @($serverAssets[0], $cudaAssets[0])
+    $pattern = switch ($Backend) {
+        'cpu'    { '^llama-.+-bin-win-cpu-x64\.zip$' }
+        'cuda'   { '^llama-.+-bin-win-cuda-12\.4-x64\.zip$' }
+        'cuda13' { '^llama-.+-bin-win-cuda-13\.[0-9]+-x64\.zip$' }
+        'vulkan' { '^llama-.+-bin-win-vulkan-x64\.zip$' }
+        'rocm'   { '^llama-.+-bin-win-rocm-[0-9]+(?:\.[0-9]+)+-x64\.zip$' }
+        'sycl'   { '^llama-.+-bin-win-sycl-x64\.zip$' }
     }
-    return @($serverAssets[0])
+    $serverAssets = @($info.assets | Where-Object { $_.name -match $pattern } |
+        Sort-Object @{Expression={ if ($_.name -match 'win-(?:cuda|rocm)-([0-9.]+)-x64') { [version]$Matches[1] } else { [version]'0.0' } }} -Descending)
+    foreach ($serverAsset in $serverAssets) {
+        if ($Backend -in @('cuda', 'cuda13')) {
+            if ($serverAsset.name -notmatch 'win-cuda-([0-9.]+)-x64\.zip$') { continue }
+            $cudaVersion = [regex]::Escape($Matches[1])
+            $cudaAssets = @($info.assets | Where-Object { $_.name -match ('^cudart-llama(?:-.+)?-bin-win-cuda-' + $cudaVersion + '-x64\.zip$') })
+            if ($cudaAssets.Count -ne 1) { continue }
+            return @($serverAsset, $cudaAssets[0])
+        }
+        return @($serverAsset)
+    }
 }
 
 $releaseInfo = $null
@@ -62,7 +86,7 @@ if ($Release -eq 'latest') {
         }
     }
     if ($null -eq $releaseInfo) {
-        # Known upstream build with both CPU and CUDA 12.4 Windows x64 assets.
+        # Known upstream build with CPU, CUDA, Vulkan, ROCm and SYCL assets.
         Write-Warning 'No compatible build found in recent releases; trying verified build b13171.'
         $candidate = Invoke-RestMethod -Uri "$api/tags/b13171" -Headers $headers
         $selected = @(Get-RuntimeAssets $candidate)
@@ -122,6 +146,15 @@ try {
     if (Test-Path (Join-Path $runtime 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $runtime 'README.md') -Destination $install -Force
     }
+    if ($SideBySide) { New-Item -ItemType Directory -Force -Path $runtimeRoot | Out-Null }
+    if (-not $SideBySide -and (Test-Path $runtime)) {
+        # Never move or delete separately installed backends when replacing the legacy root.
+        foreach ($name in @('cpu','cuda','cuda13','vulkan','rocm','sycl')) {
+            if (Test-Path (Join-Path $runtime $name) -PathType Container) {
+                throw 'Side-by-side runtimes exist. Use -SideBySide to install or replace a backend without moving them.'
+            }
+        }
+    }
     if (Test-Path $runtime) {
         if (-not $Force -and @(Get-ChildItem -LiteralPath $runtime -Force | Where-Object { $_.Name -ne 'README.md' }).Count -gt 0) {
             throw 'Runtime directory contains existing files. Use -Force to replace it.'
@@ -137,6 +170,7 @@ try {
         throw
     }
     Write-Host "Installed $($releaseInfo.tag_name) ($Backend) to $runtime"
+    Write-Host "In Agenthera Settings > Models choose the installed llama-server executable."
     if (Test-Path $backup) { Write-Host "Previous runtime retained at $backup" }
     Write-Host "Place GGUF models in $models"
 } finally {

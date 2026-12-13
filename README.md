@@ -32,12 +32,20 @@ git clone https://github.com/Artithera/Agenthera.git
 cd Agenthera
 ~~~
 
-**Windows x64** · From PowerShell, install the CPU runtime and launch the app. For a compatible NVIDIA setup, replace `cpu` with `cuda`. Set **GPU layers** to `0` for CPU inference.
+**Windows x64** · From PowerShell, install a runtime and launch the app. Automatic installation detects NVIDIA, AMD and Intel adapters. Vulkan is recommended for AMD Radeon RX 6000 (including RX 6700 XT) and Intel GPUs; it also works on compatible NVIDIA cards. CUDA 12.4 remains available for older NVIDIA GPUs including Pascal, CUDA 13 for supported newer GPUs, and ROCm or SYCL for supported hardware and drivers. CPU remains available.
 
 ~~~powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./setup-runtime.ps1 -Backend cpu
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./setup-runtime.ps1 -Backend auto
 cargo run --release --locked
 ~~~
+
+To install the Vulkan runtime beside an existing CUDA or CPU installation:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./setup-runtime.ps1 -Backend vulkan -SideBySide
+```
+
+Select the installed backend under **Settings → Models** (or browse to a custom server). In **Inference → GPU devices**, leave the device IDs blank for automatic placement, or enter the exact IDs shown in **Runtime logs** after a load, for example `Vulkan0` or `Vulkan0,Vulkan1`. Select CPU to disable GPU offload. Enable Auto inference or choose GPU layers and context manually. Update GPU drivers if no devices are detected; ROCm support depends on the exact GPU and OS, not just the AMD brand. No backend can guarantee every GGUF architecture, quantization or optional inference feature works; disable unsupported MTP or flash attention options or try another backend.
 
 **Linux** · Install the [native build dependencies](https://github.com/Artithera/Agenthera/wiki/Installation#linux) and extract llama.cpp into `runtime/`. Run `cargo run --release --locked`.
 

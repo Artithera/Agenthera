@@ -160,41 +160,63 @@ impl Automatic {
     }
 }
 
-fn available_mib(output: &str) -> Option<u64> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let (_, value) = line.rsplit_once(", ")?;
-            value.strip_suffix(" MiB free)")?.parse::<u64>().ok()
-        })
-        .max()
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Device {
+    pub id: String,
+    pub name: String,
+    pub free_mib: u64,
+}
+fn parse_devices(output: &str) -> Vec<Device> {
+    let mut devices: Vec<Device> = Vec::new();
+    for line in output.lines() {
+        let Some((id, rest)) = line.trim().split_once(": ") else { continue; };
+        if id.is_empty() || !id.as_bytes().last().is_some_and(u8::is_ascii_digit) ||
+            !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'_'|b'-'|b'.')) { continue; }
+        let Some((name, memory)) = rest.rsplit_once(" (") else { continue; };
+        let Some((_, free)) = memory.rsplit_once(", ") else { continue; };
+        let Some(free_mib) = free.strip_suffix(" MiB free)").and_then(|v| v.parse::<u64>().ok()) else { continue; };
+        if !devices.iter().any(|d| d.id == id) {
+            devices.push(Device { id: id.to_owned(), name: name.to_owned(), free_mib });
+        }
+    }
+    devices
+}
+pub(super) fn selected_memory(devices: &[Device], ids: &[&str]) -> Option<u64> {
+    devices.iter().filter(|d| ids.is_empty() || ids.contains(&d.id.as_str())).map(|d| d.free_mib).max()
 }
 
-// Only probe the selected runtime on an explicit load, off the UI thread.
-// A missing flag or another output format falls back to a smaller context.
-pub(super) fn device_memory(exe: &Path, stop: &mpsc::Receiver<()>) -> Option<u64> {
+// Drain both pipes concurrently: backend initialization can print more than
+// a pipe buffer before process exit. Bound retained bytes, not bytes drained.
+fn drain(mut pipe: impl Read) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut buffer = [0u8;4096];
+    while let Ok(n) = pipe.read(&mut buffer) {
+        if n == 0 { break; }
+        result.extend_from_slice(&buffer[..n]);
+        if result.len() > 65536 { result.drain(..result.len()-65536); }
+    }
+    result
+}
+pub(super) fn probe_devices(exe: &Path, stop: &mpsc::Receiver<()>) -> Result<Option<Vec<Device>>, String> {
     let mut cmd = super::server_command(exe);
-    cmd.arg("--list-devices").stderr(Stdio::null());
-    let mut process = Process(cmd.spawn().ok()?);
+    cmd.arg("--list-devices").stderr(Stdio::piped());
+    let mut process = Process(cmd.spawn().map_err(|e| e.to_string())?);
+    let stdout = process.0.stdout.take().ok_or("Missing probe stdout")?;
+    let stderr = process.0.stderr.take().ok_or("Missing probe stderr")?;
+    let out = thread::spawn(move || drain(stdout));
+    let err = thread::spawn(move || drain(stderr));
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(6) && !stopped(stop) {
-        if let Some(status) = process.0.try_wait().ok()? {
-            if !status.success() {
-                return None;
-            }
-            let mut output = String::new();
-            process
-                .0
-                .stdout
-                .take()?
-                .take(16384)
-                .read_to_string(&mut output)
-                .ok()?;
-            return available_mib(&output);
+    loop {
+        if stopped(stop) { return Ok(None); }
+        if start.elapsed() >= Duration::from_secs(6) { return Err("Device probe timed out.".into()); }
+        if let Some(status) = process.0.try_wait().map_err(|e| e.to_string())? {
+            if !status.success() { return Err(format!("Device probe exited {status}.")); }
+            let output = out.join().map_err(|_| "Device probe stdout failed.")?;
+            let errors = err.join().map_err(|_| "Device probe stderr failed.")?;
+            return Ok(Some(parse_devices(&format!("{}\n{}", String::from_utf8_lossy(&output), String::from_utf8_lossy(&errors)))));
         }
         thread::sleep(Duration::from_millis(40));
     }
-    None
 }
 
 #[cfg(test)]
@@ -271,12 +293,17 @@ mod tests {
         assert_eq!(c.context_capacity, 16384);
         assert!(c.seed.is_none());
         assert_eq!(
-            available_mib(
+            selected_memory(&parse_devices(
                 "CUDA0: card (8191 MiB, 7215 MiB free)\r\nCUDA1: card (4096 MiB, 3000 MiB free)"
-            ),
+            ), &[]),
             Some(7215)
         );
-        assert_eq!(available_mib("no devices"), None);
+        assert_eq!(selected_memory(&parse_devices("no devices"), &[]), None);
+        let devices = parse_devices("Available devices:\n  Vulkan0: AMD Radeon RX 6700 XT (12272 MiB, 11000 MiB free)\n  Vulkan1: Intel Graphics (4096 MiB, 3000 MiB free)\n  ROCm0: AMD Radeon (16384 MiB, 15000 MiB free)");
+        assert_eq!(devices.len(), 3);
+        assert_eq!(selected_memory(&devices, &["Vulkan0"]), Some(11000));
+        assert_eq!(selected_memory(&devices, &["Vulkan1"]), Some(3000));
+        assert_eq!(selected_memory(&devices, &["none"]), None);
     }
 
     #[test]

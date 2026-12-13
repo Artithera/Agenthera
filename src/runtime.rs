@@ -54,6 +54,8 @@ pub enum ExpertPlacement { Default, FirstLayers, AllCpu }
 pub struct Settings {
     pub auto_inference: bool,
     pub executable: String,
+    /// Empty uses llama.cpp's automatic device selection; "none" is CPU-only.
+    pub devices: String,
     pub model_dir: String,
     pub model_path: String,
     pub projector_path: String,
@@ -108,6 +110,26 @@ pub fn default_executable() -> String {
     format!("runtime/{}", server_name())
 }
 
+pub fn backend_executable(backend: &str) -> String {
+    format!("runtime/{backend}/{}", server_name())
+}
+
+fn selected_devices(value: &str) -> Result<Vec<&str>, String> {
+    if value.trim().is_empty() { return Ok(Vec::new()); }
+    let ids: Vec<_> = value.split(',').map(str::trim).collect();
+    if ids.len() > 16 || ids.iter().any(|id| id.is_empty() || id.len() > 64 ||
+        !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'_'|b'-'|b'.'|b':'))) ||
+        (ids.contains(&"none") && ids.len() != 1) ||
+        ids.iter().enumerate().any(|(i,id)| ids[..i].contains(id)) {
+        return Err("Use comma-separated device IDs from runtime logs, or none for CPU.".into());
+    }
+    Ok(ids)
+}
+
+fn configure_devices(cmd: &mut Command, ids: &[&str]) {
+    if !ids.is_empty() { cmd.arg("--device").arg(ids.join(",")); }
+}
+
 pub fn ensure_directories() -> Result<(), String> {
     let root = app_root();
     for dir in ["runtime", "models"] {
@@ -121,7 +143,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             auto_inference: false,
-            executable: default_executable(),
+            executable: default_executable(), devices: String::new(),
             model_dir: "models".into(), model_path: String::new(), projector_path: String::new(),
             auto_projector: true, projector_cpu: false, mtp: true, mtp_draft: 3,
             context: 4096, gpu_layers: 99,
@@ -618,13 +640,42 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
         Some(path)
     } else if settings.auto_projector { discover_projector(&model, &info)? } else { None };
     let vision = projector.is_some();
+    let device_input = settings.devices.clone();
+    let ids = selected_devices(&device_input)?;
+    let cpu_only = ids.as_slice() == ["none"];
+    let _ = logs.try_send(format!("Runtime executable: {}", exe.display()));
+    let devices = match automatic::probe_devices(&exe, stop) {
+        Ok(Some(devices)) => Some(devices),
+        Ok(None) => return Ok(()), // cancelled during discovery
+        Err(error) => {
+            let _ = logs.try_send(format!("Device discovery unavailable: {error}"));
+            None
+        }
+    };
+    if let Some(devices) = &devices {
+        if devices.is_empty() { let _ = logs.try_send("No GPU devices reported by this runtime. Check the installed backend and drivers.".into()); }
+        for device in devices {
+            let _ = logs.try_send(format!("Device {}: {} ({} MiB free)", device.id, device.name, device.free_mib));
+        }
+        if !cpu_only && ids.iter().any(|id| !devices.iter().any(|d| d.id == *id)) {
+            return Err("Selected GPU not reported by this runtime. See Runtime logs; clear or correct the device IDs in Inference.".into());
+        }
+    }
+    let free = devices.as_ref().and_then(|devices| automatic::selected_memory(devices, &ids));
     let automatic = if settings.auto_inference {
-        let free = automatic::device_memory(&exe, stop);
-        if stopped(stop) { return Ok(()); }
         let bytes = model.metadata().map_err(|e| e.to_string())?.len();
         Some(Automatic::local(&mut settings, &info, bytes, free, vision)?)
     } else { None };
+    // Explicit CPU selection must override saved/automatic GPU placement.
+    if cpu_only {
+        settings.auto_fit = false;
+        settings.gpu_layers = 0;
+        settings.cpu_kv = true;
+        settings.projector_cpu = true;
+    }
     let mut cmd = server_command(&exe);
+    configure_devices(&mut cmd, &ids);
+    let _ = logs.try_send(format!("Device selection: {}", if ids.is_empty() { "runtime automatic".into() } else { ids.join(",") }));
     let mtp = inference_options(&mut cmd, &settings, &info, projector.as_deref());
     configure_placement(&mut cmd, &settings, &info);
     if let Some(auto) = &automatic {
@@ -689,6 +740,19 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_device_selection_is_backend_agnostic() {
+        for value in ["Vulkan0", "CUDA0", "ROCm0", "SYCL0", "none", "Vulkan0, Vulkan1"] {
+            let ids = selected_devices(value).unwrap();
+            let mut cmd = Command::new("llama-server");
+            configure_devices(&mut cmd, &ids);
+            assert_eq!(cmd.get_args().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>(), vec!["--device".to_owned(), ids.join(",")]);
+        }
+        assert!(selected_devices("").unwrap().is_empty());
+        for value in ["none,Vulkan0", "Vulkan0,Vulkan0", "--device Vulkan0", "Vulkan0,"] {
+            assert!(selected_devices(value).is_err());
+        }
+    }
     #[test]
     fn root_resolution_and_portable_paths() {
         let mut nonce = [0u8; 8];

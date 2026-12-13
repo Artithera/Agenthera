@@ -605,6 +605,21 @@ impl Agenthera {
                                     .truncate(),
                                 );
                             });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Installed runtimes:");
+                                for (backend, label) in [("cuda", "CUDA 12"), ("cuda13", "CUDA 13"), ("vulkan", "Vulkan"), ("rocm", "ROCm"), ("sycl", "SYCL"), ("cpu", "CPU")] {
+                                    let path = runtime::backend_executable(backend);
+                                    if runtime::resolve(&path).is_file() && ui.selectable_label(self.runtime_settings.executable == path, label).clicked() {
+                                        self.runtime_settings.executable = path;
+                                        self.runtime_settings.devices.clear();
+                                    }
+                                }
+                                if ui.selectable_label(self.runtime_settings.executable == runtime::default_executable(), "Default / existing").clicked() {
+                                    self.runtime_settings.executable = runtime::default_executable();
+                                    self.runtime_settings.devices.clear();
+                                }
+                            });
+                            muted(ui, "AMD RX 6000 and Intel: Vulkan. NVIDIA: CUDA 12 (older GPUs) or CUDA 13 (supported newer GPUs). For side-by-side installs run setup-runtime.ps1 -Backend vulkan -SideBySide.");
                             path_row(
                                 ui,
                                 frame,
@@ -619,6 +634,7 @@ impl Agenthera {
                                 );
                                 if ui.button("Restore default paths").clicked() {
                                     self.runtime_settings.executable = runtime::default_executable();
+                                    self.runtime_settings.devices.clear();
                                     self.runtime_settings.model_dir = "models".into();
                                     self.runtime_settings.model_path.clear();
                                     self.runtime_settings.projector_path.clear();
@@ -669,6 +685,22 @@ impl Agenthera {
                         muted(ui, "Auto chooses sampling and output length using your configured context. The external server controls hardware and acceleration.");
                     }
                 });
+                if self.config.managed {
+                    group(ui, "GPU devices", |ui| {
+                        ui.add_enabled_ui(!busy && !active, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Device IDs");
+                                ui.add(egui::TextEdit::singleline(&mut self.runtime_settings.devices).hint_text("Automatic").desired_width(180.));
+                                if ui.button("Auto").clicked() { self.runtime_settings.devices.clear(); }
+                                if ui.button("CPU").clicked() { self.runtime_settings.devices = "none".into(); }
+                            });
+                        });
+                        muted(ui, "Leave empty for automatic GPU placement, or enter IDs from Runtime logs (e.g. Vulkan0, CUDA0, ROCm0). Separate multiple IDs with commas. Select none for CPU-only. Unload before changing.");
+                        for line in self.runtime.logs.iter().filter(|line| line.starts_with("Device ") || line.starts_with("No GPU devices")).take(16) {
+                            ui.label(RichText::new(line).color(MUTED));
+                        }
+                    });
+                }
                 if self.runtime_settings.auto_inference {
                     if !self.config.managed {
                         group(ui, "Automatic sampling", |ui| {
