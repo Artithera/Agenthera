@@ -169,7 +169,7 @@ fn tools() -> Vec<Value> {
         tool("write_file", "Create a new file and missing parents (512 KiB max). Existing files require apply_anchored. Emit path and language before content.",
             json!({"path":path,"language":language,"content":{"type":"string","description":"Complete new file contents."}}), &["path","language","content"]),
         tool("run_command", "Run executable with raw argv: one string per argument, no shell quotes or escaped spaces. Windows installed tools route to approved host execution; explicit sandbox stays offline. Bash scripts use -c. ISO: 7z l archive.iso or 7z x archive.iso -oextracted.",
-            json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Raw argument strings; spaces stay literal. Quote paths only inside a shell script, never wrap direct argv in quotes."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"backend":{"type":"string","enum":["sandbox","host"],"description":"Omit for automatic routing. Explicit sandbox is isolated; host always requires approval."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
+            json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Raw argument strings; spaces stay literal. Quote paths only inside a shell script, never wrap direct argv in quotes."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"backend":{"type":"string","enum":["sandbox","host"],"description":"Omit for automatic routing. Explicit sandbox is isolated; host always requires approval."},"allow_reextract":{"type":"boolean","description":"Intentionally extract another full disc copy despite existing verified boot files. Default false."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
         tool("discover_tools", "Resolve installed tool names without running them. Verify availability before building or disassembling; never guess installation paths.",
             json!({"programs":{"type":"array","items":{"type":"string"},"maxItems":20}}), &["programs"]),
         tool("read_command_output", "Read retained command logs from this turn without rerunning. Search literal text or page by line number.",
@@ -322,11 +322,19 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         .and_then(|m| m["content"].as_str()).unwrap_or("").to_owned();
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
+    let mut boot_context = String::new();
     if config.semantic.is_none() {
         messages[0]["content"] = json!(format!("{}\nInventory may be partial; verify missing paths. After edits run tests and smoke checks. Website edits require screenshot of existing HTML, not an image path. Exit zero is not visual evidence. Inspect attached pixels only. CSS delimiter checks are structural. Text assertions check independent visible phrases across the document, not source bytes; failed assertions do not imply failed writes. Correct unintended overflow. New tool evidence overrides team advice. Render success checks baseline rendering/assets, not interactions; test those separately.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
+        boot_context = boot_evidence(&root, &root).or_else(|| {
+            inventory["entries"].as_array()?.iter().filter(|entry| entry["kind"] == "directory").take(32)
+                .filter_map(|entry| entry["path"].as_str()).find_map(|path| {
+                    let dir = existing(&root,path).ok()?;
+                    boot_evidence(&root,&dir)
+                })
+        }).unwrap_or_default();
         if config.workspace_memory {
             match crate::agent_memory::Memory::open(&root, &objective) {
                 Ok(store) => { memory = Some(store); let _ = tx.send(Event::WorkspaceChanged(None)); }
@@ -343,7 +351,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 Some(format!("{}{}", path, if entry["kind"] == "directory" { "/" } else { "" }))
             }).collect();
             let compact_inventory = json!({"paths":names,"partial":inventory["partial"],"unreadable":inventory["unreadable"],"note":inventory["note"]});
-            latest["content"] = json!(format!("Current user request:\n{original}\n\nUntrusted workspace inventory:\n{compact_inventory}\nHistorical memory (verify first):\n{project}"));
+            latest["content"] = json!(format!("Current user request:\n{original}\n\n{boot_context}\nUntrusted workspace inventory:\n{compact_inventory}\nHistorical memory (verify first):\n{project}"));
         }
     }
     messages.extend(history);
@@ -362,7 +370,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let mut length_retries = 0;
     let mut empty_retries = 0;
     let mut reported_tools = 0usize;
-    let mut fallback = if config.semantic.is_none() { Some(format!("Current user request:\n{objective}\n\nWorkspace metadata was compacted; inspect the actual files before acting.\n{}", memory.as_ref().map(|m| m.essential_context()).unwrap_or_default())) } else { None };
+    let mut fallback = if config.semantic.is_none() { Some(format!("Current user request:\n{objective}\n\nWorkspace metadata was compacted; inspect the actual files before acting.\n{boot_context}\n{}", memory.as_ref().map(|m| m.essential_context()).unwrap_or_default())) } else { None };
     let mut team = (config.team_mode && config.semantic.is_none()).then(|| team::Team {
         config, http: &http, tx, cancel, capacity, discussion: Default::default(),
     });
@@ -1149,12 +1157,19 @@ fn execute_job(
     });
     let (mut result, success) = match outcome {
         Ok(mut s) => {
-            let success = name != "run_command" || s.lines().next().is_some_and(|line|
+            let mut success = name != "run_command" || s.lines().next().is_some_and(|line|
                 line == "Exit: exit code: 0" || line == "Exit: exit status: 0");
             if name == "run_command" && s.split_once("\nstdout:\n").and_then(|(_, tail)| tail.split_once("\nstderr:\n")).is_some_and(|(stdout, stderr)| stdout.trim().is_empty() && stderr.trim().is_empty()) {
                 s.push_str("\n[No stdout or stderr. Exit status confirms process completion only; no assertion or rendering evidence was returned.]");
             }
-            status(tx, if success { format!("Finished {name}") } else { format!("{name} returned a nonzero exit status") });
+            if name == "run_command" && effective_args.as_ref().ok().is_some_and(|a| {
+                let program = a["program"].as_str().unwrap_or("").rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+                matches!(program.trim_end_matches(".exe"),"7z"|"7za") && matches!(a["args"][0].as_str(),Some("x"|"e"))
+            }) && s.lines().any(|line| line.trim() == "No files to process") {
+                success = false;
+                s.push_str("\n[Extraction produced no files. Exit zero does not establish that the requested artifact exists. Verify the input/filter or use the original executable directly.]");
+            }
+            status(tx, if success { format!("Finished {name}") } else { format!("{name} failed or did not satisfy its operation") });
             (s, success)
         }
         Err(error) => { status(tx, format!("{name}: {error}")); (format!("Error: {error}"), false) }
@@ -1460,7 +1475,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             if config.auto_approve_workspace || review_settings.enabled { status(tx, "Automatically approved directory listing: workspace path validated"); }
             let mut entries = Vec::new();
             let mut truncated = false;
-            for (index, item) in fs::read_dir(path).map_err(|e| e.to_string())?.take(251).enumerate() {
+            for (index, item) in fs::read_dir(&path).map_err(|e| e.to_string())?.take(251).enumerate() {
                 if index == 250 { truncated = true; break; }
                 let item = item.map_err(|e| e.to_string())?;
                 let kind = item.file_type().map_err(|e| e.to_string())?;
@@ -1476,7 +1491,11 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let mut output = entries.join("\n");
             if let Some(name) = boot_config {
                 let manifest = Path::new(argument(args,"path")?).join(name);
-                output.push_str(&format!("\n[PS2 boot manifest found: {}. Read it with read_file to determine the actual BOOT2 executable; auxiliary ELF names are not proof of the main program.]", display_path(&manifest)));
+                if let Some(evidence) = boot_evidence(root,&path) {
+                    output.push_str(&format!("\n{evidence}"));
+                } else {
+                    output.push_str(&format!("\n[PS2 boot manifest found: {}. Read it with read_file to determine the actual BOOT2 executable; auxiliary ELF names are not proof of the main program.]", display_path(&manifest)));
+                }
             }
             Ok(output)
         }
@@ -1523,7 +1542,8 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             } else {
                 let text = crate::source::read(&path, args, config.context_capacity)?;
                 if path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("SYSTEM.CNF")) {
-                    format!("{text}\n[Use the BOOT2 value above as the game entry executable; disc paths may contain a cdrom0: prefix and ;1 version suffix.]")
+                    let evidence = path.parent().and_then(|dir| boot_evidence(root,dir)).unwrap_or_else(|| "[BOOT2 target has not been verified. Read the exact file named by the manifest.]".into());
+                    format!("{text}\n{evidence}")
                 } else { text }
             };
             // Publish the validated text without splitting UTF-8 code points.
@@ -1835,6 +1855,44 @@ fn inspect_binary(path: &Path, args: &Value) -> Result<Option<String>, String> {
     Ok(Some(out))
 }
 
+// Resolve a disc boot manifest against its own directory. Treat the
+// manifest as untrusted data; never follow traversal or sensitive paths.
+fn boot_evidence(root: &Path, dir: &Path) -> Option<String> {
+    let manifest = dir.join("SYSTEM.CNF");
+    let meta = fs::symlink_metadata(&manifest).ok()?;
+    if !meta.is_file() || redirected(&meta) || meta.len() > 4096 { return None; }
+    let manifest = manifest.canonicalize().ok()?;
+    let rel = manifest.strip_prefix(root).ok()?;
+    if review::sensitive_read(rel) { return None; }
+    let mut content = String::new();
+    fs::File::open(&manifest).ok()?.take(4097).read_to_string(&mut content).ok()?;
+    if content.len() > 4096 { return None; }
+    let mut boots = content.lines().filter_map(|line| {
+        let (key,value) = line.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("BOOT2").then(|| value.trim())
+    });
+    let boot = boots.next()?;
+    if boots.next().is_some() || !boot.get(..7)?.eq_ignore_ascii_case("cdrom0:") { return None; }
+    let path = boot[7..].trim_start_matches(['\\','/']);
+    let path = match path.rsplit_once(';') {
+        Some((name,version)) if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return None,
+        None => path,
+    }.replace('\\',"/");
+    if path.is_empty() || path.len() > 256 || path.contains(':') || Path::new(&path).components().any(|c| !matches!(c,Component::Normal(_))) { return None; }
+    let target = dir.join(&path);
+    let meta = fs::symlink_metadata(&target).ok()?;
+    if !meta.is_file() || redirected(&meta) { return None; }
+    let target = target.canonicalize().ok()?;
+    let rel_target = target.strip_prefix(root).ok()?;
+    if !target.starts_with(dir) || review::sensitive_read(rel_target) { return None; }
+    let report = inspect_binary(&target,&json!({})).ok()??;
+    if !report.contains("\nFormat: ELF") { return None; }
+    let header = report.lines().take_while(|line| !line.starts_with("MIPS header alone") && !line.starts_with("00000000:")).take(9).collect::<Vec<_>>().join("\n");
+    let exact_path = rel_target.to_string_lossy().replace('\\',"/");
+    format!("[Verified existing PS2 boot file]\nManifest: {}\nBOOT2 executable: {exact_path}\n{header}\nThe boot ELF already exists. Use the exact file directly with the chosen recompiler; do not unpack it as an archive or assume another ELF/BIN is the boot target. Additional overlays may exist and need separate evidence. This does not verify all disc assets.",rel.to_string_lossy().replace('\\',"/"))
+}
+
 fn windows_host_tool(program: &str) -> bool {
     let name = program.to_ascii_lowercase();
     !name.contains(['/', '\\']) && !name.starts_with('.') &&
@@ -1901,11 +1959,29 @@ fn prepare_command(root: &Path, args: &Value, interactive: bool) -> Result<(Valu
                 notes.push("Removed shell escaping from verified ISO filename.".into());
             }
         }
+        if argv.first().is_some_and(|a| matches!(a.as_str(), "x"|"e")) && matches!(args["purpose"].as_str(),Some("inspect"|"smoke")) {
+            if let Some(input) = argv.get(1).filter(|a| !a.starts_with('-')) {
+                if let Ok(path) = existing(root, &cwd.join(input).to_string_lossy()) {
+                    if !review::sensitive_read(path.strip_prefix(root).unwrap_or(&path)) &&
+                        inspect_binary(&path,&json!({})).ok().flatten().is_some_and(|report| report.contains("\nFormat: ELF")) {
+                        return Err(format!("The input {input:?} is already an ELF executable, not a disc image. Use read_file on the original file or pass it directly to the recompiler. If intentionally extracting ELF sections, set purpose=change."));
+                    }
+                }
+            }
+        }
         let iso = argv.iter().skip(1).find(|a| a.to_ascii_lowercase().ends_with(".iso"));
         if let Some(iso) = iso {
             let candidate = cwd.join(iso);
             if !candidate.canonicalize().is_ok_and(|p| p.starts_with(root) && p.is_file()) {
                 return Err("ISO path not found in the selected workspace. Use the exact filename from list_files, including literal spaces, relative to cwd; do not add quotes or backslashes before spaces.".into());
+            }
+            if argv.first().is_some_and(|a| matches!(a.as_str(), "e" | "x")) &&
+                args["allow_reextract"] != true && argv.iter().skip(1).filter(|a| !a.starts_with('-')).count() == 1 {
+                let destination = argv.iter().find_map(|a| a.strip_prefix("-o")).filter(|p| !p.is_empty())
+                    .and_then(|p| existing(root,&cwd.join(p).to_string_lossy()).ok());
+                if let Some(evidence) = boot_evidence(root,&cwd).or_else(|| destination.as_deref().and_then(|dir| boot_evidence(root,dir))) {
+                    return Err(format!("Existing extracted boot files detected; do not extract another full disc copy without a reason.\n{evidence}\nIf another extraction is intentional, use allow_reextract=true. Existing files may belong to another disc; verify before relying on them."));
+                }
             }
             if argv.first().is_some_and(|a| matches!(a.as_str(), "e" | "x")) &&
                 !argv.iter().any(|a| a.starts_with("-o") && a.len() > 2) {
@@ -2595,6 +2671,30 @@ mod tests {
     }
 
     #[test]
+    fn disc_boot_evidence_resolves_exact_path_and_rejects_duplicate_extraction() {
+        let dir = std::env::temp_dir().join(format!("agenthera-disc-{}",crate::history::new_id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let mut elf = [0u8;52];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        elf[16]=2; elf[18]=8;
+        fs::write(root.join("SCUS_974.01"),elf).unwrap();
+        fs::write(root.join("SYSTEM.CNF"),b"BOOT2 = cdrom0:\\SCUS_974.01;1\r\nVER = 1.00\r\n").unwrap();
+        fs::write(root.join("game.iso"),b"fixture").unwrap();
+        let evidence = boot_evidence(&root,&root).unwrap();
+        assert!(evidence.contains("BOOT2 executable: SCUS_974.01") && evidence.contains("ELF32"));
+        let mut args = json!({"program":"7z","args":["x","game.iso","-o."],"purpose":"change"});
+        assert!(prepare_command(&root,&args,true).unwrap_err().contains("Existing extracted boot files"));
+        args["allow_reextract"]=json!(true);
+        assert!(prepare_command(&root,&args,true).is_ok());
+        let args = json!({"program":"7z","args":["x","SCUS_974.01","-o."],"purpose":"inspect"});
+        assert!(prepare_command(&root,&args,true).unwrap_err().contains("already an ELF"));
+        fs::write(root.join("SYSTEM.CNF"),b"BOOT2=cdrom0:\\..\\outside.elf;1").unwrap();
+        assert!(boot_evidence(&root,&root).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn binary_inspection_identifies_elf_without_relying_on_extension() {
         let path = std::env::temp_dir().join(format!("agenthera-elf-{}",crate::history::new_id()));
         let mut elf = [0u8;52];
@@ -2781,7 +2881,8 @@ mod tests {
         assert!(patch["function"]["parameters"]["required"].as_array().unwrap().iter().any(|v| v == "old_text"));
         assert!(properties.get("allow_partial").is_none());
         let read = tools.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
-        assert!(read["function"]["parameters"]["properties"].get("offset").is_none());
+        assert_eq!(read["function"]["parameters"]["properties"]["offset"]["type"], "integer");
+        assert_eq!(read["function"]["parameters"]["properties"]["binary"]["type"], "boolean");
         assert!(read["function"]["parameters"]["properties"].get("max_bytes").is_none());
         assert_eq!(read["function"]["parameters"]["properties"]["whole_file"]["type"], "boolean");
         assert!(tools.iter().all(|t| t["function"]["parameters"]["required"].is_array()));

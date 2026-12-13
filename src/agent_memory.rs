@@ -28,6 +28,13 @@ impl Action {
                 if matches!(content.lines().next(), Some("Exit: exit code: 0" | "Exit: exit status: 0")) { "exit success" } else { "nonzero or unverified exit" }
             } else if crate::editing::is_mutation(name) && (content.starts_with("Wrote ") || content.starts_with("Edited ") || content.starts_with("Partially edited ")) { "write reported successful" }
             else { "result returned" };
+        // Persist only bounded operation classifications, never raw command
+        // arguments or arbitrary output. These are historical hints, not proof
+        // that files still exist.
+        let outcome = if name == "run_command" && content.contains("[Extraction produced no files.") { "extraction produced no files" }
+            else if name == "run_command" && outcome == "exit success" && content.contains("Extracting archive:") && content.contains("Everything is Ok") { "archive extraction reported success; verify existing files before extracting again" }
+            else if name == "read_file" && content.contains("\nFormat: ELF") { "ELF header inspected; use original executable, not archive extraction" }
+            else { outcome };
         Self { operation: excerpt(name, 48), target, outcome: outcome.into() }
     }
 }
