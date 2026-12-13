@@ -267,6 +267,7 @@ fn bounded_reports_retain_directed_questions() {
     assert!(brief(&[("Strategist", Advice { text: report, partial: false })], 192).contains("@Critic: Is this safe?"));
     assert!(addressed("Mention @Critic: in passing").is_none());
     assert!(addressed("@SomeoneElse: Please reply").is_none());
+    assert!(addressed("@Critic: An old question\nFinal conclusion").is_none());
 }
 
 #[test]
@@ -312,16 +313,15 @@ fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
     advisor("Critic", "Plan A", "Check edge cases\n@Strategist: Which first?");
     advisor("Strategist", "Which first?", "Begin with empty input");
     lead("Begin with empty input", "list_files", json!({"path":"."}));
-    advisor("Practicality", "list_files", "Check the fixture\n@Critic: Is coverage sufficient?");
-    advisor("Critic", "Is coverage sufficient?", "Missing unicode\n@Strategist: Which cases?");
-    advisor("Strategist", "Missing unicode", "Try emoji\n@Practicality: Loop back?");
-    advisor("Practicality", "Loop back?", "Use two samples\n@Critic: Good?");
-    advisor("Critic", "Only these peers have a reply available: Strategist", "Good\n@Strategist: Agree?");
-    advisor("Strategist", "No peer turns remain", "Agreed\n@Practicality: No more turns");
-    lead("Agreed", "consult_team", json!({"member":"Strategist","question":"What about null?"}));
+    // A successful directory listing goes directly back to the lead.
+    lead("list_files", "consult_team", json!({"member":"Strategist","question":"What about null?"}));
     advisor("Strategist", "What about null?", "Reject null");
     lead("Reject null", "read_file", json!({"path":"missing.rs"}));
-    advisor("Critic", "missing.rs", "Check the directory");
+    let (socket, critic) = request(&server);
+    let prompt = critic["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("missing.rs") && prompt.contains("No peer turns remain"));
+    assert!(!prompt.contains("Reject null") && !prompt.contains("Begin with empty input"));
+    reply(socket, json!({"content":"Check the directory\n@Practicality: No more turns"}));
     let (socket, body) = request(&server);
     assert!(body["messages"].to_string().contains("Check the directory"));
     reply(socket, json!({"content":"Combined"}));

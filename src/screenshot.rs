@@ -23,10 +23,11 @@ pub fn schema() -> Value {
     let size = json!({"type":"integer","minimum":1,"maximum":4096});
     let offset = json!({"type":"integer","minimum":0});
     json!({
-        "path":{"type":"string","default":"index.html","description":"Existing HTML input path; never an image/output path. Defaults to index.html."}, "expect_text":{"type":"string","minLength":1,"maxLength":256,"description":"Optional known literal anywhere in the document, even below viewport. Case/whitespace normalized. Omit for visual checks."},
+        "path":{"type":"string","default":"index.html","description":"Existing HTML input path; never an image/output path. Defaults to index.html."}, "expect_text":{"type":"string","minLength":1,"maxLength":256,"description":"Optional visible literal text anywhere in the document, even below viewport. Newline-separated phrases are independent checks. Do not use HTML tag names or source markup. Case/whitespace normalized. Omit for visual checks."},
         "width":{"type":"integer","minimum":320,"maximum":2560,"default":1280},
         "height":{"type":"integer","minimum":240,"maximum":4096,"default":800},
         "scroll_y":offset,
+        "allow_horizontal_overflow":{"type":"boolean","default":false,"description":"Allow document-wide horizontal overflow only when intentionally required by the user or design."},
         "crop":{"type":"object","properties":{"x":offset,"y":offset,"width":size,"height":size},
                 "required":["x","y","width","height"]}
     })
@@ -50,6 +51,7 @@ pub struct Options {
     scroll_y: u32,
     crop: Option<Crop>,
     expect_text: Option<String>,
+    allow_horizontal_overflow: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -60,6 +62,7 @@ impl Default for Options {
             scroll_y: 0,
             crop: None,
             expect_text: None,
+            allow_horizontal_overflow: false,
         }
     }
 }
@@ -368,7 +371,13 @@ impl Options {
                 page.missing
             ))
         } else if let Some(expected) = self.expect_text.as_ref().filter(|_| !metrics.matched) {
-            Err(format!("Screenshot captured; rendered text assertion failed: expected text missing: {expected:?}. Checked the entire rendered document ({} characters), not just the viewport. Scrolling does not change this assertion unless the page loads content on scroll. {info}", metrics.text_chars))
+            let phrases: Vec<_> = expected.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+            let missing: Vec<_> = metrics.missing_text_indices.iter().filter_map(|&i| phrases.get(i)).collect();
+            let detail = if missing.is_empty() { format!("{expected:?}") }
+                else { missing.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ") };
+            Err(format!("Screenshot captured; rendered text assertion failed: expected text missing: {detail}. Other phrases may have matched. Checked the entire rendered document ({} characters of visible text, not source file bytes). Check the assertion itself before editing; HTML tag names are not visible text. Scrolling does not change this assertion unless the page loads content on scroll. {info}", metrics.text_chars))
+        } else if !self.allow_horizontal_overflow && metrics.width.saturating_sub(self.width) > 2 {
+            Err(format!("Screenshot captured; unintended horizontal overflow. Constrain oversized images and elements to their containers; allow_horizontal_overflow is only for intentionally wide pages. {info}"))
         } else {
             Ok(format!(
                 "Render smoke check passed. {}{info}",
@@ -491,6 +500,8 @@ struct Metrics {
     scroll: u32,
     matched: bool,
     #[serde(default)]
+    missing_text_indices: Vec<usize>,
+    #[serde(default)]
     text_chars: usize,
 }
 
@@ -543,9 +554,11 @@ impl<'a> Page<'a> {
         scrollTo({{top:{},behavior:"instant"}});
         setTimeout(() => {{
             const text = normalize(document.body?.innerText ?? "");
+            const phrases = expected === null ? [] : expected.split(/\r?\n/).map(normalize).filter(Boolean);
+            const missing = phrases.map((phrase, i) => text.includes(phrase) ? -1 : i).filter(i => i >= 0);
             const report = {{width:el.scrollWidth,height:el.scrollHeight,scroll:Math.round(scrollY),
-                matched:expected !== null && normalize(expected).length > 0 && text.includes(normalize(expected)),
-                text_chars:text.length}};
+                matched:phrases.length > 0 && missing.length === 0,
+                missing_text_indices:missing,text_chars:text.length}};
             fetch("/.measure-{token}?" + encodeURIComponent(JSON.stringify(report)));
         }}, 2200);
     }};
@@ -841,7 +854,7 @@ mod tests {
         assert!(capture_failure(&page, &png, true, "").contains("never requested"));
         page.requested = true;
         assert!(capture_failure(&page, &png, true, "").contains("did not report layout"));
-        page.metrics = Some(Metrics { width: 1280, height: 800, scroll: 0, matched: false, text_chars: 0 });
+        page.metrics = Some(Metrics { width: 1280, height: 800, scroll: 0, matched: false, missing_text_indices: Vec::new(), text_chars: 0 });
         assert!(capture_failure(&page, &png, true, "").contains("did not write the PNG"));
         assert_eq!(path_switch("--screenshot=", Path::new("a b/c.png")), OsString::from("--screenshot=a b/c.png"));
     }
@@ -892,6 +905,7 @@ mod tests {
             width: 320,
             height: 240,
             expect_text: Some("Welcome".into()),
+            allow_horizontal_overflow: true,
             ..Default::default()
         };
         let mut page = Page::new(&site.0, &site.file(), &opts).unwrap();
@@ -907,6 +921,7 @@ mod tests {
             height: 240,
             scroll: 0,
             matched: false,
+            missing_text_indices: vec![0],
             text_chars: 100,
         });
         assert!(opts
@@ -936,6 +951,15 @@ mod tests {
         let shot = opts.finish(&png(&rgb), &page).unwrap();
         let report = shot.report.unwrap();
         assert!(report.contains("overflow 20px"));
+        let strict = Options { allow_horizontal_overflow: false, ..opts };
+        assert!(strict.finish(&png(&rgb), &page).unwrap().report.unwrap_err().contains("unintended horizontal overflow"));
+        let multi = Options { expect_text: Some("Welcome\nmarquee\nJoke".into()), allow_horizontal_overflow: true, ..strict };
+        let metrics = page.metrics.as_mut().unwrap();
+        metrics.matched = false;
+        metrics.missing_text_indices = vec![1];
+        let error = multi.finish(&png(&rgb), &page).unwrap().report.unwrap_err();
+        assert!(error.contains("text missing: \"marquee\""));
+        assert!(!error.contains("text missing: \"Welcome\""));
         assert!(report.contains("Local CSS delimiter checks passed"));
         assert!(
             image_message(&shot.preview)["content"][1]["image_url"]["url"]
@@ -950,7 +974,7 @@ mod tests {
     fn browser_matches_delayed_normalized_text_below_viewport() {
         let site = Site::new();
         fs::write(site.file(), r#"<!doctype html><body style="margin:0;height:1600px;background:linear-gradient(white,blue)"><p style="margin-top:1200px" id="message">Loading</p><script>setTimeout(()=>document.getElementById('message').innerText='WELCOME\u00a0\n HOME', 1000)</script></body>"#).unwrap();
-        let opts = Options::parse(&site.0, &site.file(), &json!({"width":800,"height":600,"expect_text":"Welcome home"})).unwrap();
+        let opts = Options::parse(&site.0, &site.file(), &json!({"width":800,"height":600,"expect_text":"Welcome\nhome"})).unwrap();
         let capture = opts.capture(&site.0, &site.file(), &AtomicBool::new(false), 30).unwrap();
         assert!(capture.report.unwrap().contains("Rendered text assertion passed"));
     }

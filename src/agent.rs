@@ -157,7 +157,7 @@ fn tools() -> Vec<Value> {
     vec![
         tool("list_files", "Discover files or directories, not file contents. List one directory.",
             json!({"path":path}), &["path"]),
-        tool("read_file", "Read source and revision. For a known location use start_line and end_line; start_line alone reads up to 48 lines. Without bounds, reads from the beginning within budget. Reuse earlier unchanged source with the latest patch revision; follow Next line only for needed missing source.",
+        tool("read_file", "Read source and revision, or image dimensions for PNG/JPEG/WebP (no pixels). For a known location use start_line and end_line; start_line alone reads up to 48 lines. Without bounds, reads from the beginning within budget. Reuse earlier unchanged source with the latest patch revision; follow Next line only for needed missing source.",
             json!({"path":path,"language":language,"anchors":{"type":"boolean","description":"Include per-line hashes only if needed; default false."},"whole_file":{"type":"boolean","description":"Read entire file; omit line bounds."},"start_line":{"type":"integer","minimum":1,"description":"First line (1 by default); when supplied alone, reads up to 48 lines."},"end_line":{"type":"integer","minimum":1,"description":"Optional final line, inclusive. Use a small range around the target."}}), &["path"]),
         tool("search_files", "Locate symbols, text or references across files. Literal, not regex. Read matches before editing; skips sensitive/generated paths.",
             json!({"path":path,"query":{"type":"string","description":"Nonempty single-line literal."},"extension":{"type":"string","description":"Optional extension, e.g. rs."},"case_sensitive":{"type":"boolean","default":true},"max_results":{"type":"integer","minimum":1,"maximum":100}}), &["path","query"]),
@@ -165,9 +165,9 @@ fn tools() -> Vec<Value> {
             json!({"path":path,"language":language,"revision":{"type":"string","description":"Latest exact revision from read_file or patch result."},"start":{"type":"integer","minimum":1,"description":"Optional starting line for duplicate old_text; must match exactly."},"old_text":{"type":"string","description":"Exact existing complete source line(s), without line labels; empty only for an empty file."},"text":{"type":"string","description":"Complete replacement for old_text; empty deletes it."}}), &["path","language","revision","old_text","text"]),
         tool("write_file", "Create a new file and missing parents (512 KiB max). Existing files require apply_anchored. Emit path and language before content.",
             json!({"path":path,"language":language,"content":{"type":"string","description":"Complete new file contents."}}), &["path","language","content"]),
-        tool("run_command", "Execute a real program in isolation. Use for builds, tests and supported CLI operations, not HTML rendering. No shell quoting. verify means both tests and smoke checks.",
+        tool("run_command", "Execute a real program in isolation. Use for builds, tests and supported CLI operations, not HTML rendering. On Windows the isolated guest does not inherit host tools or Unix utilities. Use read_file for PNG/JPEG/WebP dimensions. No shell quoting. verify means both tests and smoke checks.",
             json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Separate argument strings, not a shell command."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
-        tool("screenshot", "Render HTML in a browser and attach the capture. Required after website edits. Reports CSS delimiter checks and layout metrics. Inspect attached pixels when available; omit expect_text unless checking a known literal.",
+        tool("screenshot", "Render HTML in a browser and attach the capture. Required after website edits. Reports CSS delimiter checks and layout metrics. Inspect attached pixels even if checks failed. Use expect_text only for visible literal text; separate independent phrases with newlines, never use HTML tag names. Fix unintended horizontal overflow.",
             screenshot::schema(), &[]),
     ]
 }
@@ -316,7 +316,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After edits run real tests and smoke checks; website edits require screenshot. Render existing HTML, not an output image path. CLI exit zero alone is not visual or assertion evidence. Inspect screenshot pixels only when attached; otherwise report textual checks. CSS delimiter checks are structural only. Text assertions check the entire document, not just the viewport.",
+        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After edits run real tests and smoke checks; website edits require screenshot. Render existing HTML, not an output image path. CLI exit zero alone is not visual or assertion evidence. Inspect screenshot pixels only when attached; otherwise report textual checks. CSS delimiter checks are structural only. Text assertions check visible text across the entire document, not just the viewport; source bytes are not rendered text length. Newline-separated phrases are checked independently. A failed assertion does not imply a failed file write. Fix unintended layout overflow. For image dimensions use read_file, not Unix file on Windows. Treat team advice as provisional: the newest observed tool result overrides earlier advisor claims. A successful screenshot is baseline verification of rendering and available assets, not proof of interactive behavior. Test interactions separately if required.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -642,8 +642,8 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 if let Some((id, _)) = preview.take() {
                     let _ = tx.send(Event::ScreenshotVision { id, detail: "Superseded by a newer screenshot before inference.".into() });
                 }
-                let _ = tx.send(Event::ScreenshotVision { id: job.activity_id, detail: if !result.success { "Display only: verification failed; repair reported diagnostics before requesting another screenshot.".into() } else if vision { "Image queued for the next inference request.".into() } else { "Display only: vision disabled or rejected by inference server.".into() } });
-                preview = (vision && result.success).then_some((job.activity_id, image));
+                let _ = tx.send(Event::ScreenshotVision { id: job.activity_id, detail: if vision { if result.success { "Image queued for the next inference request.".into() } else { "Image queued with failed verification diagnostics; inspect both before making corrections.".into() } } else { "Display only: vision disabled or rejected by inference server.".into() } });
+                preview = vision.then_some((job.activity_id, image));
             }
             messages.push(result.message);
         }
@@ -891,9 +891,9 @@ impl Verification {
             self.rendered = self.smoked && result.image.is_some();
             if args["expect_text"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                 self.tested = result.success;
-            } else if self.web_changed && self.rendered && output.contains("Local CSS delimiter checks passed (") {
-                // Automatic structural checks are baseline evidence for CSS work;
-                // do not force a model to fabricate a text assertion.
+            } else if self.web_changed && result.success && self.rendered {
+                // Baseline render and asset checks apply to inline CSS and
+                // HTML-only pages too. Do not manufacture a text assertion.
                 self.tested = true;
             }
         }
@@ -1355,7 +1355,13 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             }
             check_cancel(cancel)?;
             if config.auto_approve_workspace || review_settings.enabled { status(tx, "Approved file read: workspace path validated"); }
-            let text = crate::source::read(&path, args, config.context_capacity)?;
+            let is_image = path.extension().and_then(|e| e.to_str()).is_some_and(|e|
+                matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"));
+            let text = if is_image {
+                let (width, height) = image::image_dimensions(&path).map_err(|e| format!("Image metadata read failed: {e}"))?;
+                format!("Image {requested}: {width}x{height} pixels; {} bytes. Header metadata only, not decoded pixels or browser load verification.",
+                    fs::metadata(&path).map_err(|e| e.to_string())?.len())
+            } else { crate::source::read(&path, args, config.context_capacity)? };
             // Publish the validated text without splitting UTF-8 code points.
             let mut start = 0;
             while start < text.len() {
@@ -1563,6 +1569,9 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
 // Reject known invalid HTML-check invocations before approval or VM startup.
 fn validate_command_arguments(program: &str, args: &[String]) -> Result<(), String> {
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if cfg!(windows) && name == program && matches!(name.to_ascii_lowercase().as_str(), "file" | "file.exe") {
+        return Err("Unix file is not a built-in Windows Sandbox executable. Use read_file for PNG/JPEG/WebP metadata, or an explicitly supplied workspace-relative executable.".into());
+    }
     if name.eq_ignore_ascii_case("node") || name.eq_ignore_ascii_case("node.exe") {
         if args.iter().any(|arg| arg == "--check-html")
             || (args.iter().any(|arg| matches!(arg.as_str(), "--check" | "-c"))
@@ -1896,6 +1905,12 @@ mod tests {
             success: true, image: Some(screenshot::Preview::test_image()),
         });
         assert_eq!(state.missing(), None);
+        let mut inline = Verification { changed: true, web_changed: true, ..Default::default() };
+        inline.record(Path::new("."), &job, &JobResult {
+            message: json!({"content":"Render smoke check passed. 1280x800 viewport, document 1280x800, scroll y 0, horizontal overflow 0px."}),
+            success: true, image: Some(screenshot::Preview::test_image()),
+        });
+        assert_eq!(inline.missing(), None);
         state.record(Path::new("."), &job, &JobResult {
             message: json!({"content":"Error: Screenshot captured; local CSS structural check failed: line 20: unclosed block."}),
             success: false, image: Some(screenshot::Preview::test_image()),
@@ -1952,13 +1967,14 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let listener = std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
         let config = Config { workspace: dir.display().to_string(), vision: true, workspace_memory: false,
-            endpoint: format!("http://{}",listener.local_addr().unwrap()), max_rounds: 4, ..Default::default() };
+            endpoint: format!("http://{}",listener.local_addr().unwrap()), max_rounds: 5, ..Default::default() };
         let model = thread::spawn(move || {
             let call = |name: &str,args: Value| json!({"tool_calls":[{"type":"function","id":name,
                 "function":{"name":name,"arguments":args.to_string()}}]});
             let replies = [
                 call("write_file",json!({"path":"index.html","content":"<!doctype html><h1>Welcome</h1>"})),
                 json!({"content":"Premature answer"}),
+                call("screenshot",json!({"path":"index.html","expect_text":"Welcome\nmarquee","width":800,"height":600})),
                 call("screenshot",json!({"path":"index.html","expect_text":"Welcome","width":800,"height":600})),
                 json!({"content":"Verified"})];
             for (i, reply) in replies.iter().enumerate() {
@@ -1975,6 +1991,10 @@ mod tests {
                 let request = String::from_utf8(body).unwrap();
                 if i == 2 { assert!(request.contains("Verification pending")); }
                 if i == 3 {
+                    assert!(request.contains("data:image/jpeg;base64,"));
+                    assert!(request.contains("rendered text assertion failed"));
+                }
+                if i == 4 {
                     assert!(request.contains("data:image/jpeg;base64,"));
                     assert!(request.contains("Rendered text assertion passed"));
                 }
