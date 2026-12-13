@@ -13,7 +13,9 @@ fn repository(s: &str) -> bool { s.split('/').count()==2 && s.split('/').all(com
 fn alias(s: &str) -> Option<String> {
     let s=s.to_ascii_lowercase();
     let s=s.trim_end_matches(".exe");
-    if !component(s) || s.contains('.') || s.starts_with('-') {return None;}
+    if !component(s) || s.contains('.') || s.starts_with('-') ||
+        matches!(s,"con"|"prn"|"aux"|"nul"|"conin$"|"conout$") ||
+        ["com","lpt"].iter().any(|p|s.strip_prefix(p).is_some_and(|n|matches!(n,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"))) {return None;}
     Some(s.to_owned())
 }
 
@@ -224,6 +226,7 @@ try {
         if let Ok(p)=HostPlan::new(workspace,workspace,&name,&[]){return Ok(format!("Already installed: {}. No replacement performed.",p.executable_path()));}
         let list=release(workspace,repo,Some(tag),cancel,tx,id)?;
         let asset=select_asset(&list,asset_name)?;
+        agent::validate_path_components(Path::new(&asset.name))?;
         let cache=root()?;
         let final_dir=cache.join(&name);
         if fs::symlink_metadata(&final_dir).is_ok(){return Err("Cache name already exists; no overwrite performed.".into());}
@@ -292,5 +295,7 @@ mod tests{
         assert!(parse_assets("../outside",&body.to_string()).is_err());
         assert_eq!(alias("Tool.exe").as_deref(),Some("tool"));
         assert!(alias("../tool").is_none());
+        assert!(alias("CON.exe").is_none());
+        assert!(alias("lpt1").is_none());
     }
 }
