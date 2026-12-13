@@ -10,13 +10,14 @@ use std::path::{Component, Path};
 pub struct Settings {
     pub enabled: bool,
     pub workspace_edits: bool,
+    pub accept_reviewer: bool,
     pub rust_commands: bool,
     pub trusted_builds: bool,
     pub low_risk_commands: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { enabled: false, workspace_edits: false, rust_commands: false, trusted_builds: false, low_risk_commands: true }
+        Self { enabled: false, workspace_edits: false, accept_reviewer: false, rust_commands: false, trusted_builds: false, low_risk_commands: true }
     }
 }
 
@@ -174,7 +175,7 @@ fn classify(root: &Path, cwd: &Path, program: &str, args: &[String]) -> (Risk, &
         return (Risk::High, "Argument refers to a parent or external filesystem location", false);
     }
     if !bare(program) {
-        return (Risk::High, "Explicit executable path or nonstandard executable name requires confirmation", false);
+        return (Risk::High, "Explicit executable path or nonstandard executable name", false);
     }
     if matches!(name.as_str(), "git" | "cargo" | "rustc" | "rustfmt" | "rg" | "ripgrep" | "cmake" | "ninja" | "go") &&
         matches!(argv.as_slice(), ["--version"] | ["-V"]) {
@@ -212,7 +213,7 @@ fn classify(root: &Path, cwd: &Path, program: &str, args: &[String]) -> (Risk, &
         if has(&["add", "commit", "checkout", "switch", "restore", "stash", "merge", "tag", "config", "apply"]) {
             return (Risk::Moderate, "Git working tree, index, history or configuration may change", false);
         }
-        return (Risk::High, "Unclassified Git invocation can invoke helpers or modify repository state; confirmation required", false);
+        return (Risk::High, "Unclassified Git invocation can invoke helpers or modify repository state", false);
     }
     if matches!(name.as_str(), "npm" | "pnpm" | "yarn" | "pip" | "pip3" | "uv" | "make" | "cmake" | "ninja" | "go" | "dotnet" | "msbuild" | "gradle" | "mvn") {
         return (Risk::Moderate, "Build or package manager can execute project and dependency code or access the network", false);
@@ -220,7 +221,7 @@ fn classify(root: &Path, cwd: &Path, program: &str, args: &[String]) -> (Risk, &
     if matches!(name.as_str(), "cp" | "mv" | "copy" | "move" | "mkdir" | "touch" | "chmod" | "chown" | "tee") {
         return (Risk::Moderate, "Filesystem mutation may overwrite files or change permissions", false);
     }
-    (Risk::Unknown, "No deterministic local classification; manual confirmation required", false)
+    (Risk::Unknown, "No deterministic local classification", false)
 }
 
 pub fn command(settings: Settings, root: &Path, cwd: &Path, program: &str, args: &[String]) -> Assessment {
@@ -246,12 +247,11 @@ pub(crate) fn resolved_command(mut settings: Settings, root: &Path,cwd: &Path,pr
     let trusted=verified && bare(program) && same_name &&
         resolved.canonicalize().is_ok_and(|p|p.is_file()&&!p.starts_with(root));
     let known_build=matches!(name(program).as_str(),"cmake"|"ninja"|"make"|"msbuild"|"dotnet"|"go"|"cargo"|"rustc"|"npm"|"pnpm"|"yarn"|"gradle"|"mvn");
-    // Native builds can execute dependency scripts, hooks and arbitrary code.
-    // They require a separate user opt-in; a model verdict alone is not enough.
+    // Compute local eligibility even when the user treats it as advisory.
     let eligible=trusted && ((risk==Risk::Low && settings.low_risk_commands) ||
         (risk==Risk::Moderate && ((rust_build&&settings.rust_commands)||(known_build&&settings.trusted_builds))));
     a.risk=risk;
-    a.reason=if !trusted {"Executable is not a verified installed tool with the requested name; manual confirmation required"}else{reason};
+    a.reason=if !trusted {"Executable is not a verified installed tool with the requested name"}else{reason};
     a.auto_approved=eligible;
     a.executable=Some(resolved.to_string_lossy().into_owned());
     a
@@ -260,7 +260,7 @@ pub(crate) fn resolved_command(mut settings: Settings, root: &Path,cwd: &Path,pr
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn enabled() -> Settings { Settings { enabled: true, workspace_edits: true, rust_commands: true, trusted_builds: true, low_risk_commands: true } }
+    fn enabled() -> Settings { Settings { enabled: true, workspace_edits: true, rust_commands: true, trusted_builds: true, ..Settings::default() } }
     fn args(values: &[&str]) -> Vec<String> { values.iter().map(|s| s.to_string()).collect() }
     #[test]
     fn manual_by_default() {

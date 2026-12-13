@@ -76,8 +76,12 @@ pub fn spawn(
         "arguments": args,
         "local_risk": local.risk.label(),
         "local_reason": local.reason,
-        "local_auto_approval_eligible": local.auto_approved,
-        "policy_hint": "Unknown, high and critical local classifications always require explicit user confirmation.",
+        "local_auto_approval_eligible": config.review.accept_reviewer || local.auto_approved,
+        "policy_hint": if config.review.accept_reviewer {
+            "Local findings are advisory. An accept decision runs the command without a user prompt. Assess the exact operation independently. Ask if uncertain or risky."
+        } else {
+            "Unknown, high and critical local classifications always require explicit user confirmation."
+        },
     }).to_string();
     if payload.len() > 16_384 { return Err("Review input too large; manual approval required.".into()); }
     let config = config.clone();

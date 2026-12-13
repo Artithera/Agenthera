@@ -856,11 +856,16 @@ impl Agenthera {
                         });
                         ui.separator();
                         ui.label("CLI Auto Review (always active)");
-                        muted(ui, "Every executable command is assessed by an independent subagent using the loaded model. Denials stop execution. Uncertain or ineligible commands require manual approval.");
-                        ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept eligible low risk commands");
-                        ui.checkbox(&mut self.config.review.rust_commands, "Trust Rust project builds and tests");
-                        ui.checkbox(&mut self.config.review.trusted_builds, "Trust other installed build and package tools");
-                        muted(ui, "Build trust is opt-in. Commands may execute project or dependency code; on Windows they have native host access. Arbitrary shell scripts, external paths and sensitive operations still require manual approval.");
+                        muted(ui, "An independent reviewer checks every command. Deny blocks execution. Ask or an unavailable review requires your approval.");
+                        ui.checkbox(&mut self.config.review.accept_reviewer, "Automatically run every command the reviewer accepts");
+                        if self.config.review.accept_reviewer {
+                            muted(ui, "Accept skips confirmation even when local checks flag a command as risky. On Windows, commands run with your user permissions and can access files outside the project and the network.");
+                        } else {
+                            ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept eligible low risk commands");
+                            ui.checkbox(&mut self.config.review.rust_commands, "Trust Rust project builds and tests");
+                            ui.checkbox(&mut self.config.review.trusted_builds, "Trust other installed build and package tools");
+                            muted(ui, "Local rules also apply. Builds can execute project or dependency code. Shell scripts, external paths and sensitive operations require confirmation.");
+                        }
                     });
                 });
             }

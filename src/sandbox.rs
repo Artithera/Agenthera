@@ -11,7 +11,7 @@ use std::{
 const MAX_ENTRIES: usize = 100_000;
 
 pub fn backend_label() -> &'static str {
-    if cfg!(windows) { "Native Windows commands (manual approval; no process isolation)" }
+    if cfg!(windows) { "Native Windows commands (no process isolation)" }
     else if cfg!(target_os = "linux") { "Linux Bubblewrap (isolated namespaces)" }
     else { "No supported sandbox backend; commands disabled" }
 }
@@ -349,7 +349,7 @@ impl HostPlan {
                 Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error.to_string()); }
             }
         };
-        Ok(format!("Exit: {exit}\nIsolation: none (explicitly approved Windows host)\nWorking directory: {}\nstdout:\n{}\nstderr:\n{}",
+        Ok(format!("Exit: {exit}\nIsolation: none (Windows host)\nWorking directory: {}\nstdout:\n{}\nstderr:\n{}",
             agent::display_path(&self.cwd), stdout.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| "[Output pipe still open]".into()),
             stderr.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| "[Output pipe still open]".into())))
     }

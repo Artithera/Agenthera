@@ -122,6 +122,13 @@ struct SubagentResult {
     completion_tokens: Option<u64>,
 }
 impl Message {
+    fn collapse_activity(&mut self) {
+        self.expanded = false;
+        if let Some(tool) = &mut self.tool {
+            for review in &mut tool.reviewers { review.expanded = false; }
+        }
+    }
+
     fn new(role: &str, text: String) -> Self { Self { role: role.to_owned(), text, tool: None, subagent: None, expanded: false, meter: StreamMeter::default() } }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -204,7 +211,7 @@ impl Session {
     fn push_activity(&mut self, mut message: Message) {
         for previous in &mut self.messages {
             if previous.role == message.role && !previous.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot_artifact.is_some()) {
-                previous.expanded = false;
+                previous.collapse_activity();
             }
         }
         message.expanded = true;
@@ -234,7 +241,7 @@ impl Session {
     fn start_tool(&mut self, id: u64, title: String, detail: String) {
         for message in &mut self.messages {
             if message.role == "tool" && !message.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot_artifact.is_some()) {
-                message.expanded = false;
+                message.collapse_activity();
             }
         }
         if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none())) {
@@ -287,7 +294,6 @@ impl Session {
         };
         if let Some(parent) = parent_tool {
             if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == parent && t.output.is_none())) {
-                message.expanded = true;
                 message.tool.as_mut().unwrap().reviewers.push(review);
                 return;
             }
@@ -417,6 +423,23 @@ fn panel(color: Color32) -> Frame { Frame::default().fill(color).inner_margin(14
 fn card() -> Frame {
     Frame::default().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(8).inner_margin(12)
+}
+
+// Only the outer corners of a command and its reviews are rounded. Remove
+// spacing between frames without changing the spacing inside either card.
+fn activity_card(ui: &mut egui::Ui, above: bool, below: bool, body: impl FnOnce(&mut egui::Ui)) {
+    let top = if above { 0 } else { 8 };
+    let bottom = if below { 0 } else { 8 };
+    let spacing = ui.spacing().item_spacing.y;
+    if below { ui.spacing_mut().item_spacing.y = 0.0; }
+    card().inner_margin(9).corner_radius(egui::CornerRadius {
+        nw: top, ne: top, sw: bottom, se: bottom,
+    }).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = spacing;
+        ui.set_width(ui.available_width());
+        body(ui);
+    });
+    ui.spacing_mut().item_spacing.y = spacing;
 }
 fn muted(ui: &mut egui::Ui, s: impl Into<String>) {
     ui.label(RichText::new(s.into()).color(MUTED).size(12.0));
@@ -1321,8 +1344,8 @@ impl Agenthera {
                                 let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || tool.title.starts_with("Screenshot "));
                                 let card_width = if writing || editing || screenshot { width } else { (width * 0.82).max(width.min(240.0)) };
                                 centered(ui, card_width, |ui| {
-                                    card().inner_margin(9).show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
+                                    let review_count = message.tool.as_ref().map_or(0, |t| t.reviewers.len());
+                                    activity_card(ui, false, review_count > 0, |ui| {
                                         if message.subagent.is_some() {
                                             review_activity(ui, &mut self.markdown, message);
                                         } else if let Some(tool) = &mut message.tool {
@@ -1362,16 +1385,6 @@ impl Agenthera {
                                                 // Reserve the image in the outer chat layout. Never put it in
                                                 // the nested activity scroll area that follows streamed text.
                                                 if screenshot { screenshot_attachment(ui, tool); }
-                                                // Keep reviewer headers outside the command output scroll area.
-                                                for (index, review) in tool.reviewers.iter_mut().enumerate() {
-                                                    ui.push_id(("tool_review", index), |ui| {
-                                                        card().inner_margin(7).show(ui, |ui| {
-                                                            ui.set_width(ui.available_width());
-                                                            review_activity(ui, &mut self.markdown, review);
-                                                        });
-                                                    });
-                                                    ui.add_space(4.0);
-                                                }
                                                 if cached && writing { preview = write_preview(&message.text); }
                                                 if cached && editing { edit_args = partial_edit_preview(&message.text); }
                                                 let height = if writing || editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
@@ -1442,6 +1455,17 @@ impl Agenthera {
                                             }
                                         }
                                     });
+                                    if let Some(tool) = &mut message.tool {
+                                        for (index, review) in tool.reviewers.iter_mut().enumerate() {
+                                            let was_expanded = review.expanded;
+                                            activity_card(ui, true, index + 1 < review_count, |ui| {
+                                                ui.push_id(("tool_review", index), |ui| {
+                                                    review_activity(ui, &mut self.markdown, review);
+                                                });
+                                            });
+                                            expansion_changed |= was_expanded != review.expanded;
+                                        }
+                                    }
                                 });
                             } else {
                                 reply_bubble(ui, &mut self.markdown, message, width, avatar);
@@ -1561,7 +1585,7 @@ fn command_approval_content(ui: &mut egui::Ui, command: &agent::CommandApproval,
         approval_value(ui,"Reviewer recommendation",command.recommendation,false);
         approval_value(ui,"Why the reviewer needs your decision",&command.reviewer_reason,false);
         approval_value(ui,"Local policy",command.local_reason,false);
-        muted(ui,if command.eligible {"Local policy permits eligible reviewer acceptance, but this review requires confirmation."}
+        muted(ui,if command.eligible {"The reviewer did not approve this command automatically."}
             else {"Local policy requires your explicit approval."});
     });
     if command.native_host {
@@ -2915,6 +2939,38 @@ mod activity_tests {
         assert!(!chat.messages[0].expanded);
         assert!(chat.messages[2].expanded);
         assert!(chat.messages[3].expanded);
+    }
+
+    #[test]
+    fn reviewer_card_touches_command_and_expands_independently() {
+        let mut chat = session();
+        chat.start_tool(10, "Run 7z".into(), "{}".into());
+        chat.messages[0].expanded = false;
+        chat.attach_subagent(20, "CLI Auto Review".into(), "Check archive".into(), false, Some(10));
+        let command = &mut chat.messages[0];
+        assert!(!command.expanded);
+        let review = &mut command.tool.as_mut().unwrap().reviewers[0];
+        assert!(review.expanded);
+        let mut cache = CommonMarkCache::default();
+        for expanded in [true, false] {
+            review.expanded = expanded;
+            let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                centered(ui, 520.0, |ui| {
+                    activity_card(ui, false, true, |ui| { ui.label("Run 7z"); });
+                    activity_card(ui, true, false, |ui| {
+                        ui.push_id(("tool_review", 0), |ui| review_activity(ui, &mut cache, review));
+                    });
+                });
+            });
+            output.textures_delta.clear();
+            let cards: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == CARD => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(cards.len(), 2);
+            assert_eq!(cards[0].x_range(), cards[1].x_range());
+            assert_eq!(cards[0].bottom(), cards[1].top());
+        }
     }
 
     #[test]

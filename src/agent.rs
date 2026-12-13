@@ -1648,8 +1648,10 @@ fn review_command(config:&Config,root:&Path,cwd:&Path,program:&str,args:&[String
     let _guard=approval_gate.lock().map_err(|_|"Approval gate poisoned.")?;
     check_cancel(cancel)?;
     let assessment=review::resolved_command(config.review,root,cwd,program,args,resolved,verified);
+    let eligibility = if config.review.accept_reviewer { "Follow reviewer decision" }
+        else if assessment.auto_approved { "Eligible for reviewer acceptance" } else { "Manual approval required" };
     let local_detail=format!("Local risk: {}\nLocal finding: {}\nPolicy eligibility: {}\n{}",
-        assessment.risk.label(),assessment.reason,if assessment.auto_approved{"Eligible for reviewer acceptance"}else{"Manual approval required"},plan_detail);
+        assessment.risk.label(),assessment.reason,eligibility,plan_detail);
     let id=NEXT_SUBAGENT.fetch_add(1,Ordering::Relaxed);
     let start=Instant::now();
     let _=tx.send(Event::SubagentStarted{id,title:"CLI Auto Review".into(),advisor:false,parent_tool:Some(activity_id),
@@ -1663,7 +1665,8 @@ fn review_command(config:&Config,root:&Path,cwd:&Path,program:&str,args:&[String
             status(tx,format!("Review inference: {}",result.metrics.label()));
             let _=tx.send(Event::InferenceMetrics(result.metrics));
             let verdict=result.verdict;
-            let allowed=verdict.permits(&assessment);
+            let allowed = if config.review.accept_reviewer { verdict.recommends_accept() }
+                else { verdict.permits(&assessment) };
             let denied=verdict.denies();
             let recommendation=if denied{"Deny"}else if verdict.recommends_accept(){"Accept"}else{"Ask"};
             let risk=verdict.risk.label();
@@ -1685,7 +1688,7 @@ fn review_command(config:&Config,root:&Path,cwd:&Path,program:&str,args:&[String
         let command=CommandApproval {
             program:program.to_owned(), executable:display_path(resolved), cwd:display_path(cwd), args:args.to_vec(),
             native_host:cfg!(windows), local_risk:assessment.risk.label(), local_reason:assessment.reason,
-            eligible:assessment.auto_approved, reviewer_risk,recommendation,reviewer_reason,
+            eligible:config.review.accept_reviewer || assessment.auto_approved, reviewer_risk,recommendation,reviewer_reason,
         };
         request_approval_with_command(tx,cancel,None,format!("Run {program}"),review_detail,Some(Box::new(command)))?;
     }
@@ -3575,20 +3578,28 @@ mod tests {
         let dir=std::env::temp_dir().join(format!("agenthera-review-gate-{}",crate::history::new_id()));
         fs::create_dir_all(dir.join("workspace")).unwrap();
         let root=dir.join("workspace").canonicalize().unwrap();
-        let executable=dir.join(if cfg!(windows){"git.exe"}else{"git"});
-        fs::write(&executable,b"fixture, not executed").unwrap();
-        for decision in ["accept","deny","ask"] {
+        for (program, follow, decision, should_prompt) in [
+            ("git", false, "accept", false), ("git", false, "deny", false), ("git", false, "ask", true),
+            ("7z", false, "accept", true), ("7z", true, "accept", false), ("7z", true, "deny", false),
+            ("7z", true, "ask", true), ("7z", true, "invalid", true),
+        ] {
+            let executable=dir.join(format!("{program}{}",std::env::consts::EXE_SUFFIX));
+            fs::write(&executable,b"fixture, not executed").unwrap();
+            let args = if program == "7z" { vec!["l".to_owned(), "Sample File.iso".to_owned()] }
+                else { vec!["--version".to_owned()] };
             let server=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
             server.set_nonblocking(true).unwrap();
-            let config=Config{endpoint:format!("http://{}",server.local_addr().unwrap()),..Default::default()};
+            let mut config=Config{endpoint:format!("http://{}",server.local_addr().unwrap()),..Default::default()};
+            assert!(!config.review.accept_reviewer);
+            config.review.accept_reviewer=follow;
             assert!(config.auto_approve_workspace);
             assert!(!config.review.enabled);
             let (tx,rx)=mpsc::sync_channel(128);
             let (done,results)=mpsc::sync_channel(1);
-            let root=root.clone();let executable=executable.clone();
+            let root=root.clone();let command_args=args.clone();
             let worker=thread::spawn(move||{
                 let cancel=AtomicBool::new(false);
-                let result=review_command(&config,&root,&root,"git",&["--version".to_owned()],"Inspect installed Git",
+                let result=review_command(&config,&root,&root,program,&command_args,"Inspect files",
                     &executable,true,"Fixture execution plan",&tx,&cancel,1,&Mutex::new(()));
                 let _=done.send(result);
             });
@@ -3614,12 +3625,14 @@ mod tests {
             assert!(body.get("tools").is_none());
             assert!(body["messages"][0]["content"].as_str().unwrap().contains("Independent CLI risk reviewer"));
             let request:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-            assert_eq!(request["arguments"],json!(["--version"]));
+            assert_eq!(request["arguments"],json!(args));
+            assert_eq!(request["local_auto_approval_eligible"],follow || program=="git");
             assert_eq!(request["execution_plan"],"Fixture execution plan");
             assert_eq!(body["chat_template_kwargs"]["enable_thinking"],false);
             assert_eq!(body["response_format"]["type"],"json_object");
             assert_eq!(body["max_tokens"],256);
-            let verdict=json!({"risk":"low","decision":decision,"reason":"Fixture verdict"}).to_string();
+            let verdict=if decision=="invalid" { "Recommended: Accept".to_owned() }
+                else { json!({"risk":"low","decision":decision,"reason":"Fixture verdict"}).to_string() };
             let answer=json!({"choices":[{"message":{"content":verdict},"finish_reason":"stop"}]}).to_string();
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",answer.len()).unwrap();
             drop(socket);
@@ -3630,12 +3643,16 @@ mod tests {
                     Event::Approval{reply,command,..}=>{
                         prompted=true;
                         let command=command.expect("Command approval includes structured review");
-                        assert_eq!(command.program,"git");
-                        assert_eq!(command.args,vec!["--version"]);
-                        assert_eq!(command.local_risk,"Low");
-                        assert_eq!(command.reviewer_risk,"Low");
-                        assert_eq!(command.recommendation,"Ask");
-                        assert_eq!(command.reviewer_reason,"Fixture verdict");
+                        assert_eq!(command.program,program);
+                        assert_eq!(command.args,args);
+                        assert_eq!(command.local_risk,if program=="git" {"Low"} else {"Unknown"});
+                        assert_eq!(command.reviewer_risk,if decision=="invalid" {"Unknown"} else {"Low"});
+                        assert_eq!(command.recommendation,if decision=="accept" {"Accept"} else {"Ask"});
+                        if decision=="invalid" {
+                            assert!(command.reviewer_reason.contains("Invalid reviewer verdict"));
+                        } else {
+                            assert_eq!(command.reviewer_reason,"Fixture verdict");
+                        }
                         assert_eq!(command.native_host,cfg!(windows));
                         reply.send(false).unwrap();
                     }
@@ -3645,8 +3662,8 @@ mod tests {
             let result=results.recv_timeout(Duration::from_secs(5)).unwrap();
             worker.join().unwrap();
             assert!(spawned);
-            assert_eq!(prompted,decision=="ask");
-            assert_eq!(result.is_ok(),decision=="accept");
+            assert_eq!(prompted,should_prompt);
+            assert_eq!(result.is_ok(),decision=="accept" && !should_prompt);
             if decision=="deny"{assert!(result.unwrap_err().starts_with("Independent reviewer denied command."));}
         }
         fs::remove_dir_all(dir).unwrap();
