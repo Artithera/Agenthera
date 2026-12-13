@@ -115,9 +115,9 @@ impl Default for Settings {
 
 impl Settings {
     fn budget(self, lead: i32) -> Option<u32> {
-        let cap = output_budget(lead);
-        if self.reply_tokens == 0 { return cap; }
-        Some(self.reply_tokens.min(cap.unwrap_or(32768)))
+        let cap = output_budget(lead).unwrap_or(u32::MAX);
+        let advisor = if self.reply_tokens == 0 { 256 } else { self.reply_tokens.min(2048) };
+        Some(advisor.min(cap))
     }
 }
 
@@ -223,6 +223,32 @@ fn required_answer(phase: &str) -> bool {
     matches!(phase, "Opening proposal" | "Review opening proposals" | "Independent review" | "Consultation") || phase.starts_with("Reply to ")
 }
 const NO_FINDING: &str = "Advisor returned no independent actionable finding.";
+const REPETITION: &str = "Advisor decoding loop detected; repetitive reply discarded.";
+
+// Detect repeated byte sequences across arbitrary SSE chunk boundaries.
+// Bounded history, no tokenizer dependency, and no delay to normal streaming.
+#[derive(Default)]
+struct RepeatGuard {
+    tail: Vec<u8>,
+}
+impl RepeatGuard {
+    fn push(&mut self, chunk: &str) -> bool {
+        for byte in chunk.bytes() {
+            self.tail.push(byte);
+            if self.tail.len() > 1024 { self.tail.drain(..512); }
+            let n = self.tail.len();
+            for period in 1..=128.min(n / 4) {
+                let copies = 4.max(48usize.div_ceil(period));
+                if n < period * copies { continue; }
+                let last = &self.tail[n-period..];
+                if (1..copies).all(|k| &self.tail[n-(k+1)*period..n-k*period] == last) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Discussion {
@@ -478,18 +504,19 @@ impl Team<'_> {
     }
 
     fn advise(&self, speaker: &Speaker, messages: &[Value], fallback: Option<&str>, proposals: &str, phase: &str) -> Result<Option<Advice>, String> {
-        match self.advise_once(speaker, messages, fallback, proposals, phase) {
-            Err(error) if error == NO_FINDING => {
+        match self.advise_once(speaker, messages, fallback, proposals, phase, false) {
+            Err(error) if error == NO_FINDING || error == REPETITION => {
                 check_cancel(self.cancel)?;
-                status(self.tx, format!("{} · retrying non-actionable reply", speaker.role.name));
-                let correction = format!("{proposals}\nYour previous reply contained no independent finding. Do not ask another agent. Give your own specific recommendation, rationale and verification step.");
-                self.advise_once(&Speaker::new(speaker.role, &[], 0), messages, fallback, &correction, phase)
+                let reason = if error == REPETITION { "decoding loop" } else { "non-actionable reply" };
+                status(self.tx, format!("{} · retrying {reason} once", speaker.role.name));
+                let correction = format!("{proposals}\nPrevious reply was discarded: {reason}. Give at most three concise sentences: recommendation, rationale, verification. No exhaustive lists or repeated examples. Stop after the finding. Do not ask another agent.");
+                self.advise_once(&Speaker::new(speaker.role, &[], 0), messages, fallback, &correction, phase, true)
             }
             other => other,
         }
     }
 
-    fn advise_once(&self, speaker: &Speaker, messages: &[Value], fallback: Option<&str>, proposals: &str, phase: &str) -> Result<Option<Advice>, String> {
+    fn advise_once(&self, speaker: &Speaker, messages: &[Value], fallback: Option<&str>, proposals: &str, phase: &str, retry: bool) -> Result<Option<Advice>, String> {
         let role = speaker.role;
         check_cancel(self.cancel)?;
         let id = NEXT_SUBAGENT.fetch_add(1, Ordering::Relaxed);
@@ -502,7 +529,7 @@ impl Team<'_> {
         });
         let mut tokens = None;
         let mut completion_tokens = None;
-        let result = self.infer(id, speaker, messages, fallback, proposals).and_then(|c| {
+        let result = self.infer(id, speaker, messages, fallback, proposals, retry).and_then(|c| {
             tokens = c.usage;
             completion_tokens = c.completion_tokens;
             if let Some(n) = tokens { let _ = self.tx.send(Event::Tokens(n)); }
@@ -541,7 +568,7 @@ impl Team<'_> {
         result.map(|note| (!note.text.eq_ignore_ascii_case("PASS")).then_some(note))
     }
 
-    fn infer(&self, id: u64, speaker: &Speaker, history: &[Value], fallback: Option<&str>, proposals: &str)
+    fn infer(&self, id: u64, speaker: &Speaker, history: &[Value], fallback: Option<&str>, proposals: &str, retry: bool)
         -> Result<stream::Completion, String>
     {
         let mut messages = history.to_vec();
@@ -550,11 +577,20 @@ impl Team<'_> {
         let latest = messages.iter_mut().rfind(|m| m["role"] == "user").ok_or("Missing team objective.")?;
         latest["content"] = json!(format!("{}{proposals}", latest["content"].as_str().unwrap_or("")));
         let mut context = Context::new(self.capacity, &messages, fallback.map(|s| format!("{s}{proposals}")));
-        let budget = self.config.team_settings.budget(self.config.max_tokens);
+        let budget = self.config.team_settings.budget(self.config.max_tokens).map(|n| if retry { n.min(192) } else { n });
         let prompt = context.prepare(&mut messages, &[], budget, 0)?;
         let mut request = model_request(self.config, &messages, false)?;
         // Request non-thinking inference from compatible external servers too.
         request["chat_template_kwargs"] = json!({"enable_thinking": false});
+        if self.config.managed {
+            request["repeat_penalty"] = json!(self.config.repeat_penalty.max(if retry { 1.18 } else { 1.12 }));
+        }
+        if retry {
+            request["temperature"] = json!(self.config.temperature.clamp(0.25, 0.7));
+            if let Some(seed) = request["seed"].as_u64() {
+                request["seed"] = json!((seed.wrapping_add(1)) & 0x7fff_ffff);
+            }
+        }
         let remaining = context.remaining_output(prompt);
         request["max_tokens"] = json!(budget.unwrap_or(remaining).min(remaining));
         check_cancel(self.cancel)?;
@@ -572,10 +608,20 @@ impl Team<'_> {
             check_cancel(&stop)?;
             let sse = response.header("Content-Type").is_none_or(|s| s.contains("text/event-stream"));
             let mut first = None;
+            let mut repetition = RepeatGuard::default();
+            let mut loop_detected = false;
             let completion = stream::read(response.into_reader(), sse, &stop, |reasoning, text| {
                 if !text.is_empty() && first.is_none() { first = Some(started.elapsed()); }
-                if !reasoning && !text.is_empty() { let _ = sender.send(text.to_owned()); }
-            })?;
+                if loop_detected || text.is_empty() { return; }
+                if repetition.push(text) {
+                    loop_detected = true;
+                    stop.store(true, Ordering::Release);
+                    return;
+                }
+                if !reasoning { let _ = sender.send(text.to_owned()); }
+            });
+            if loop_detected { return Err(REPETITION.into()); }
+            let completion = completion?;
             let metrics = stream::InferenceMetrics::from_completion(&completion, started.elapsed(), first);
             Ok::<_, String>((completion, metrics))
         }).map_err(|e| format!("Cannot start advisor: {e}"))?;

@@ -2927,7 +2927,7 @@ mod activity_tests {
                 team_roster(ui, avatars);
                 let mut chat = session();
                 let mut cache = CommonMarkCache::default();
-                for (i, name) in ["Practicality", "Strategist", "Critic"].into_iter().enumerate() {
+                for (i, name) in agent::team::MEMBERS.iter().map(|role| role.name).enumerate() {
                     chat.start_subagent(i as u64, name.into(), "Assignment".into(), true);
                     chat.subagent_delta(i as u64, false, "Hello", Instant::now());
                     reply_bubble(ui, &mut cache, &chat.messages[i], width, if avatars { 32.0 } else { 0.0 });

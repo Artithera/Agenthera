@@ -155,7 +155,7 @@ fn external_proposals_are_ordered_and_only_answers_reach_the_lead() {
         assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {},", role.name)));
         assert!(body.get("tools").is_none());
         assert_eq!(body["seed"], 42);
-        assert_eq!(body["max_tokens"], 1536);
+        assert_eq!(body["max_tokens"], 256);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         let system = body["messages"][0]["content"].as_str().unwrap();
         let note = if system.starts_with("You are Practicality,") { "Use fixture A" } else {
@@ -194,12 +194,13 @@ fn unlimited_advisors_share_streamed_partial_text_without_scheduling_cut_off_que
     let (mut socket, strategist) = request(&server);
     assert!(strategist.to_string().contains("You are Strategist,"));
     let budget = strategist["max_tokens"].as_u64().unwrap();
-    assert!(budget > 512 && budget < capacity);
+    assert_eq!(budget, 256);
+    assert!(budget < capacity);
     let text = "Check valid inputs first.\n@Practicality: Can we";
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
     writeln!(socket, "data: {}\n", json!({"choices":[{"index":0,"delta":{"content":text}}]})).unwrap();
     writeln!(socket, "data: {}\n", json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}],
-        "usage":{"total_tokens":1238,"completion_tokens":512}})).unwrap();
+        "usage":{"total_tokens":1238,"completion_tokens":256}})).unwrap();
     write!(socket, "data: [DONE]\n\n").unwrap();
     drop(socket);
     for response in ["PASS", "PASS", "Done"] {
@@ -212,8 +213,55 @@ fn unlimited_advisors_share_streamed_partial_text_without_scheduling_cut_off_que
     assert!(matches!(events.last(), Some(Event::Done(Ok(_)))));
     assert!(events.iter().any(|e| matches!(e, Event::SubagentDelta { text: shown, .. } if shown == text)));
     assert!(events.iter().any(|e| matches!(e, Event::SubagentFinished {
-        success: true, tokens: Some(1238), completion_tokens: Some(512), detail, ..
+        success: true, tokens: Some(1238), completion_tokens: Some(256), detail, ..
     } if detail.contains("Partial reply"))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn repeat_guard_detects_split_cycles_without_rejecting_normal_prose() {
+    let mut guard = RepeatGuard::default();
+    assert!(!guard.push("Use native URL parsing. Preserve functional query parameters."));
+    assert!(!guard.push(" Verify with two independent fixtures."));
+    let mut guard = RepeatGuard::default();
+    let cycle = "mc_cid, mc_sid, mc_uid, mc_aid, mc_mid, mc_pid, ";
+    let mut detected = false;
+    for part in cycle.repeat(6).as_bytes().chunks(7) {
+        if guard.push(std::str::from_utf8(part).unwrap()) { detected = true; break; }
+    }
+    assert!(detected);
+    assert!(RepeatGuard::default().push(&"x".repeat(60)));
+    assert_eq!(Settings::default().budget(-1), Some(256));
+    assert_eq!(Settings {reply_tokens:32768,..Default::default()}.budget(-1), Some(2048));
+}
+
+#[test]
+fn looping_advisor_is_stopped_and_retried_once_without_contaminating_lead() {
+    let (server, config) = fixture(true, true);
+    let (rx, _, dir) = launch(config);
+    let (socket, first) = request(&server);
+    assert_eq!(first["max_tokens"], 256);
+    let cycle = "mc_cid, mc_sid, mc_uid, mc_aid, mc_mid, mc_pid, ";
+    reply(socket, json!({"content":format!("Use a URL parser. {}",cycle.repeat(8))}));
+    let (socket, retry) = request(&server);
+    assert_eq!(retry["max_tokens"],192);
+    assert!(retry["messages"][1]["content"].as_str().unwrap().contains("decoding loop"));
+    assert!(retry["messages"][0]["content"].as_str().unwrap().starts_with("You are Strategist,"));
+    reply(socket, json!({"content":"Preserve functional parameters and verify against fixtures."}));
+    for role in [&PRACTICALITY, &CRITIC] {
+        let (socket, body) = request(&server);
+        assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {},",role.name)));
+        assert!(!body.to_string().contains("mc_sid"));
+        reply(socket,json!({"content":"PASS"}));
+    }
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    assert!(lead.to_string().contains("Preserve functional parameters"));
+    assert!(!lead.to_string().contains("mc_sid"));
+    reply(socket,json!({"content":"Done"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert!(matches!(events.last(),Some(Event::Done(Ok(_)))));
+    assert!(events.iter().any(|e|matches!(e,Event::SubagentFinished {detail,success:false,..} if detail.contains("decoding loop"))));
     fs::remove_dir(dir).unwrap();
 }
 

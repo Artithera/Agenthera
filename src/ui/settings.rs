@@ -912,8 +912,8 @@ impl Agenthera {
                         muted(ui, "Advisors use direct responses without a separate reasoning stream. Lead reasoning is unchanged.");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Tokens per advisor");
-                            ui.add(egui::DragValue::new(&mut team.reply_tokens).range(0..=32768).speed(16));
-                            ui.selectable_value(&mut team.reply_tokens, 0, "Use inference limit");
+                            ui.add(egui::DragValue::new(&mut team.reply_tokens).range(0..=2048).speed(16));
+                            ui.selectable_value(&mut team.reply_tokens, 0, "Auto (256)");
                             ui.selectable_value(&mut team.reply_tokens, 256, "256");
                             ui.selectable_value(&mut team.reply_tokens, 512, "512");
                         });

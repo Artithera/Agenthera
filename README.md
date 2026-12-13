@@ -86,7 +86,7 @@ Select **Team** beside the model picker before sending a message. **Strategist**
 
 Team replies stream directly into chat, including directory paths and code snippets. Agenthera adds “Do not write full code” immediately after each member’s default or custom system prompt. This is guidance for the model. Only Agenthera has access to workspace tools.
 
-Use **Settings → Agent → Agent team** to limit advisor tokens independently. Zero inherits **Maximum output tokens**. The smaller limit and remaining context always apply. If a member reaches a token limit after producing text, Agenthera marks the reply as partial and shares the available advice. A partial reply cannot trigger a peer turn.
+Use **Settings → Agent → Agent team** to limit advisor tokens independently. Zero uses an automatic 256-token advisor limit, independent of the lead's limit. Explicit advisor limits are capped at 2048 tokens; the smaller lead limit and remaining context still apply. Repeated decoding sequences are stopped during streaming, discarded, and retried once with a shorter budget and more conservative sampling. If the retry fails, the team continues without that contribution. If a member reaches a token limit after producing text, Agenthera marks the reply as partial and shares the available advice. A partial reply cannot trigger a peer turn.
 
 Open **Settings → Agent → Team system prompts** and expand a member’s name to edit their prompt. **Reset to default** restores that member’s instructions. A blank prompt also uses the default. Shared project instructions still apply. Select **Save settings** to keep edits after restarting.
 
