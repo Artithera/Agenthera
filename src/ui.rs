@@ -1252,11 +1252,7 @@ impl Agenthera {
                     ui.style_mut().text_styles.insert(egui::TextStyle::Body, FontId::proportional(f32::from(chat.text_size)));
                     let width = ui.available_width();
                     for (i, message) in self.sessions[self.selected].messages.iter_mut().enumerate() {
-                        let advisor = message.subagent.as_ref().filter(|agent| agent.advisor);
-                        if advisor.is_some_and(|a| a.result.as_ref().is_some_and(|r| r.success) && a.response.trim().eq_ignore_ascii_case("PASS")) {
-                            continue;
-                        }
-                        let is_advisor = advisor.is_some();
+                        let is_advisor = message.subagent.as_ref().is_some_and(|agent| agent.advisor);
                         let expanded = message.expanded;
                         ui.add_space(f32::from(chat.spacing));
                         ui.push_id(i, |ui| {
@@ -1875,6 +1871,7 @@ fn mention_markdown(text: &str) -> std::borrow::Cow<'_, str> {
 fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Message, width: f32, avatar: f32) {
     let advisor = message.subagent.as_ref().filter(|agent| agent.advisor);
     let (label, text, color) = match advisor {
+        Some(agent) if agent.response.trim().eq_ignore_ascii_case("PASS") => (agent.title.as_str(), "Pass", PURPLE),
         Some(agent) => (agent.title.as_str(), agent.response.as_str(), PURPLE),
         None if message.role == "error" => ("Task error", message.text.as_str(), RED),
         None => ("Agenthera", message.text.as_str(), PURPLE),
@@ -2449,6 +2446,25 @@ mod activity_tests {
         request.screenshot_root = Some(root);
         saved.screenshot_workspaces.clear();
         assert!(!request.remembered(&saved));
+    }
+
+    #[test]
+    fn critic_pass_remains_a_message_when_lead_resumes() {
+        let mut chat = session();
+        chat.start_subagent(1, "Critic".into(), "Update".into(), true);
+        chat.subagent_delta(1, false, "PASS", Instant::now());
+        chat.finish_subagent(1, SubagentResult {
+            detail: String::new(), success: true, elapsed: Duration::ZERO, tokens: None, completion_tokens: None,
+        });
+        chat.push_activity(Message::new("reasoning", "Continuing".into()));
+        let saved: Session = serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap();
+        let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            reply_bubble(ui, &mut CommonMarkCache::default(), &saved.messages[0], 480.0, 32.0);
+        });
+        for expected in ["Critic", "Pass"] {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == expected)));
+        }
+        assert_eq!(saved.messages[1].role, "reasoning");
     }
 
     #[test]

@@ -159,6 +159,24 @@ fn bounded_reports_retain_directed_questions() {
 }
 
 #[test]
+fn mentions_respect_remaining_turns_even_across_stream_chunks() {
+    let speaker = Speaker::new(&STRATEGIST, &["Critic", "Critic", "Strategist"], 2);
+    assert_eq!(speaker.peers, ["Practicality"]);
+    let mut pending = String::new();
+    let mut output = String::new();
+    for chunk in ["Ask @", "Cr", "iTic", ": why?\n@Stra", "tegist: self\n@Practicality", ": Ready?"] {
+        output.push_str(&speaker.filter(&mut pending, chunk, output.chars().next_back(), false));
+        assert!(!output.to_lowercase().contains("@critic"));
+    }
+    output.push_str(&speaker.filter(&mut pending, "", output.chars().next_back(), true));
+    assert_eq!(output, "Ask CriTic: why?\nStrategist: self\n@Practicality: Ready?");
+    let last = Speaker::new(&PRACTICALITY, &[], 0);
+    assert!(last.peers.is_empty());
+    assert_eq!(last.filter(&mut pending, "@Critic: Verify @Strategist", None, true), "Critic: Verify Strategist");
+    assert_eq!(last.filter(&mut pending, "@critic.org", Some('x'), true), "@critic.org");
+}
+
+#[test]
 fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
     let (server, mut config) = fixture(true, true);
     config.max_rounds = 4;
@@ -186,14 +204,19 @@ fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
     advisor("Practicality", "list_files", "Check the fixture\n@Critic: Is coverage sufficient?");
     advisor("Critic", "Is coverage sufficient?", "Missing unicode\n@Strategist: Which cases?");
     advisor("Strategist", "Missing unicode", "Try emoji\n@Practicality: Loop back?");
-    lead("Try emoji", "consult_team", json!({"member":"Strategist","question":"What about null?"}));
+    advisor("Practicality", "Loop back?", "Use two samples\n@Critic: Good?");
+    advisor("Critic", "Only these peers have a reply available: Strategist", "Good\n@Strategist: Agree?");
+    advisor("Strategist", "No peer turns remain", "Agreed\n@Practicality: No more turns");
+    lead("Agreed", "consult_team", json!({"member":"Strategist","question":"What about null?"}));
     advisor("Strategist", "What about null?", "Reject null");
     lead("Reject null", "read_file", json!({"path":"missing.rs"}));
     advisor("Critic", "missing.rs", "Check the directory");
     let (socket, body) = request(&server);
     assert!(body["messages"].to_string().contains("Check the directory"));
     reply(socket, json!({"content":"Combined"}));
-    assert!(matches!(rx.iter().last(), Some(Event::Done(Ok(answer))) if answer == "Combined"));
+    let events: Vec<_> = rx.iter().collect();
+    assert!(!events.iter().any(|e| matches!(e, Event::SubagentDelta {text, ..} if text.contains("@Practicality: No more turns"))));
+    assert!(matches!(events.last(), Some(Event::Done(Ok(answer))) if answer == "Combined"));
     fs::remove_dir(dir).unwrap();
 }
 

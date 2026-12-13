@@ -65,9 +65,9 @@ Open **Settings → Agent → Team system prompts** and expand a member’s name
 
 Team mode is off by default. The toggle applies to future chat messages across conversations. To keep it after restarting, use **Settings → Agent → Use team mode for chat** and select **Save settings**.
 
-The opening discussion uses three model requests. The managed local server runs them in sequence. External servers receive the first two in parallel. Members can ask each other questions, with up to two additional replies during the opening discussion.
+The opening discussion uses three model requests. The managed local server runs them in sequence. External servers receive the first two in parallel. Members can ask each other questions, with up to four additional replies during the opening discussion and at most two extra replies per member.
 
-After each batch of tools, one member reviews a text summary before Agenthera continues. Members rotate after successful batches and Critic reviews failures. Agenthera can also call `consult_team` to ask a specific member a question. A member can end a message with a line such as `@Critic: Which edge case is missing?` to invite a reply. Each update or consultation allows up to three contributions, one per member. Each contribution uses another model request. Advisors can pass when they have nothing to add. Semantic Engine tasks remain independent.
+After each batch of tools, one member reviews a text summary before Agenthera continues. Members rotate after successful batches and Critic reviews failures. Agenthera can also call `consult_team` to ask a specific member a question. A member can end a message with a line such as `@Critic: Which edge case is missing?` to invite a reply. Each update or consultation allows up to six contributions, two per member. Each contribution uses another model request. Members can only tag a teammate with a turn available. A **Pass** stays visible in chat and counts as a turn. Semantic Engine tasks remain independent.
 
 ## Customize Agenthera
 
