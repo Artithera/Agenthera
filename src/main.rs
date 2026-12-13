@@ -14,6 +14,8 @@ mod workspace_tree;
 mod semantic;
 mod history;
 mod sandbox;
+#[cfg(any(windows, test))]
+mod dependencies;
 mod profile;
 mod context;
 mod agent_memory;

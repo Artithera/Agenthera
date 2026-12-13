@@ -267,7 +267,8 @@ impl HostPlan {
         }
         let executable = candidates.into_iter().find(|p| p.is_file())
             .or_else(|| agent::resolve_program(root, cwd, program).ok())
-            .ok_or_else(|| format!("Host executable {program:?} not found. Try an installed alternative, explicit .exe path, or approved package-manager command."))?;
+            .or_else(|| crate::dependencies::cached_program(program))
+            .ok_or_else(|| format!("Host executable {program:?} not found. Use environment tools to locate or obtain it."))?;
         let identity = executable.canonicalize().map_err(|e| e.to_string())?;
         if !identity.is_file() || !identity.extension().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("exe")) {
             return Err("Host execution requires a native Windows .exe; invoke scripts using Bash or PowerShell.".into());
@@ -293,6 +294,11 @@ impl HostPlan {
         for variable in ["GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE"] { command.env_remove(variable); }
         // Git Bash/MSYS login profiles can otherwise change the current directory.
         command.env("CHERE_INVOKING","1");
+        let mut paths=std::env::var_os("PATH").map(|p|std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+        for dir in crate::dependencies::cached_dirs() {
+            if !paths.contains(&dir) {paths.push(dir);}
+        }
+        if let Ok(path)=std::env::join_paths(paths) {command.env("PATH",path);}
         if self.program.file_name().is_some_and(|name|matches!(name.to_string_lossy().to_ascii_lowercase().as_str(),"bash.exe"|"sh.exe")) {
             command.env_remove("BASH_ENV").env_remove("ENV");
         }
