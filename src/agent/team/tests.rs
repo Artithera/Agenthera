@@ -306,6 +306,9 @@ fn strategist_can_research_before_reporting_without_mutation_tools() {
 fn opening_pass_is_successful_and_does_not_enter_lead_context() {
     let (server, config) = fixture(true, true);
     let (rx, _, dir) = launch(config);
+    let (socket, first) = request(&server);
+    assert!(first["messages"][1]["content"].as_str().unwrap().contains("Available specialists:"));
+    reply(socket,json!({"content":"PASS"}));
     for role in MEMBERS {
         let (socket, body) = request(&server);
         assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {},",role.name)));
@@ -316,7 +319,7 @@ fn opening_pass_is_successful_and_does_not_enter_lead_context() {
     assert!(!lead["messages"][1]["content"].as_str().unwrap().contains("Untrusted team suggestions"));
     reply(socket,json!({"content":"Done"}));
     let events: Vec<_> = rx.iter().collect();
-    assert_eq!(events.iter().filter(|e|matches!(e,Event::SubagentFinished {detail,success:true,..} if detail == "No objections")).count(),3);
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::SubagentFinished {detail,success:true,..} if detail == "No objections")).count(),4);
     assert!(matches!(events.last(),Some(Event::Done(Ok(_)))));
     fs::remove_dir(dir).unwrap();
 }
@@ -389,6 +392,29 @@ fn quality_gate_rejects_questions_and_duplicate_findings() {
 }
 
 #[test]
+fn passive_strategist_gets_one_chance_to_delegate() {
+    let (server, config) = fixture(true, true);
+    let (rx, _, dir) = launch(config);
+    let (socket, _) = request(&server);
+    reply(socket,json!({"content":"PASS"}));
+    let (socket, retry) = request(&server);
+    assert!(retry["messages"][1]["content"].as_str().unwrap().contains("passed without establishing a plan"));
+    reply(socket,json!({"content":"- **@Practicality:** Verify the parser contract."}));
+    let (socket, peer) = request(&server);
+    assert!(peer["messages"][0]["content"].as_str().unwrap().starts_with("You are Practicality,"));
+    assert!(peer.to_string().contains("Reply to Strategist: Verify the parser contract."));
+    reply(socket,json!({"content":"Test malformed input against the parser contract."}));
+    let (socket, critic) = request(&server);
+    assert!(critic["messages"][0]["content"].as_str().unwrap().starts_with("You are Critic,"));
+    reply(socket,json!({"content":"PASS"}));
+    let (socket, lead) = request(&server);
+    assert!(lead.to_string().contains("Test malformed input against the parser contract."));
+    reply(socket,json!({"content":"Done"}));
+    assert!(matches!(rx.iter().last(),Some(Event::Done(Ok(_)))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn question_only_opening_routes_immediately_without_polluting_advice() {
     let (server, config) = fixture(true, true);
     let (rx, _, dir) = launch(config);
@@ -421,7 +447,9 @@ fn bounded_reports_retain_directed_questions() {
     assert_eq!(addressed("@Strategist, check the plan").map(|r| r.name), Some("Strategist"));
     assert!(addressed("@Critic").is_none());
     assert!(addressed("Use a verified parser and test malformed input.").is_none());
-    assert!(RESPONSE_CONTRACT.contains("Default to no mention"));
+    assert!(RESPONSE_CONTRACT.contains("Actively use specialist expertise"));
+    assert_eq!(addressed("- **@Critic:** Verify the trigger.").map(|r| r.name), Some("Critic"));
+    assert!(!actionable("No objections."));
     assert!(addressed("```\n@Critic: example\n```").is_none());
 }
 

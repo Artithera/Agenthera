@@ -124,6 +124,18 @@ struct SubagentResult {
     completion_tokens: Option<u64>,
 }
 impl Message {
+    // Automatic evidence checks are internal until a specialist actually
+    // has a finding. A PASS is not a chat message or an interjection.
+    fn automatic_advisor_review(&self) -> bool {
+        self.subagent.as_ref().is_some_and(|a| a.advisor) &&
+            (self.text.starts_with("Interjection review") || self.text.starts_with("Diagnose this new failed"))
+    }
+
+    fn hidden_advisor_review(&self) -> bool {
+        self.automatic_advisor_review() && self.subagent.as_ref().is_some_and(|a|
+            a.result.as_ref().is_none_or(|r| r.success && r.detail == "No objections"))
+    }
+
     fn collapse_activity(&mut self) {
         self.expanded = false;
         if let Some(tool) = &mut self.tool {
@@ -377,6 +389,17 @@ impl Session {
     }
 
     fn finish_subagent(&mut self, id: u64, result: SubagentResult) {
+        if result.success && result.detail == "No objections" {
+            // Only automatic review cards are removed. Explicit consultations
+            // and openings retain their neutral result. Normally the pending
+            // automatic review is the last message; if not, hide it instead
+            // of shifting any lead message indices.
+            if self.messages.last().is_some_and(|m| m.automatic_advisor_review() &&
+                m.subagent.as_ref().is_some_and(|a| a.id == id && a.result.is_none())) {
+                self.messages.pop();
+                return;
+            }
+        }
         if let Some(message) = self.active_subagent(id) {
             message.meter.exact = result.completion_tokens;
             message.subagent.as_mut().unwrap().result = Some(result);
@@ -1505,6 +1528,7 @@ impl Agenthera {
                     ui.style_mut().text_styles.insert(egui::TextStyle::Body, FontId::proportional(f32::from(chat.text_size)));
                     let width = ui.available_width();
                     for (i, message) in self.sessions[self.selected].messages.iter_mut().enumerate() {
+                        if message.hidden_advisor_review() { continue; }
                         let is_advisor = message.subagent.as_ref().is_some_and(|agent| agent.advisor);
                         let expanded = message.expanded;
                         ui.add_space(f32::from(chat.spacing));
@@ -3038,6 +3062,26 @@ mod activity_tests {
                 assert!(shape.galley.rect.width() > 160.0);
             }
         }
+    }
+
+    #[test]
+    fn automatic_pass_is_silent_but_findings_and_explicit_passes_remain() {
+        let mut chat = session();
+        for (id, phase) in [(1, "Interjection review"), (2, "Diagnose this new failed tool result")] {
+            chat.start_subagent(id, "Critic".into(), phase.into(), true);
+            assert!(chat.messages.last().unwrap().hidden_advisor_review());
+            chat.subagent_delta(id, false, "PASS", Instant::now());
+            chat.finish_subagent(id, SubagentResult { detail: "No objections".into(), success: true, elapsed: Duration::ZERO, tokens: None, completion_tokens: Some(2) });
+            assert!(chat.messages.is_empty());
+        }
+        chat.start_subagent(3, "Critic".into(), "Interjection review".into(), true);
+        chat.subagent_delta(3, false, "Test the actual implementation.", Instant::now());
+        chat.finish_subagent(3, SubagentResult { detail: String::new(), success: true, elapsed: Duration::ZERO, tokens: None, completion_tokens: None });
+        assert!(!chat.messages[0].hidden_advisor_review());
+        chat.start_subagent(4, "Critic".into(), "Opening proposal".into(), true);
+        chat.finish_subagent(4, SubagentResult { detail: "No objections".into(), success: true, elapsed: Duration::ZERO, tokens: None, completion_tokens: Some(2) });
+        assert_eq!(chat.messages.len(), 2);
+        assert!(!chat.messages[1].hidden_advisor_review());
     }
 
     #[test]

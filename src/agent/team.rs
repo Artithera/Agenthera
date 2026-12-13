@@ -25,7 +25,7 @@ const STRATEGIST: Role = Role {
     name: "Strategist",
     assignment: "Own the overall strategy. Define success from the user's perspective and identify dependencies, \
         decisions that are costly to reverse, and the order in which uncertainty should be resolved. \
-        Compare credible alternatives on compatibility, maintenance and cost. Choose one and explain what would change your mind. Never delegate your own analysis to Practicality. \
+        Compare credible alternatives on compatibility, maintenance and cost. Choose one and explain what would change your mind. Coordinate the team: identify a useful specialist subtask or independent check and delegate it when it will improve the outcome. Keep ownership of the overall plan. \
         Reconcile competing proposals, revise the plan when evidence changes and identify the next decision or stopping condition.",
 };
 const CRITIC: Role = Role {
@@ -39,7 +39,7 @@ const CRITIC: Role = Role {
 
 pub(crate) const MEMBERS: [&Role; 3] = [&STRATEGIST, &PRACTICALITY, &CRITIC];
 
-const RESPONSE_CONTRACT: &str = "\n\nIndependently solve the task from your specialty. Choose your own approach and investigate uncertainties using available tools. Provide concrete evidence, solutions, code snippets or corrective actions as needed; do not restrict yourself to generic advice. Preserve the exact user requirement, including its trigger, scope and output. Unknown APIs must be verified against authoritative sources; never invent them. Peer mentions are never required. Default to no mention. Only Strategist may initiate a peer question, and only when its expertise can resolve an important uncertainty, challenge a consequential decision, or materially improve the result. Give your own useful finding first whenever possible. Never tag for routine agreement, greetings, repeated questions, or to fill a turn. Do not copy or defer to another advisor. An opening proposal is your independent solution, not an objection to another agent. Start by forming a useful plan or investigating evidence; do not PASS simply because nobody has proposed anything yet. For subsequent reviews, PASS is appropriate when nothing meaningful remains to add. Never invent a concern merely to contribute. If evidence is missing, identify exactly what the lead should inspect.";
+const RESPONSE_CONTRACT: &str = "\n\nIndependently solve the task from your specialty. Choose your own approach and investigate uncertainties using available tools. Provide concrete evidence, solutions, code snippets or corrective actions as needed; do not restrict yourself to generic advice. Preserve the exact user requirement, including its trigger, scope and output. Unknown APIs must be verified against authoritative sources; never invent them. Only Strategist may initiate peer questions. Actively use specialist expertise for concrete investigations, consequential decisions, or independent verification. Do not ask merely to fill a turn. Give your own useful finding first whenever possible. Never tag for routine agreement, greetings, repeated questions, or to fill a turn. Do not copy or defer to another advisor. An opening proposal is your independent solution, not an objection to another agent. Start by forming a useful plan or investigating evidence; do not PASS simply because nobody has proposed anything yet. For subsequent reviews, PASS is appropriate when nothing meaningful remains to add. Never invent a concern merely to contribute. If evidence is missing, identify exactly what the lead should inspect.";
 
 impl Role {
     pub fn default_prompt(&self) -> String {
@@ -74,12 +74,14 @@ fn directed_question(text: &str) -> Option<(&'static Role, &str)> {
         let line = line.trim();
         if line.starts_with("```") || line.starts_with("~~~") { fenced = !fenced; continue; }
         if fenced { continue; }
+        // Allow ordinary Markdown bullet and bold formatting around an address.
+        let line = line.trim_start_matches(['-', '*', '#', ' ']).trim_start();
         let Some(address) = line.strip_prefix('@') else { continue; };
         for role in MEMBERS {
             if !address.get(..role.name.len()).is_some_and(|name| name.eq_ignore_ascii_case(role.name)) { continue; }
             let tail = &address[role.name.len()..];
-            if !tail.is_empty() && !tail.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | ',')) { continue; }
-            let question = tail.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ',')).trim();
+            if !tail.is_empty() && !tail.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '*')) { continue; }
+            let question = tail.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '*')).trim();
             if !question.is_empty() { return Some((role, question)); }
         }
     }
@@ -145,7 +147,7 @@ impl Speaker {
         } else if self.peers.is_empty() {
             "No peer turns remain. Conclude without @mentions or requests for another reply.".into()
         } else {
-            format!("Only these peers have a reply available: {}. If and only if a specific, consequential issue requires another specialist, address that advisor with @Name: question to make them respond next. Otherwise finish without a mention. Do not tag yourself.", self.peers.join(", "))
+            format!("Available specialists: {}. You coordinate the team. Identify a concrete subtask that benefits from a specialist, then delegate it on its own line using @Name: question. For example, @Practicality: Verify the actual integration API in upstream source. Or @Critic: Find a counterexample to the proposed implementation. Use only available names and adapt the question to this task. A focused assignment is useful even when you already have a plan. Do not tag for routine agreement or invent work when no specialist is needed.", self.peers.join(", "))
         }
     }
 
@@ -207,7 +209,7 @@ fn normalized_advice(text: &str) -> String {
 }
 fn actionable(text: &str) -> bool {
     let body = normalized_advice(text);
-    !body.is_empty() && !matches!(body.as_str(), "pass" | "no advice" | "no additional advice" | "no issues" | "looks good" | "i agree" | "agreed" | "nothing to add" | "not sure" | "no further comments")
+    !body.is_empty() && !matches!(body.as_str(), "pass" | "no advice" | "no additional advice" | "no issues" | "looks good" | "i agree" | "agreed" | "nothing to add" | "not sure" | "no further comments" | "no objections" | "no objection" | "no concerns" | "no further objections" | "no changes needed")
 }
 fn insert_report(reports: &mut Vec<(&'static str, Advice)>, name: &'static str, note: Advice) {
     if !actionable(&note.text) { return; }
@@ -369,7 +371,9 @@ impl Team<'_> {
         while let Some((role, phase)) = queue.pop_front() {
             let speaker = Speaker::new(role, &taken, (prior + limit).saturating_sub(taken.len()));
             check_cancel(self.cancel)?;
-            status(self.tx, format!("{} · {phase}", role.name));
+            if phase == "Interjection review" || phase.starts_with("Diagnose this new failed") {
+                status(self.tx, format!("Checking new evidence · {}", role.name));
+            } else { status(self.tx, format!("{} · {phase}", role.name)); }
             let evidence = &self.discussion.evidence;
             let task = match question {
                 Some(q) => format!("{phase}\nQuestion from Agenthera: {q}"),
@@ -466,11 +470,14 @@ impl Team<'_> {
         } else { return Ok(String::new()); };
         self.discussion.checkpoint_evidence.extend(checkpoints);
         let task = if phase == "Interjection review" {
-            "Interjection review: You may interrupt Agenthera only if the latest verified evidence reveals a material missed requirement, flawed decision, implementation error, regression, or missing critical check. Give a concrete corrective next step and cite the observed evidence. Otherwise output exactly PASS. No routine commentary, speculative objections, or peer mentions."
+            "Interjection review: Speak only if the latest evidence reveals a material missed requirement, flawed decision, implementation error, regression, or missing critical check. Give a concrete corrective next step grounded in observed evidence. Otherwise output exactly PASS. No routine commentary or speculative objections. Strategist may request an important specialist check if a peer turn is available."
         } else { phase };
         let mut reports = Vec::new();
+        let turns = if role.name == STRATEGIST.name && settings.opening == Opening::Full {
+            1 + settings.peer_replies.min(3)
+        } else { 1 };
         if self.exchange(VecDeque::from([(role, phase.into())]), objective,
-            (phase == "Interjection review").then_some(task), 1, &mut reports).is_err() {
+            (phase == "Interjection review").then_some(task), turns, &mut reports).is_err() {
             check_cancel(self.cancel)?;
             status(self.tx, format!("{} unavailable. Continuing with tool results.", role.name));
         }
@@ -504,12 +511,24 @@ impl Team<'_> {
     }
 
     fn advise(&self, speaker: &Speaker, messages: &[Value], fallback: Option<&str>, proposals: &str, phase: &str) -> Result<Option<Advice>, String> {
-        match self.advise_once(speaker, messages, fallback, proposals, phase, false) {
+        let instructions = format!("{proposals}\n\nCurrent assignment: {phase}.{}", if phase == "Opening proposal" && speaker.role.name == STRATEGIST.name {
+            " Establish the initial plan, define success, and identify a real specialist investigation if it would help. There is no existing proposal to approve. Do not answer PASS merely because no objections exist."
+        } else if phase == "Opening proposal" || phase == "Independent review" {
+            " Develop your own useful contribution before judging whether there is anything to add."
+        } else { "" });
+        match self.advise_once(speaker, messages, fallback, &instructions, phase, false) {
+            Ok(None) if phase == "Opening proposal" && speaker.role.name == STRATEGIST.name && !speaker.peers.is_empty() => {
+                check_cancel(self.cancel)?;
+                // A passive opening is not a strategy. Give the coordinator a
+                // single opportunity to formulate a real plan or delegation.
+                let correction = format!("{instructions}\nYou passed without establishing a plan. State the next step or assign a specific investigation to an available specialist using @Name: question. Only pass again if neither would add value.");
+                self.advise_once(speaker, messages, fallback, &correction, phase, true)
+            }
             Err(error) if error == NO_FINDING || error == REPETITION => {
                 check_cancel(self.cancel)?;
                 let reason = if error == REPETITION { "decoding loop" } else { "non-actionable reply" };
                 status(self.tx, format!("{} · retrying {reason} once", speaker.role.name));
-                let correction = format!("{proposals}\nPrevious reply was discarded: {reason}. Give at most three concise sentences: recommendation, rationale, verification. No exhaustive lists or repeated examples. Stop after the finding. Do not ask another agent.");
+                let correction = format!("{instructions}\nPrevious reply was discarded: {reason}. Give a concise recommendation, rationale and verification step. No exhaustive lists or repeated examples. Stop after the finding. Do not ask another agent.");
                 self.advise_once(&Speaker::new(speaker.role, &[], 0), messages, fallback, &correction, phase, true)
             }
             other => other,
@@ -546,10 +565,13 @@ impl Team<'_> {
                 return Err(if c.length_limited { "Token limit reached before any reply text." }
                     else { "No reply text received." }.into());
             }
+            let silent_review = phase == "Interjection review" || phase.starts_with("Diagnose this new failed");
+            let text = if silent_review && matches!(normalized_advice(text).as_str(),
+                "pass" | "no objections" | "no objection" | "no concerns" | "no issues" | "nothing to add" | "looks good" | "no further objections" | "no changes needed") { "PASS" } else { text };
             let partial = c.length_limited && !text.eq_ignore_ascii_case("PASS");
             let note = Advice { text: text.to_owned(), partial };
             if !text.eq_ignore_ascii_case("PASS") && !actionable(text) && peer_request(speaker, &note).is_none() {
-                if phase == "Interjection review" { return Ok(Advice { text: "PASS".into(), partial: false }); }
+                if silent_review { return Ok(Advice { text: "PASS".into(), partial: false }); }
                 return Err(NO_FINDING.into());
             }
             Ok(note)

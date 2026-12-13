@@ -930,14 +930,14 @@ impl Agenthera {
                                 ui.label("Interjection checks per turn");
                                 ui.add(egui::DragValue::new(&mut team.interjections).range(0..=6));
                             });
-                            muted(ui, "Any advisor can interject Agenthera after meaningful new tool evidence. Specialists rotate; they only speak up for material issues. Zero disables successful checkpoint reviews.");
+                            muted(ui, "Any advisor can interject Agenthera after meaningful new tool evidence. Specialists rotate; checks with no objections remain silent. Zero disables successful checkpoint reviews.");
                         }
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Investigation tools per advisor");
                             ui.add(egui::DragValue::new(&mut team.research_calls).range(0..=6));
                         });
                         muted(ui, "Advisors independently inspect workspace files and, when enabled, public documentation. Maximum 18 investigation calls per user turn. Zero disables advisor tools. Only Agenthera executes changes.");
-                        muted(ui, "Only Strategist can mention another advisor, and only for consequential questions. The recipient speaks next within the reply budget. Set peer replies to zero to disable mentions.");
+                        muted(ui, "Strategist coordinates useful specialist investigations and may mention an advisor in openings, consultations or automatic reviews. The recipient speaks next within the reply budget. Set peer replies to zero to disable mentions.");
                     });
                     group(ui, "Team system prompts", |ui| {
                         muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and should be reserved for important decisions or uncertainties. Replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
