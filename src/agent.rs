@@ -18,6 +18,8 @@ pub(crate) mod team;
 
 #[cfg(any(windows, target_os = "linux"))]
 const OUTPUT_LIMIT: usize = 32_768;
+#[cfg(any(windows, target_os = "linux"))]
+const CAPTURE_LIMIT: usize = 512 * 1024;
 const WRITE_LIMIT: usize = 512 * 1024;
 static NEXT_SUBAGENT: AtomicU64 = AtomicU64::new(1);
 static NEXT_TOOL: AtomicU64 = AtomicU64::new(1);
@@ -168,6 +170,8 @@ fn tools() -> Vec<Value> {
             json!({"path":path,"language":language,"content":{"type":"string","description":"Complete new file contents."}}), &["path","language","content"]),
         tool("run_command", "Run executable with raw argv: one string per argument, no shell quotes or escaped spaces. Windows installed tools route to approved host execution; explicit sandbox stays offline. Bash scripts use -c. ISO: 7z l archive.iso or 7z x archive.iso -oextracted.",
             json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Raw argument strings; spaces stay literal. Quote paths only inside a shell script, never wrap direct argv in quotes."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"backend":{"type":"string","enum":["sandbox","host"],"description":"Omit for automatic routing. Explicit sandbox is isolated; host always requires approval."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
+        tool("read_command_output", "Read retained command logs from this turn without rerunning. Search literal text or page by line number.",
+            json!({"id":{"type":"integer","description":"Output ID from run_command."},"query":{"type":"string","description":"Optional case-insensitive literal."},"start_line":{"type":"integer","minimum":1}}), &["id"]),
         tool("screenshot", "Render HTML; required after website edits. Reports layout and CSS checks. Inspect pixels even on failure. expect_text: independent visible phrases separated by newlines, not tags. Fix unintended overflow.",
             screenshot::schema(), &[]),
     ]
@@ -616,7 +620,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             Ok(ToolJob { id, name, args, activity_id })
         }).collect::<Result<Vec<_>, String>>()?;
         let consultation = jobs.len() == 1 && jobs[0].name == "consult_team";
-        let results = if let Some(team) = team.as_mut().filter(|_| consultation) {
+        let mut results = if let Some(team) = team.as_mut().filter(|_| consultation) {
             let job = &jobs[0];
             let response = job.args.as_ref().map_err(Clone::clone).and_then(|args| team.ask(&objective, args));
             check_cancel(cancel)?;
@@ -625,6 +629,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         } else { work.execute(&root, &jobs, config, &objective, tx, cancel, &messages)? };
         reported_tools = reported_tools.saturating_add(results.len());
         work.observe(&jobs, &results);
+        work.retain_command_outputs(&jobs, &mut results, capacity);
         if let Some(store) = &mut memory {
             let records = jobs.iter().zip(&results).map(|(job, result)| crate::agent_memory::Action::from_result(&job.name, job.args.as_ref().ok(), &result.message)).collect();
             if let Err(error) = store.checkpoint(records) { status(tx, format!("Workspace memory checkpoint failed: {error}")); }
@@ -686,10 +691,61 @@ struct TurnWork {
     seen: std::collections::HashSet<String>,
     denied: std::collections::HashSet<String>,
     refresh_paths: std::collections::HashSet<String>,
+    command_outputs: std::collections::VecDeque<(u64, String)>,
     stalled: usize,
 }
 
 impl TurnWork {
+    fn retain_command_outputs(&mut self, jobs: &[ToolJob], results: &mut [JobResult], capacity: u32) {
+        let limit = command_context_limit(capacity);
+        for (job, result) in jobs.iter().zip(results) {
+            if job.name != "run_command" { continue; }
+            let Some(output) = result.message["content"].as_str() else { continue; };
+            if output.len() <= limit { continue; }
+            let preview = command_preview(output, limit.saturating_sub(220));
+            let first = output.lines().next().unwrap_or("");
+            let note = format!("{}\n[Command output ID: {}. {} captured bytes. Use read_command_output with this id and optional query or start_line; do not rerun just to see logs. Retained for this turn, subject to capture and cache limits.]\n{preview}",
+                crate::context::excerpt(first, 120), job.activity_id, output.len());
+            self.command_outputs.push_back((job.activity_id, output.to_owned()));
+            while self.command_outputs.len() > 8 { self.command_outputs.pop_front(); }
+            result.message["content"] = json!(note);
+        }
+    }
+
+    fn read_command_output(&self, args: &Value, capacity: u32) -> Result<String, String> {
+        let id = args["id"].as_u64().ok_or("Provide the numeric command output id.")?;
+        let (_, log) = self.command_outputs.iter().find(|(stored,_)| *stored == id)
+            .ok_or("Command output is not retained in this turn. Inspect the existing tool card; only rerun if necessary.")?;
+        let start = match args.get("start_line") {
+            None | Some(Value::Null) => 1,
+            Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+                .ok_or("start_line must be a positive integer.")?,
+        };
+        let query = match args.get("query") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().filter(|s| !s.is_empty() && s.len() <= 256).ok_or("query must contain 1-256 bytes.")?.to_lowercase()),
+        };
+        let total = log.lines().count();
+        if start > total { return Err(format!("Output has {total} captured lines; start_line exceeds it.")); }
+        let mut out = format!("[Command output {id}; {total} captured lines; from line {start}]\n");
+        let limit = command_context_limit(capacity).saturating_sub(160);
+        let mut count = 0;
+        let mut next = None;
+        for (i, line) in log.lines().enumerate().skip(start-1) {
+            if query.as_ref().is_some_and(|q| !line.to_lowercase().contains(q)) { continue; }
+            let row = format!("{}|{}\n", i+1, crate::context::excerpt(line, 768.min(limit / 2)));
+            if count >= 40 || out.len() + row.len() > limit {
+                next = Some(i+1); break;
+            }
+            out.push_str(&row);
+            count += 1;
+        }
+        if count == 0 { out.push_str("No matching captured lines.\n"); }
+        if let Some(n) = next { out.push_str(&format!("[Next line: {n}; keep the same query if searching.]")); }
+        else { out.push_str("[End of captured output; any capture truncation marker still applies.]"); }
+        Ok(out)
+    }
+
     fn key(job: &ToolJob) -> Option<String> {
         let args = job.args.as_ref().ok()?;
         let mut normalized;
@@ -827,7 +883,11 @@ impl TurnWork {
                 Self::reuse_read(root, job, config, messages)
             } else { None };
             let skip = if denied { Some(("Repeated denied action: user approval was denied earlier in this turn. Do not request the same operation again.".to_owned(), false)) }
-                else { reused.map(|s| (s, true)) };
+                else if job.name == "read_command_output" {
+                    let result = job.args.as_ref().map_err(Clone::clone).and_then(|args| self.read_command_output(args, config.context_capacity));
+                    let success = result.is_ok();
+                    Some((result.unwrap_or_else(|e| format!("Error: {e}")), success))
+                } else { reused.map(|s| (s, true)) };
             if let Some((output, success)) = skip {
                 if start < i { results.extend(execute_batch(root, &jobs[start..i], config, objective, tx, cancel)?); }
                 results.push(Self::result(job, output, success, tx));
@@ -868,6 +928,34 @@ impl TurnWork {
         }
         self.stalled = if progress { 0 } else { self.stalled.saturating_add(1) };
     }
+}
+
+fn command_context_limit(capacity: u32) -> usize {
+    (capacity as usize / 8).clamp(768, 4096)
+}
+
+// Preserve both ends of each stream independently. A verbose stdout must
+// never crowd out the actual stderr diagnostics or final test summary.
+fn command_preview(output: &str, limit: usize) -> String {
+    if output.len() <= limit { return output.to_owned(); }
+    fn ends(text: &str, limit: usize) -> String {
+        if text.len() <= limit { return text.to_owned(); }
+        let half = limit.saturating_sub(48) / 2;
+        let mut head = half.min(text.len());
+        while !text.is_char_boundary(head) { head -= 1; }
+        let mut tail = text.len().saturating_sub(half);
+        while !text.is_char_boundary(tail) { tail += 1; }
+        format!("{}\n[{} bytes omitted from preview]\n{}", &text[..head], tail-head, &text[tail..])
+    }
+    if let Some((header, rest)) = output.split_once("\nstdout:\n") {
+        if let Some((stdout, stderr)) = rest.split_once("\nstderr:\n") {
+            let header = crate::context::excerpt(header, (limit / 4).min(512));
+            let remaining = limit.saturating_sub(header.len()+20);
+            let stderr_budget = stderr.len().min(remaining / 2).max(remaining / 4);
+            return format!("{header}\nstdout:\n{}\nstderr:\n{}", ends(stdout, remaining.saturating_sub(stderr_budget)), ends(stderr, stderr_budget));
+        }
+    }
+    ends(output, limit)
 }
 
 fn patch_needs_refresh(output: &str) -> bool {
@@ -1062,7 +1150,8 @@ fn execute_job(
         Err(error) => { status(tx, format!("{name}: {error}")); (format!("Error: {error}"), false) }
     };
     if let Some(note) = correction { result.push_str("\n"); result.push_str(&note); }
-    let _ = tx.send(Event::ToolFinished { id: job.activity_id, detail: result.clone(), success });
+    let display = if name == "run_command" { command_preview(&result, 32_768) } else { result.clone() };
+    let _ = tx.send(Event::ToolFinished { id: job.activity_id, detail: display, success });
     JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":result}), success, image }
 }
 
@@ -1836,9 +1925,10 @@ pub(crate) fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncS
         };
         while let Ok(n) = pipe.read(&mut buf) {
             if n == 0 { break; }
-            let keep = n.min(OUTPUT_LIMIT.saturating_sub(result.len()));
+            let live = n.min(OUTPUT_LIMIT.saturating_sub(result.len()));
+            let keep = n.min(CAPTURE_LIMIT.saturating_sub(result.len()));
             result.extend_from_slice(&buf[..keep]);
-            pending.extend_from_slice(&buf[..keep]);
+            pending.extend_from_slice(&buf[..live]);
             // Preserve incomplete UTF-8 sequences across pipe reads.
             let emit = match std::str::from_utf8(&pending) {
                 Ok(_) => pending.len(),
@@ -1864,8 +1954,8 @@ pub(crate) fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncS
         if !pending.is_empty() { publish(String::from_utf8_lossy(&pending).into_owned()); }
         let mut output = String::from_utf8_lossy(&result).into_owned();
         if truncated {
-            output.push_str("\n[Output truncated]");
-            publish("\n[Output truncated]\n".into());
+            output.push_str("\n[Output truncated at 512 KiB per stream]");
+            publish("\n[Capture truncated at 512 KiB per stream]\n".into());
         }
         let _ = tx.send(output);
     });
@@ -2015,6 +2105,24 @@ mod tests {
         assert!(!partial.contains("600|"));
         assert!(partial.contains("Next uncovered line:"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verbose_command_output_is_bounded_and_searchable_without_execution() {
+        let mut work = TurnWork::default();
+        let job = ToolJob { id:"call".into(),name:"run_command".into(),args:Ok(json!({"program":"7z","args":["l","game.iso"]})),activity_id:7 };
+        let output = format!("Exit: exit code: 0\nIsolation: test\nstdout:\n{}SYSTEM.CNF\n{}\nstderr:\nfinal diagnostic",
+            "CRS/ASSET.XB\n".repeat(5000), "CRS/MODEL.XB\n".repeat(2000));
+        let result = JobResult { message:json!({"content":output}),success:true,image:None };
+        let mut results = [result];
+        work.retain_command_outputs(std::slice::from_ref(&job),&mut results,32768);
+        let preview = results[0].message["content"].as_str().unwrap();
+        assert!(preview.len() <= 4096 && preview.contains("Command output ID: 7") && preview.contains("final diagnostic"));
+        let found = work.read_command_output(&json!({"id":7,"query":"system.cnf"}),32768).unwrap();
+        assert!(found.contains("SYSTEM.CNF") && !found.contains("ASSET.XB"));
+        let page = work.read_command_output(&json!({"id":7,"start_line":4}),4096).unwrap();
+        assert!(page.contains("Next line:") && page.len() <= 768);
+        assert!(work.read_command_output(&json!({"id":999}),4096).is_err());
     }
 
     #[test]
