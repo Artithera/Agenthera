@@ -640,6 +640,9 @@ impl Team<'_> {
                         status(self.tx, format!("{} investigating with {name}", speaker.role.name));
                         let job = super::ToolJob { id: call_id.clone(), name: name.into(), args,
                             activity_id: super::NEXT_TOOL.fetch_add(1, Ordering::Relaxed) };
+                        let _ = self.tx.send(Event::AdvisorToolLinked {
+                            advisor_id: id, id: job.activity_id, name: job.name.clone(),
+                        });
                         let result = super::execute_job(self.root, &job, self.config, "Read-only advisor investigation", self.tx, self.cancel, &std::sync::Mutex::new(()));
                         excerpt(result.message["content"].as_str().unwrap_or(""), (self.capacity as usize / 5).clamp(768, 4096))
                     }

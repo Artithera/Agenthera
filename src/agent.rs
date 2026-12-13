@@ -114,6 +114,7 @@ pub enum Event {
     RoundTools,
     ToolDraft { id: u64, name: String, arguments: String, at: Instant },
     ToolStarted { id: u64, title: String, detail: String },
+    AdvisorToolLinked { advisor_id: u64, id: u64, name: String },
     ToolOutput { id: u64, text: String, at: Instant },
     ToolFinished { id: u64, detail: String, success: bool },
     Screenshot { id: u64, artifact: screenshot::ScreenshotArtifact },

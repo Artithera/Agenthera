@@ -112,6 +112,8 @@ struct SubagentCard {
     reasoning: String,
     response: String,
     result: Option<SubagentResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<Message>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct SubagentResult {
@@ -210,7 +212,7 @@ impl Session {
     fn recover(&mut self) -> bool {
         let interrupted = self.run.running || self.messages.iter().any(|m|
             m.tool.as_ref().is_some_and(|t| t.output.is_none() || t.reviewers.iter().any(|r| r.subagent.as_ref().is_some_and(|a| a.result.is_none()))) ||
-            m.subagent.as_ref().is_some_and(|a| a.result.is_none()));
+            m.subagent.as_ref().is_some_and(|a| a.result.is_none() || a.tools.iter().any(|m| m.tool.as_ref().is_some_and(|t| t.output.is_none()))));
         if interrupted {
             if let Some(index) = self.run.partial_answer.take() {
                 if let Some(message) = self.messages.get_mut(index) {
@@ -256,7 +258,30 @@ impl Session {
         }
     }
 
+    fn link_advisor_tool(&mut self, advisor_id: u64, id: u64, name: String) {
+        let Some(message) = self.active_subagent(advisor_id) else { return };
+        let Some(advisor) = message.subagent.as_mut().filter(|a| a.advisor) else { return };
+        if advisor.tools.iter().any(|m| m.tool.as_ref().is_some_and(|t| t.id == id)) { return; }
+        advisor.tools.push(Message {
+            role: "tool".into(), text: String::new(), subagent: None, expanded: false, meter: StreamMeter::default(),
+            tool: Some(ToolCard { id, title: name.clone(), name, draft: false, live_output: String::new(),
+                output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(),
+                arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
+        });
+    }
+
+    fn active_advisor_tool(&mut self, id: u64) -> Option<&mut Message> {
+        self.messages.iter_mut().rev().filter_map(|m| m.subagent.as_mut())
+            .filter(|a| a.advisor && a.result.is_none()).flat_map(|a| a.tools.iter_mut().rev())
+            .find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none()))
+    }
+
     fn start_tool(&mut self, id: u64, title: String, detail: String) {
+        if let Some(message) = self.active_advisor_tool(id) {
+            message.tool.as_mut().unwrap().title = title;
+            message.text = detail;
+            return;
+        }
         for message in &mut self.messages {
             if message.role == "tool" && !message.tool.as_ref().is_some_and(|t| t.output.is_none() || t.screenshot_artifact.is_some()) {
                 message.collapse_activity();
@@ -287,8 +312,16 @@ impl Session {
     }
 
     fn active_tool(&mut self, id: u64) -> Option<&mut ToolCard> {
-        self.messages.iter_mut().rev().filter_map(|m| m.tool.as_mut())
-            .find(|t| t.id == id && t.output.is_none())
+        for message in self.messages.iter_mut().rev() {
+            if let Some(tool) = &mut message.tool {
+                if tool.id == id && tool.output.is_none() { return Some(tool); }
+            }
+            if let Some(advisor) = message.subagent.as_mut().filter(|a| a.advisor && a.result.is_none()) {
+                if let Some(tool) = advisor.tools.iter_mut().rev().filter_map(|m| m.tool.as_mut())
+                    .find(|t| t.id == id && t.output.is_none()) { return Some(tool); }
+            }
+        }
+        None
     }
 
     fn attach_screenshot(&mut self, id: u64, artifact: crate::screenshot::ScreenshotArtifact) -> bool {
@@ -308,7 +341,7 @@ impl Session {
     fn attach_subagent(&mut self, id: u64, title: String, detail: String, advisor: bool, parent_tool: Option<u64>) {
         let review = Message {
             role: "subagent".into(), text: detail, tool: None, expanded: true, meter: StreamMeter::default(),
-            subagent: Some(SubagentCard { id, title, advisor, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None }),
+            subagent: Some(SubagentCard { id, title, advisor, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None, tools: Vec::new() }),
         };
         if let Some(parent) = parent_tool {
             if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == parent && t.output.is_none())) {
@@ -351,6 +384,11 @@ impl Session {
     fn interrupt_pending_activities(&mut self) {
         fn interrupt_review(message: &mut Message) {
             if let Some(agent) = &mut message.subagent {
+                for child in &mut agent.tools {
+                    if let Some(tool) = &mut child.tool {
+                        if tool.output.is_none() { tool.output = Some("Task ended before this tool reported a result.".into()); tool.success = false; }
+                    }
+                }
                 if agent.result.is_none() {
                     agent.result = Some(SubagentResult {
                         detail: "Task ended before the subagent reported a result.".into(),
@@ -929,6 +967,9 @@ impl Agenthera {
                     }
                     self.sessions[self.selected].tool_draft(id, &name, &arguments, at);
                     if !self.cancel.load(Ordering::Relaxed) { self.status = "Generating tool arguments".into(); }
+                }
+                Event::AdvisorToolLinked { advisor_id, id, name } => {
+                    self.sessions[self.selected].link_advisor_tool(advisor_id, id, name);
                 }
                 Event::ToolStarted { id, title, detail } => {
                     self.sessions[self.selected].start_tool(id, title, detail);
@@ -2228,7 +2269,10 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
         };
         let phase = message.text.lines().next().unwrap_or("");
         let phase_width = message_bubble_width(ui, &format!("{phase} · 00.0s · 000 tokens"), maximum);
-        message_bubble_width(ui, detail, maximum).max(phase_width).max(200.0).min(maximum)
+        let tool_width = agent.tools.iter().filter_map(|m| m.tool.as_ref())
+            .map(|t| message_bubble_width(ui, &format!("{} · Completed", t.title), maximum) + 48.0)
+            .fold(0.0_f32, f32::max);
+        message_bubble_width(ui, detail, maximum).max(phase_width).max(tool_width).max(200.0).min(maximum)
     });
     // Code and tables need the available chat width, rather than the width
     // of individual Markdown source lines. This also applies during streaming.
@@ -2265,6 +2309,9 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
                         }
                     };
                     if !phase.is_empty() { muted(ui, format!("{phase} · {summary}")); }
+                    for tool in &agent.tools {
+                        advisor_tool_card(ui, tool);
+                    }
                     if agent.result.is_none() && !agent.reasoning.is_empty() {
                         muted(ui, "Reasoning");
                         egui::ScrollArea::vertical().id_salt(("advisor_reasoning", agent.id))
@@ -2297,6 +2344,40 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
                 }
             });
         });
+    });
+}
+
+// Advisor investigations remain visually subordinate to their owner's reply.
+// The compact header stays visible during execution; full evidence is optional.
+fn advisor_tool_card(ui: &mut egui::Ui, message: &Message) {
+    let Some(tool) = &message.tool else { return };
+    let (status, color) = match &tool.output {
+        None => ("Running", PURPLE),
+        Some(_) if tool.success => ("Completed", MUTED),
+        Some(_) => ("Failed", RED),
+    };
+    ui.push_id(("advisor_tool", tool.id), |ui| {
+        Frame::default().fill(TEXT_BLOCK).stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(5).inner_margin(6).show(ui, |ui| {
+                ui.set_width((ui.available_width() - 8.0).max(1.0));
+                egui::CollapsingHeader::new(RichText::new(format!("{} · {status}", tool.title)).size(12.0).color(color))
+                    .id_salt("details").default_open(false).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("evidence").max_height(150.0)
+                            .auto_shrink([false, true]).stick_to_bottom(tool.output.is_none()).show(ui, |ui| {
+                                if !message.text.is_empty() {
+                                    muted(ui, "Arguments");
+                                    ui.add(egui::Label::new(RichText::new(&message.text).monospace().size(11.0)).wrap());
+                                }
+                                if let Some(output) = tool.output.as_deref().or_else(|| (!tool.live_output.is_empty()).then_some(tool.live_output.as_str())) {
+                                    ui.horizontal(|ui| {
+                                        muted(ui, if tool.output.is_some() { "Result" } else { "Live output" });
+                                        if ui.small_button("Copy").clicked() { ui.ctx().copy_text(output.to_owned()); }
+                                    });
+                                    ui.add(egui::Label::new(RichText::new(output).monospace().size(11.0)).wrap());
+                                }
+                            });
+                    });
+            });
     });
 }
 
@@ -2923,6 +3004,36 @@ mod activity_tests {
                 assert!(shape.galley.rect.width() > 160.0);
             }
         }
+    }
+
+    #[test]
+    fn advisor_tools_are_nested_and_survive_history_and_cancellation() {
+        let mut chat = session();
+        chat.start_subagent(1, "Strategist".into(), "Opening proposal".into(), true);
+        chat.link_advisor_tool(1, 20, "read_file".into());
+        chat.start_tool(20, "Read src/lib.rs".into(), "src/lib.rs".into());
+        chat.active_tool(20).unwrap().live_output = "fn example() {}".into();
+        chat.active_tool(20).unwrap().output = Some("fn example() {}".into());
+        chat.messages[0].subagent.as_mut().unwrap().tools[0].tool.as_mut().unwrap().success = true;
+        chat.link_advisor_tool(1, 21, "search_files".into());
+        chat.start_tool(21, "Search src".into(), "example".into());
+        assert_eq!(chat.messages.len(), 1);
+        chat.interrupt_pending_activities();
+        let saved: Session = serde_json::from_value(serde_json::to_value(&chat).unwrap()).unwrap();
+        let tools = &saved.messages[0].subagent.as_ref().unwrap().tools;
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].tool.as_ref().unwrap().output.as_deref(), Some("fn example() {}"));
+        assert!(tools[1].tool.as_ref().unwrap().output.as_deref().unwrap().contains("Task ended"));
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            reply_bubble(ui, &mut CommonMarkCache::default(), &saved.messages[0], 600.0, 32.0);
+        });
+        output.textures_delta.clear();
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.iter().any(|s| s.contains("Read src/lib.rs") && s.contains("Completed")));
+        assert!(labels.iter().any(|s| s.contains("Search src") && s.contains("Failed")));
     }
 
     #[test]

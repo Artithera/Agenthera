@@ -291,7 +291,14 @@ fn strategist_can_research_before_reporting_without_mutation_tools() {
     let (socket, lead) = request(&server);
     assert!(lead["messages"].to_string().contains("The verified_example function is already present"));
     reply(socket,json!({"content":"Done"}));
-    assert!(matches!(rx.iter().last(),Some(Event::Done(Ok(_)))));
+    let events: Vec<_> = rx.iter().collect();
+    let (advisor_id, tool_id) = events.iter().find_map(|e| match e {
+        Event::AdvisorToolLinked { advisor_id, id, name } if name == "read_file" => Some((*advisor_id,*id)),
+        _ => None,
+    }).expect("research tool must have an advisor owner");
+    assert!(events.iter().any(|e| matches!(e, Event::SubagentStarted {id,title,..} if *id == advisor_id && title == "Strategist")));
+    assert!(events.iter().any(|e| matches!(e, Event::ToolFinished {id,success:true,..} if *id == tool_id)));
+    assert!(matches!(events.last(),Some(Event::Done(Ok(_)))));
     fs::remove_dir_all(dir).unwrap();
 }
 
