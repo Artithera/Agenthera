@@ -232,7 +232,7 @@ impl HostPlan {
             let msys = PathBuf::from(format!(r"{}\msys64", drive.to_string_lossy()));
             if matches!(name, "bash" | "sh") {
                 candidates.push(msys.join("usr/bin/bash.exe"));
-            } else if matches!(name, "objdump" | "readelf" | "llvm-objdump" | "llvm-readelf" | "nm" | "strings" | "ar" | "ld" | "gcc" | "g++" | "clang" | "cmake" | "ninja" | "make" | "file" | "xxd" | "hexdump" | "pacman" | "wget" | "curl" | "tar") {
+            } else if matches!(name, "objdump" | "readelf" | "llvm-objdump" | "llvm-readelf" | "nm" | "strings" | "ar" | "ld" | "gcc" | "g++" | "clang" | "cmake" | "ninja" | "make" | "file" | "xxd" | "hexdump" | "pacman" | "wget") {
                 for dir in ["ucrt64/bin", "mingw64/bin", "clang64/bin", "usr/bin"] {
                     candidates.push(msys.join(dir).join(format!("{name}.exe")));
                 }

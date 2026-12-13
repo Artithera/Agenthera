@@ -13,9 +13,11 @@ fn repository(s: &str) -> bool { s.split('/').count()==2 && s.split('/').all(com
 fn alias(s: &str) -> Option<String> {
     let s=s.to_ascii_lowercase();
     let s=s.trim_end_matches(".exe");
-    if !component(s) || s.contains('.') || s.starts_with('-') ||
-        matches!(s,"con"|"prn"|"aux"|"nul"|"conin$"|"conout$") ||
-        ["com","lpt"].iter().any(|p|s.strip_prefix(p).is_some_and(|n|matches!(n,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"))) {return None;}
+    let stem=s.split('.').next().unwrap_or("");
+    if s.is_empty() || s.len()>160 || s.starts_with(['-','.']) || s.ends_with('.') || s.contains("..") ||
+        !s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'+')) ||
+        matches!(stem,"con"|"prn"|"aux"|"nul"|"conin$"|"conout$") ||
+        ["com","lpt"].iter().any(|p|stem.strip_prefix(p).is_some_and(|n|matches!(n,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"))) {return None;}
     Some(s.to_owned())
 }
 
@@ -150,6 +152,26 @@ mod native {
         agent::write_atomic(&record,relative.as_bytes())?;
         Ok(format!("Registered for future native commands: {}",agent::display_path(&dir)))
     }
+    #[cfg(test)]
+    #[test]
+    fn registered_paths_remain_inside_cache_and_resolve_binaries(){
+        let folder=std::env::temp_dir().join(format!("agenthera-path-registry-{}",crate::history::new_id()));
+        fs::create_dir_all(folder.join("tools/compiler/bin")).unwrap();
+        let root=folder.join("tools").canonicalize().unwrap();
+        let bin=root.join("compiler/bin");
+        fs::write(bin.join("clang++.exe"),b"fixture").unwrap();
+        assert_eq!(validated_dir(&root,"compiler/bin"),Some(bin.clone()));
+        assert!(validated_dir(&root,"../outside").is_none());
+        assert!(validated_dir(&root,r"C:\Windows").is_none());
+        assert!(validated_dir(&root,"missing").is_none());
+        fs::create_dir(root.join(".paths")).unwrap();
+        fs::write(root.join(".paths/approved"),b"compiler/bin").unwrap();
+        fs::write(root.join(".paths/invalid"),b"../").unwrap();
+        assert_eq!(registered_dirs(&root),vec![bin.clone()]);
+        assert_eq!(executable_path(&bin,"clang++.exe"),Some(bin.join("clang++.exe")));
+        assert!(validated_dir(&root,".paths").is_none());
+        fs::remove_dir_all(folder).unwrap();
+    }
     fn check(cancel:&AtomicBool)->Result<(),String>{
         if cancel.load(Ordering::Relaxed){Err("Dependency operation cancelled.".into())}else{Ok(())}
     }
@@ -223,5 +245,8 @@ mod tests{
         assert!(alias("../tool").is_none());
         assert!(alias("CON.exe").is_none());
         assert!(alias("lpt1").is_none());
+        assert_eq!(alias("clang++.exe").as_deref(),Some("clang++"));
+        assert_eq!(alias("ld.lld").as_deref(),Some("ld.lld"));
+        assert!(alias("con.txt").is_none());
     }
 }
