@@ -6,7 +6,7 @@ use egui::{pos2, vec2, Rect, Ui, UiBuilder};
 
 const PAGES: [(&str, &str, &str); 8] = [
     ("Models", "Choose a provider and manage your model library.", "gguf vision projector server endpoint api key llama executable scan"),
-    ("Inference", "Tune hardware, context and sampling.", "temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens moe mixture experts ornith mtp vram fit microbatch kv"),
+    ("Inference", "Tune hardware, context and sampling.", "auto automatic temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens moe mixture experts ornith mtp vram fit microbatch kv"),
     ("Agent", "Set team mode, tool limits and permissions.", "team practicality strategist critic system prompts instructions approval auto review command isolation sandbox trust timeout parallel rounds batch screenshot preview revoke"),
     ("Workspace", "Choose a project folder and manage persistent memory.", "directory files refresh objectives"),
     ("Runtime logs", "Inspect output from the local model server.", "diagnostics errors console filter"),
@@ -649,6 +649,48 @@ impl Agenthera {
                 }
             }
             1 => {
+                group(ui, "Inference mode", |ui| {
+                    ui.add_enabled(!busy && !active, egui::Checkbox::new(
+                        &mut self.runtime_settings.auto_inference, "Auto · Choose inference settings for me"));
+                    if self.config.managed {
+                        muted(ui, "Auto checks the model and available memory at each load. It chooses context, placement, acceleration and sampling. Turn Auto off to restore your manual values.");
+                        if active {
+                            if ui.add_enabled(!busy && !self.runtime.stopping(), egui::Button::new("Unload to change mode")).clicked() {
+                                self.runtime.unload();
+                            }
+                        } else if self.runtime_settings.auto_inference {
+                            if self.runtime_settings.model_path.is_empty() {
+                                muted(ui, "Select a GGUF in Models to get started.");
+                            } else if ui.add_enabled(!busy, egui::Button::new("Load with Auto").fill(BUTTON)).clicked() {
+                                self.runtime.load(self.runtime_settings.clone());
+                            }
+                        }
+                    } else {
+                        muted(ui, "Auto chooses sampling and output length using your configured context. The external server controls hardware and acceleration.");
+                    }
+                });
+                if self.runtime_settings.auto_inference {
+                    if !self.config.managed {
+                        group(ui, "Automatic sampling", |ui| {
+                            ui.label(runtime::Automatic::external(self.config.context_capacity).summary(false));
+                        });
+                    } else if let Some(c) = &self.runtime.connection {
+                        if let Some(auto) = &c.automatic {
+                            group(ui, "Active settings", |ui| {
+                                ui.label(&auto.hardware);
+                                ui.label(if c.mtp { "MTP enabled · up to 3 draft tokens" } else { "Standard decoding" });
+                                ui.separator();
+                                ui.label(auto.summary(true));
+                            });
+                        }
+                    } else {
+                        group(ui, "Automatic settings", |ui| {
+                            ui.label(&self.runtime.status);
+                            muted(ui, "Resolved settings appear here after loading. Auto uses sampling hints from the GGUF when available and falls back to coding defaults.");
+                        });
+                    }
+                    return;
+                }
                 if self.config.managed {
                     if active {
                         muted(ui, "Unload the local model in Models before changing hardware or context.");
@@ -1060,6 +1102,7 @@ mod tests {
         assert!(page_matches(1, "gpu cache"));
         assert!(page_matches(1, "moe"));
         assert!(page_matches(1, "ornith"));
+        assert!(page_matches(1, "auto"));
         assert!(page_matches(2, "auto review"));
         assert!(page_matches(7, "font size"));
         assert!(!page_matches(0, "font size"));

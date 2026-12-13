@@ -657,37 +657,47 @@ impl Agenthera {
         self.semantic.open(Path::new(&self.config.workspace));
     }
 
-    fn start(&mut self) {
-        if self.busy() || self.rename.is_some() || self.delete.is_some() || self.draft.trim().is_empty() { return; }
+    fn inference_config(&self) -> Config {
         let mut config = self.config.clone();
         if config.managed {
-            let Some(connection) = &self.runtime.connection else {
-                if self.runtime_settings.model_path.trim().is_empty() {
-                    self.settings = true;
-                    self.settings_tab = 0;
-                    self.settings_notice = "Select a GGUF model first.".into();
-                    return;
-                }
-                if self.inference_gate.load(Ordering::Acquire) {
-                    self.status = "Semantic Engine is using the model; retry when idle.".into();
-                    return;
-                }
-                self.pending_send = Some(if self.runtime.stopping() {
-                    PendingSend::WaitingForUnload
-                } else {
-                    if !self.runtime.active() { self.runtime.load(self.runtime_settings.clone()); }
-                    PendingSend::Loading
-                });
-                self.failed = false;
-                self.status = "Loading selected model…".into();
-                return;
-            };
-            config.endpoint = connection.endpoint.clone();
-            config.model = connection.model.clone();
-            config.api_key = Some(connection.key.clone());
-            config.context_capacity = connection.context;
-            config.vision = connection.vision;
+            if let Some(connection) = &self.runtime.connection {
+                config.endpoint = connection.endpoint.clone();
+                config.model = connection.model.clone();
+                config.api_key = Some(connection.key.clone());
+                config.context_capacity = connection.context;
+                config.vision = connection.vision;
+                if let Some(auto) = &connection.automatic { auto.apply(&mut config); }
+            }
+        } else if self.runtime_settings.auto_inference {
+            runtime::Automatic::external(config.context_capacity).apply(&mut config);
         }
+        config
+    }
+
+    fn start(&mut self) {
+        if self.busy() || self.rename.is_some() || self.delete.is_some() || self.draft.trim().is_empty() { return; }
+        if self.config.managed && self.runtime.connection.is_none() {
+            if self.runtime_settings.model_path.trim().is_empty() {
+                self.settings = true;
+                self.settings_tab = 0;
+                self.settings_notice = "Select a GGUF model first.".into();
+                return;
+            }
+            if self.inference_gate.load(Ordering::Acquire) {
+                self.status = "Semantic Engine is using the model; retry when idle.".into();
+                return;
+            }
+            self.pending_send = Some(if self.runtime.stopping() {
+                PendingSend::WaitingForUnload
+            } else {
+                if !self.runtime.active() { self.runtime.load(self.runtime_settings.clone()); }
+                PendingSend::Loading
+            });
+            self.failed = false;
+            self.status = "Loading selected model…".into();
+            return;
+        }
+        let config = self.inference_config();
         if self.inference_gate.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             self.status = "Semantic Engine is using the model; stop its task or retry when idle.".into();
             return;
@@ -1200,10 +1210,13 @@ impl Agenthera {
             .inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let compact = ui.available_width() < 545.0;
-            let capacity = if self.context_capacity > 0 { self.context_capacity }
+            let capacity = if let Some(c) = self.runtime.connection.as_ref().filter(|_| self.config.managed) { u64::from(c.context) }
+                else if self.context_capacity > 0 { self.context_capacity }
                 else if self.config.managed { self.runtime_settings.context as u64 }
                 else { self.config.context_capacity as u64 };
-            let count = format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity);
+            let count = if self.config.managed && self.runtime_settings.auto_inference && self.runtime.connection.is_none() {
+                "Auto context".into()
+            } else { format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity) };
             let hint = format!("Latest inference request: {} of {} context tokens; {} compactions this turn. Not cumulative task usage.", self.context_used, capacity, self.compactions);
             let context_label = |ui: &mut egui::Ui| {
                 ui.label(RichText::new(&count).color(Color32::WHITE).size(12.0)).on_hover_text(&hint);
@@ -2596,13 +2609,10 @@ impl eframe::App for Agenthera {
         self.runtime.poll();
         self.poll_pending_send();
         self.files.poll();
-        let mut connection = self.config.clone();
-        let ready = if connection.managed {
-            if let Some(c) = &self.runtime.connection {
-                connection.endpoint = c.endpoint.clone(); connection.model = c.model.clone(); connection.api_key = Some(c.key.clone()); connection.context_capacity = c.context; true
-            } else { false }
-        } else { !connection.endpoint.is_empty() && !connection.model.is_empty() };
-        self.semantic.poll(ready.then_some(connection));
+        let ready = if self.config.managed { self.runtime.connection.is_some() }
+            else { !self.config.endpoint.is_empty() && !self.config.model.is_empty() };
+        let connection = ready.then(|| self.inference_config());
+        self.semantic.poll(connection);
         let interval = if self.busy() || self.semantic.active() { 33 } else if self.runtime.active() && self.runtime.connection.is_none() { 100 } else { 250 };
         ctx.request_repaint_after(Duration::from_millis(interval));
     }

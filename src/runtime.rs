@@ -2,6 +2,8 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
 
 use crate::agent::Config;
+mod automatic;
+pub(crate) use automatic::Automatic;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, net::TcpListener, path::{Path, PathBuf},
@@ -50,6 +52,7 @@ pub enum ExpertPlacement { Default, FirstLayers, AllCpu }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub auto_inference: bool,
     pub executable: String,
     pub model_dir: String,
     pub model_path: String,
@@ -117,6 +120,7 @@ pub fn ensure_directories() -> Result<(), String> {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            auto_inference: false,
             executable: default_executable(),
             model_dir: "models".into(), model_path: String::new(), projector_path: String::new(),
             auto_projector: true, projector_cpu: false, mtp: true, mtp_draft: 3,
@@ -226,6 +230,10 @@ pub(crate) struct GgufInfo {
     pub experts: u64,
     pub active_experts: u64,
     pub blocks: u64,
+    pub context_length: u64,
+    embedding_length: u64,
+    projection_dim: u64,
+    sampling: automatic::SamplingHints,
 }
 
 // Read metadata only, never map or allocate model weights. Bound header sizes,
@@ -277,7 +285,20 @@ fn read_gguf_info(path: &Path, identify_only: bool) -> Result<GgufInfo, String> 
                     if elem == 8 { for _ in 0..len { string(&mut reader,limit,false)?; } }
                     else { skip(&mut reader, len * width(elem).ok_or_else(|| std::io::Error::other("Unsupported GGUF array type"))?,limit)?; }
                 }
-                4|10 if matches!(key.rsplit('.').next(), Some("nextn_predict_layers" | "expert_count" | "expert_used_count" | "block_count")) => {
+                4|5 if key == "general.sampling.top_k" => {
+                    info.sampling.top_k = Some(u32le(&mut reader)?);
+                }
+                6 if key.starts_with("general.sampling.") => {
+                    let value = f32::from_bits(u32le(&mut reader)?);
+                    match key.as_str() {
+                        "general.sampling.temp" => info.sampling.temperature = Some(value),
+                        "general.sampling.top_p" => info.sampling.top_p = Some(value),
+                        "general.sampling.min_p" => info.sampling.min_p = Some(value),
+                        "general.sampling.penalty_repeat" => info.sampling.repeat_penalty = Some(value),
+                        _ => {}
+                    }
+                }
+                4|10 if matches!(key.rsplit('.').next(), Some("nextn_predict_layers" | "expert_count" | "expert_used_count" | "block_count" | "context_length" | "embedding_length" | "projection_dim")) => {
                     let n = if ty == 4 { u32le(&mut reader)? as u64 } else { u64le(&mut reader)? };
                     counts.push((key,n));
                 }
@@ -294,6 +315,9 @@ fn read_gguf_info(path: &Path, identify_only: bool) -> Result<GgufInfo, String> 
                 "expert_count" => info.experts = value,
                 "expert_used_count" => info.active_experts = value,
                 "block_count" => info.blocks = value,
+                "context_length" => info.context_length = value,
+                "embedding_length" => info.embedding_length = value,
+                "vision.projection_dim" => info.projection_dim = value,
                 _ => {}
             }
         }
@@ -318,6 +342,7 @@ fn discover_projector(model: &Path, info: &GgufInfo) -> Result<Option<PathBuf>, 
         if !proj.projector { continue; }
         // Reject known mismatches; actual tensor compatibility is checked by llama-server.
         if info.architecture.starts_with("qwen35") && !proj.projector_type.starts_with("qwen3") { continue; }
+        if proj.projection_dim != 0 && info.embedding_length != 0 && proj.projection_dim != info.embedding_length { continue; }
         candidates.push(path);
     }
     match candidates.len() {
@@ -371,7 +396,10 @@ pub fn models(dir: &str) -> Result<Vec<String>, String> {
 }
 
 #[derive(Clone)]
-pub struct Connection { pub endpoint: String, pub model: String, pub key: String, pub context: u32, pub vision: bool, pub mtp: bool }
+pub struct Connection {
+    pub endpoint: String, pub model: String, pub key: String, pub context: u32, pub vision: bool, pub mtp: bool,
+    pub(crate) automatic: Option<Automatic>,
+}
 enum Event { Ready(Connection), Finished(Result<(), String>) }
 
 pub struct Runtime {
@@ -547,7 +575,23 @@ fn configure_cache(cmd: &mut Command, settings: &Settings) {
     }
 }
 
-fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Event>, logs: mpsc::SyncSender<String>) -> Result<(), String> {
+fn server_command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    // Device discovery and model loading must use the same runtime environment.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("LLAMA_ARG_") { cmd.env_remove(name); }
+    }
+    if let Some(parent) = exe.parent() { cmd.current_dir(parent); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Event>, logs: mpsc::SyncSender<String>) -> Result<(), String> {
     let model_path = resolve(&settings.model_path);
     let model = fs::canonicalize(&model_path).map_err(|e| format!("GGUF model {}: {e}", model_path.display()))?;
     if !model.is_file() || !model.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
@@ -566,13 +610,26 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
     if info.projector { return Err("Select the language model GGUF, not its vision projector.".into()); }
     let projector = if !settings.projector_path.trim().is_empty() {
         let path = resolve(&settings.projector_path).canonicalize().map_err(|e| format!("Vision projector: {e}"))?;
-        if !gguf_info(&path)?.projector { return Err("Selected vision file is not a projector GGUF.".into()); }
+        let proj = gguf_info(&path)?;
+        if !proj.projector { return Err("Selected vision file is not a projector GGUF.".into()); }
+        if proj.projection_dim != 0 && info.embedding_length != 0 && proj.projection_dim != info.embedding_length {
+            return Err(format!("Vision projector outputs {} dimensions, but the model needs {}. Clear the manual projector or select a matching file.", proj.projection_dim, info.embedding_length));
+        }
         Some(path)
     } else if settings.auto_projector { discover_projector(&model, &info)? } else { None };
     let vision = projector.is_some();
-    let mut cmd = Command::new(&exe);
+    let automatic = if settings.auto_inference {
+        let free = automatic::device_memory(&exe, stop);
+        if stopped(stop) { return Ok(()); }
+        let bytes = model.metadata().map_err(|e| e.to_string())?.len();
+        Some(Automatic::local(&mut settings, &info, bytes, free, vision)?)
+    } else { None };
+    let mut cmd = server_command(&exe);
     let mtp = inference_options(&mut cmd, &settings, &info, projector.as_deref());
     configure_placement(&mut cmd, &settings, &info);
+    if let Some(auto) = &automatic {
+        let _ = logs.try_send(format!("Auto inference: {} | {} | MTP {mtp}", auto.hardware, auto.summary(true)));
+    }
     if info.experts > 0 {
         let _ = logs.try_send(format!("MoE: {} experts, {} active per token, {} blocks", info.experts, info.active_experts, info.blocks));
     }
@@ -587,18 +644,8 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
             "--batch-size", &settings.batch.to_string(),
             "--parallel", "1", "--jinja", "--alias", "agenthera-local"])
         .env("LLAMA_API_KEY", &key)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        .stderr(Stdio::piped());
     configure_cache(&mut cmd, &settings);
-    // Do not inherit llama.cpp overrides from the environment.
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("LLAMA_ARG_") { cmd.env_remove(name); }
-    }
-    if exe.is_absolute() { if let Some(parent) = exe.parent() { cmd.current_dir(parent); } }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
     drop(socket);
     if stopped(stop) { return Ok(()); }
     let mut process = Process(cmd.spawn().map_err(|e| format!("Cannot start llama-server: {e}"))?);
@@ -623,7 +670,7 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
                         let body: serde_json::Value = serde_json::from_reader(response.into_reader().take(1024 * 1024))
                             .map_err(|e| format!("Model list: {e}"))?;
                         if body["data"][0]["id"].as_str() == Some("agenthera-local") {
-                            events.send(Event::Ready(Connection { endpoint: format!("{base}/v1"), model: "agenthera-local".into(), key: key.clone(), context: settings.context, vision, mtp }))
+                            events.send(Event::Ready(Connection { endpoint: format!("{base}/v1"), model: "agenthera-local".into(), key: key.clone(), context: settings.context, vision, mtp, automatic: automatic.clone() }))
                                 .map_err(|_| "UI disconnected")?;
                             ready = true;
                         }
@@ -722,23 +769,32 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fn put_string(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
         let model = root.join("model.gguf");
-        let mut b = b"GGUF".to_vec(); b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend(2u64.to_le_bytes());
+        let mut b = b"GGUF".to_vec(); b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend(6u64.to_le_bytes());
         put_string(&mut b,"general.architecture"); b.extend(8u32.to_le_bytes()); put_string(&mut b,"qwen35");
+        put_string(&mut b,"qwen35.embedding_length"); b.extend(4u32.to_le_bytes()); b.extend(4096u32.to_le_bytes());
+        put_string(&mut b,"qwen35.context_length"); b.extend(4u32.to_le_bytes()); b.extend(16384u32.to_le_bytes());
+        put_string(&mut b,"general.sampling.temp"); b.extend(6u32.to_le_bytes()); b.extend(0.55f32.to_le_bytes());
+        put_string(&mut b,"general.sampling.top_k"); b.extend(4u32.to_le_bytes()); b.extend(20u32.to_le_bytes());
         put_string(&mut b,"qwen35.nextn_predict_layers"); b.extend(4u32.to_le_bytes()); b.extend(1u32.to_le_bytes());
         fs::write(&model,b).unwrap();
         let info = gguf_info(&model).unwrap();
         assert_eq!(info.nextn,1);
+        assert_eq!((info.embedding_length,info.context_length),(4096,16384));
+        assert_eq!((info.sampling.temperature,info.sampling.top_k),(Some(0.55),Some(20)));
         assert_eq!(read_gguf_info(&model,true).unwrap().architecture,"qwen35");
         let mut normal = Command::new("llama-server");
         assert!(!inference_options(&mut normal,&Settings::default(),&GgufInfo {architecture:"qwen35".into(),..Default::default()},None));
         assert!(!inference_options(&mut normal,&Settings {mtp:false,..Default::default()},&info,None));
         assert_eq!(normal.get_args().count(),0);
         let proj = root.join("mmproj-F16.gguf");
-        let mut b = b"GGUF".to_vec(); b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend(2u64.to_le_bytes());
+        let mut b = b"GGUF".to_vec(); b.extend(3u32.to_le_bytes()); b.extend(0u64.to_le_bytes()); b.extend(3u64.to_le_bytes());
         put_string(&mut b,"general.architecture"); b.extend(8u32.to_le_bytes()); put_string(&mut b,"clip");
+        put_string(&mut b,"clip.vision.projection_dim"); b.extend(4u32.to_le_bytes()); b.extend(4096u32.to_le_bytes());
         put_string(&mut b,"clip.projector_type"); b.extend(8u32.to_le_bytes()); put_string(&mut b,"qwen3vl_merger");
         fs::write(&proj,b).unwrap();
         assert_eq!(discover_projector(&model,&info).unwrap(),Some(proj.clone()));
+        let incompatible = GgufInfo {embedding_length:2048,..info.clone()};
+        assert!(discover_projector(&model,&incompatible).unwrap().is_none());
         let mut cmd = Command::new("llama-server");
         assert!(inference_options(&mut cmd,&Settings {projector_cpu:true,..Default::default()},&info,Some(&proj)));
         let args: Vec<_> = cmd.get_args().map(|a|a.to_string_lossy().into_owned()).collect();

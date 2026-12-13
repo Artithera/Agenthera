@@ -94,6 +94,14 @@ Use **Find settings** to locate a section by topic, such as GPU, approval or fon
 
 In **Inference**, the Focused, Balanced and Creative presets change only temperature and Top P. **Runtime logs** lets you filter and copy matching entries. Check copied logs for private details before sharing.
 
+### Automatic inference
+
+Open **Settings → Inference**, unload any active model, and enable **Auto**. Select **Load with Auto** to see the chosen values, or send a message to load the selected model. **Save settings** remembers the mode. Turning Auto off restores the manual settings. Agent permissions, team settings and the Reasoning toggle stay under your control.
+
+On each local load, Auto checks the GGUF metadata, model size, available processor threads and free GPU memory reported by the selected llama.cpp runtime. It chooses context, batch sizes, threads, cache settings, projector placement and compatible MTP options. The runtime fits GPU layers and MoE experts with a memory reserve. The context target ranges from 8K to 32K tokens, capped by the model's advertised context. If GPU information is unavailable, Auto uses the smaller target. These are starting estimates. Auto does not benchmark every configuration.
+
+Auto uses valid sampling recommendations embedded in the GGUF and fills gaps with Agenthera defaults. It uses a fresh seed for each request and caps output at a quarter of the context, up to 8192 tokens. With an external server, Auto only adjusts supported sampling values and the output limit using the context capacity you enter in **Models**.
+
 ### Running a mixture of experts model
 
 Unload the managed model before changing hardware options. For [Ornith 1.5 35B IQ3_XXS](https://huggingface.co/lavendercomputing/Ornith-1.5-35B-A3B-Heretic-MTP-APEX-GSQ-RCO-GGUF), select the GGUF in **Models**, then open **Inference → Mixture of experts (MoE)** and select **Apply Ornith 35B · 8 GiB preset**. Save settings and load the model. This text preset clears the projector selection and turns off automatic projector discovery. It keeps the selected model, CPU thread count and sampling preferences. To use vision, select the matching projector separately.
