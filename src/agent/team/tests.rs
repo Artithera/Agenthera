@@ -381,6 +381,10 @@ fn quality_gate_rejects_questions_and_duplicate_findings() {
     assert!(!actionable("Practicality: Which hook should we use?"));
     assert!(!actionable("PASS"));
     assert!(!actionable("I agree."));
+    assert!(!actionable("Everything is sound."));
+    assert!(!actionable("The implementation is sound."));
+    assert!(!actionable("Everything looks good."));
+    assert!(actionable("The parser preserves the fragment in the fixture; runtime paste behavior remains unverified."));
     assert!(actionable("Verify the paste handler in upstream source.\n@Critic: Does this preserve selection?"));
     let mut reports = Vec::new();
     for name in ["Practicality", "Strategist"] {
