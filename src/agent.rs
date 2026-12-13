@@ -169,7 +169,7 @@ fn tools() -> Vec<Value> {
         tool("write_file", "Create a new file and missing parents (512 KiB max). Existing files require apply_anchored. Emit path and language before content.",
             json!({"path":path,"language":language,"content":{"type":"string","description":"Complete new file contents."}}), &["path","language","content"]),
         tool("run_command", "Run executable with raw argv: one string per argument, no shell quotes or escaped spaces. Windows installed tools route to approved host execution; explicit sandbox stays offline. Bash scripts use -c. ISO: 7z l archive.iso or 7z x archive.iso -oextracted.",
-            json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Raw argument strings; spaces stay literal. Quote paths only inside a shell script, never wrap direct argv in quotes."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"backend":{"type":"string","enum":["sandbox","host"],"description":"Omit for automatic routing. Explicit sandbox is isolated; host always requires approval."},"allow_reextract":{"type":"boolean","description":"Intentionally extract another full disc copy despite existing verified boot files. Default false."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
+            json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Raw argument strings; spaces stay literal. Quote paths only inside a shell script, never wrap direct argv in quotes."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"backend":{"type":"string","enum":["sandbox","host"],"description":"Omit for automatic routing. Explicit sandbox is isolated; host always requires approval."},"allow_reextract":{"type":"boolean","description":"Only for an intentionally requested fresh copy, with purpose=change. This is a top-level JSON boolean, never a CLI argument. Do not use to bypass a redundant extraction warning."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
         tool("discover_tools", "Resolve installed tool names without running them. Verify availability before building or disassembling; never guess installation paths.",
             json!({"programs":{"type":"array","items":{"type":"string"},"maxItems":20}}), &["programs"]),
         tool("read_command_output", "Read retained command logs from this turn without rerunning. Search literal text or page by line number.",
@@ -397,7 +397,8 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let extra = if preview.is_some() { 512 } else { 0 }
             + if verification.reminded { 96 } else { 0 }
             + (recovery_hint.len() as u64).div_ceil(3)
-            + if work.stalled > 0 { 64 } else { 0 };
+            + if work.stalled > 0 { 96 } else { 0 }
+            + (work.recovery.len() as u64).div_ceil(3);
         let mut prompt = context.prepare(&mut messages, &definitions, budget, extra)? + extra;
         // Optional commentary must not displace the objective or tool results.
         let advice_room = context.remaining_output(prompt).saturating_sub(320) as usize;
@@ -420,13 +421,17 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         // new tool result instead of changing an already cached prefix.
         let mut reminder = recovery_hint.clone();
         reminder.push_str(&advice);
+        if !work.recovery.is_empty() {
+            reminder.push_str("\n");
+            reminder.push_str(&work.recovery);
+        }
         if verification.reminded {
             if let Some(missing) = verification.missing() {
                 reminder.push_str(&format!("\nVerification pending: {missing}. Run missing checks or report the blocker."));
             }
         }
         if work.stalled > 0 {
-            reminder.push_str("\nRecent calls made no progress. Do not repeat the same patch or broad read. After a patch mismatch use the exact recovery candidate or read_file with refresh=true for the affected range; preserve indentation. Otherwise inspect missing source or report the blocker.");
+            reminder.push_str("\nRecent calls made no progress. Do not retry an equivalent failed operation with different flags or bypass its validation. Select an independent next step that advances the objective. For patch mismatches use the exact recovery candidate or targeted read_file with refresh=true. If no independent step is feasible, explain the actual blocker.");
         }
         if !reminder.trim().is_empty() {
             request["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":format!("[Agenthera runtime feedback; continue the original objective]\n{reminder}")}));
@@ -703,6 +708,7 @@ struct TurnWork {
     refresh_paths: std::collections::HashSet<String>,
     command_outputs: std::collections::VecDeque<(u64, String)>,
     invalid_commands: std::collections::HashMap<String, String>,
+    recovery: String,
     stalled: usize,
 }
 
@@ -896,7 +902,7 @@ impl TurnWork {
             let skip = if denied { Some(("Repeated denied action: user approval was denied earlier in this turn. Do not request the same operation again.".to_owned(), false)) }
                 else if job.name == "run_command" && Self::key(job).is_some_and(|key| self.invalid_commands.contains_key(&key)) {
                     let prior = Self::key(job).and_then(|key| self.invalid_commands.get(&key)).unwrap();
-                    Some((format!("Repeated invalid command not executed. Correct its arguments or discover a suitable tool. Earlier diagnostic: {prior}"), false))
+                    Some((format!("Repeated invalid command not executed. Earlier diagnostic: {prior}"), false))
                 } else if job.name == "read_command_output" {
                     let result = job.args.as_ref().map_err(Clone::clone).and_then(|args| self.read_command_output(args, config.context_capacity));
                     let success = result.is_ok();
@@ -914,16 +920,25 @@ impl TurnWork {
 
     fn observe(&mut self, jobs: &[ToolJob], results: &[JobResult]) {
         let mut progress = false;
+        let mut recovery = None;
         for (job, result) in jobs.iter().zip(results) {
             let Some(key) = Self::key(job) else { continue };
             let output = result.message["content"].as_str().unwrap_or("");
             if output == "Error: User denied approval." || output == "Error: Approval dismissed." {
                 self.denied.insert(key.clone());
             }
-            if output.starts_with("Reused unchanged source") || output.starts_with("Repeated denied action") || output.starts_with("Repeated invalid command") { continue; }
+            if output.starts_with("Reused unchanged source") || output.starts_with("Repeated denied action") || output.starts_with("Repeated invalid command") {
+                if output.starts_with("Repeated invalid command") && !self.recovery.is_empty() { recovery = Some(self.recovery.clone()); }
+                continue;
+            }
+            let redundant_extraction = job.name == "run_command" && !result.success && output.starts_with("Error: Existing extracted boot files detected");
+            let invalid_option = job.name == "run_command" && !result.success && output.starts_with("Error: allow_reextract is a tool parameter");
+            if redundant_extraction || invalid_option {
+                recovery = Some("Extraction is not the next milestone. The original boot ELF already exists. Do not issue another archive command for it. Verify any missing asset with list_files, then resolve Git and build tools using discover_tools (git, cmake, cargo, clang, gcc, winget). If Git is available, obtain the documented static recompilation framework using an approved host command, read its README and build instructions, and proceed from the existing ELF. If a dependency is missing, obtain it with approval or report that dependency as the blocker.".to_owned());
+            }
             if job.name == "run_command" && !result.success &&
-                (output.contains("Command Line Error:") || output.starts_with("Error: Invalid 7-Zip command") || output.starts_with("Error: Bash requires")) {
-                self.invalid_commands.insert(key.clone(), crate::context::excerpt(output, 768));
+                (redundant_extraction || invalid_option || output.contains("Command Line Error:") || output.starts_with("Error: Invalid 7-Zip command") || output.starts_with("Error: Bash requires")) {
+                self.invalid_commands.insert(key.clone(), crate::context::excerpt(output, 420));
             }
             if let Some(path) = job.args.as_ref().ok().and_then(|args| args["path"].as_str()) {
                 if job.name == "apply_anchored" {
@@ -936,7 +951,14 @@ impl TurnWork {
                     self.refresh_paths.remove(path);
                 }
             }
-            let fingerprint = blake3::hash(format!("{key}\0{output}").as_bytes()).to_hex().to_string();
+            // A different spelling of the same preflight rejection is not
+            // progress. Keep independent failures distinct where the reason
+            // is tied to a different input or actual execution.
+            let fingerprint = if redundant_extraction || invalid_option {
+                blake3::hash(b"redundant disc extraction").to_hex().to_string()
+            } else {
+                blake3::hash(format!("{key}\0{output}").as_bytes()).to_hex().to_string()
+            };
             if self.seen.insert(fingerprint) { progress = true; }
             if crate::editing::is_mutation(&job.name) && result.success
                 && !output.starts_with("No changes needed") && !output.starts_with("Partially matched") {
@@ -944,6 +966,8 @@ impl TurnWork {
                 progress = true;
             }
         }
+        if let Some(hint) = recovery { self.recovery = hint; }
+        else if progress { self.recovery.clear(); }
         self.stalled = if progress { 0 } else { self.stalled.saturating_add(1) };
     }
 }
@@ -1938,6 +1962,12 @@ fn prepare_command(root: &Path, args: &Value, interactive: bool) -> Result<(Valu
     } else if matches!(name, "bash" | "sh") && argv.first().is_some_and(|v| v.to_ascii_lowercase().ends_with(".exe")) {
         return Err("Bash requires -c and a shell script to invoke another executable. Prefer run_command with that executable as program and raw argv; use discover_tools first.".into());
     } else if matches!(name, "7z" | "7za") {
+        if argv.iter().any(|arg| arg.trim_start_matches('-').starts_with("allow_reextract=")) {
+            return Err("allow_reextract is a tool parameter, not a 7-Zip filter. Do not repeat extraction when the boot ELF exists; use the original file and move to dependency setup.".into());
+        }
+        if args["allow_reextract"] == true && args["purpose"] != "change" {
+            return Err("allow_reextract is a tool parameter for intentional changes only. Inspection must use existing files; do not request another extraction.".into());
+        }
         let cwd = existing(root, args["cwd"].as_str().unwrap_or("."))?;
         if argv.first().is_some_and(|a| a == "list") {
             argv[0] = "l".into();
@@ -1980,7 +2010,7 @@ fn prepare_command(root: &Path, args: &Value, interactive: bool) -> Result<(Valu
                 let destination = argv.iter().find_map(|a| a.strip_prefix("-o")).filter(|p| !p.is_empty())
                     .and_then(|p| existing(root,&cwd.join(p).to_string_lossy()).ok());
                 if let Some(evidence) = boot_evidence(root,&cwd).or_else(|| destination.as_deref().and_then(|dir| boot_evidence(root,dir))) {
-                    return Err(format!("Existing extracted boot files detected; do not extract another full disc copy without a reason.\n{evidence}\nIf another extraction is intentional, use allow_reextract=true. Existing files may belong to another disc; verify before relying on them."));
+                    return Err(format!("Existing extracted boot files detected. Extraction skipped; the next milestone is toolchain/framework setup, not extraction.\n{evidence}\nUse discover_tools for Git and build tools, then inspect the chosen framework's documentation. Verify specific missing assets with list_files. A new full copy is appropriate only for an intentionally requested fresh extraction."));
                 }
             }
             if argv.first().is_some_and(|a| matches!(a.as_str(), "e" | "x")) &&
@@ -2310,6 +2340,23 @@ mod tests {
         assert_eq!(work.stalled, 0);
         work.observe(&[job], &[result]);
         assert_eq!(work.stalled, 0);
+    }
+
+    #[test]
+    fn equivalent_extraction_rejections_do_not_count_as_progress() {
+        let mut work = TurnWork::default();
+        let result = JobResult { message:json!({"content":"Error: Existing extracted boot files detected. Existing ELF verified."}),success:false,image:None };
+        for (n, flags) in [vec!["x","game.iso","-o."],vec!["x","game.iso","-o.","-r"],vec!["x","game.iso","-o.","-y"]].into_iter().enumerate() {
+            let job = ToolJob { id:"call".into(),name:"run_command".into(),args:Ok(json!({"program":"7z","args":flags,"purpose":"inspect"})),activity_id:n as u64 };
+            work.observe(std::slice::from_ref(&job),std::slice::from_ref(&result));
+            assert_eq!(work.stalled,n);
+            assert!(work.recovery.contains("discover_tools"));
+            let (tx,_rx)=mpsc::sync_channel(16);
+            let skipped=work.execute(Path::new("."),&[job],&Config::default(),"",&tx,&AtomicBool::new(false),&[]).unwrap();
+            assert!(skipped[0].message["content"].as_str().unwrap().starts_with("Repeated invalid command"));
+        }
+        let args=json!({"program":"7z","args":["x","game.iso","-o.","allow_reextract=true"],"purpose":"inspect"});
+        assert!(prepare_command(Path::new("."),&args,true).unwrap_err().contains("not a 7-Zip filter"));
     }
 
     #[test]
