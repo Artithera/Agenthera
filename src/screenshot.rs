@@ -974,7 +974,7 @@ mod tests {
     fn browser_matches_delayed_normalized_text_below_viewport() {
         let site = Site::new();
         fs::write(site.file(), r#"<!doctype html><body style="margin:0;height:1600px;background:linear-gradient(white,blue)"><p style="margin-top:1200px" id="message">Loading</p><script>setTimeout(()=>document.getElementById('message').innerText='WELCOME\u00a0\n HOME', 1000)</script></body>"#).unwrap();
-        let opts = Options::parse(&site.0, &site.file(), &json!({"width":800,"height":600,"expect_text":"Welcome home"})).unwrap();
+        let opts = Options::parse(&site.0, &site.file(), &json!({"width":800,"height":600,"expect_text":"Welcome\nhome"})).unwrap();
         let capture = opts.capture(&site.0, &site.file(), &AtomicBool::new(false), 30).unwrap();
         assert!(capture.report.unwrap().contains("Rendered text assertion passed"));
     }

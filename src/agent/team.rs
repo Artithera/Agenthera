@@ -198,8 +198,8 @@ impl Team<'_> {
             return Ok(());
         }
         self.discussion.notes = reports;
-        // Critic already saw the two opening proposals. Queue other questions
-        // instead of dropping an earlier question when Critic also asks one.
+        // Critic already reviewed the opening proposals. Allow at most one
+        // directed clarification before returning control to the lead.
         let questions: Vec<_> = self.discussion.notes.iter().filter_map(|(name, note)| {
             note.recipient().filter(|r| r.name != CRITIC.name)
                 .map(|role| (role, format!("Reply to {name}")))
@@ -211,7 +211,7 @@ impl Team<'_> {
         let reports = &self.discussion.notes;
         status(self.tx, format!("Agenthera combining {} of 3 team contributions", reports.len()));
         let latest = messages.iter_mut().rfind(|m| m["role"] == "user").ok_or("Missing team objective.")?;
-        let synthesis = |limit| format!("\n\nReconcile the suggestions below, verify claims and respond to the original request in one voice.{}", brief(reports, limit));
+        let synthesis = |limit| format!("\n\nReconcile these provisional suggestions, verify claims and respond to the original request in one voice. Newer observed tool results override this opening advice.{}", brief(reports, limit));
         let advice = synthesis(limit);
         latest["content"] = json!(format!("{}{advice}", latest["content"].as_str().unwrap_or("")));
 

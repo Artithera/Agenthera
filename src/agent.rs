@@ -316,7 +316,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let capacity = config.context_capacity.clamp(512, 262144);
     let mut memory = None;
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After edits run real tests and smoke checks; website edits require screenshot. Render existing HTML, not an output image path. CLI exit zero alone is not visual or assertion evidence. Inspect screenshot pixels only when attached; otherwise report textual checks. CSS delimiter checks are structural only. Text assertions check visible text across the entire document, not just the viewport; source bytes are not rendered text length. Newline-separated phrases are checked independently. A failed assertion does not imply a failed file write. Fix unintended layout overflow. For image dimensions use read_file, not Unix file on Windows.",
+        messages[0]["content"] = json!(format!("{}\nInventory may be partial. Verify missing paths. After edits run real tests and smoke checks; website edits require screenshot. Render existing HTML, not an output image path. CLI exit zero alone is not visual or assertion evidence. Inspect screenshot pixels only when attached; otherwise report textual checks. CSS delimiter checks are structural only. Text assertions check visible text across the entire document, not just the viewport; source bytes are not rendered text length. Newline-separated phrases are checked independently. A failed assertion does not imply a failed file write. Fix unintended layout overflow. For image dimensions use read_file, not Unix file on Windows. Treat team advice as provisional: the newest observed tool result overrides earlier advisor claims. A successful screenshot is baseline verification of rendering and available assets, not proof of interactive behavior. Test interactions separately if required.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -891,9 +891,9 @@ impl Verification {
             self.rendered = self.smoked && result.image.is_some();
             if args["expect_text"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                 self.tested = result.success;
-            } else if self.web_changed && self.rendered && output.contains("Local CSS delimiter checks passed (") {
-                // Automatic structural checks are baseline evidence for CSS work;
-                // do not force a model to fabricate a text assertion.
+            } else if self.web_changed && result.success && self.rendered {
+                // Baseline render and asset checks apply to inline CSS and
+                // HTML-only pages too. Do not manufacture a text assertion.
                 self.tested = true;
             }
         }
@@ -1905,6 +1905,12 @@ mod tests {
             success: true, image: Some(screenshot::Preview::test_image()),
         });
         assert_eq!(state.missing(), None);
+        let mut inline = Verification { changed: true, web_changed: true, ..Default::default() };
+        inline.record(Path::new("."), &job, &JobResult {
+            message: json!({"content":"Render smoke check passed. 1280x800 viewport, document 1280x800, scroll y 0, horizontal overflow 0px."}),
+            success: true, image: Some(screenshot::Preview::test_image()),
+        });
+        assert_eq!(inline.missing(), None);
         state.record(Path::new("."), &job, &JobResult {
             message: json!({"content":"Error: Screenshot captured; local CSS structural check failed: line 20: unclosed block."}),
             success: false, image: Some(screenshot::Preview::test_image()),
@@ -1961,13 +1967,14 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let listener = std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
         let config = Config { workspace: dir.display().to_string(), vision: true, workspace_memory: false,
-            endpoint: format!("http://{}",listener.local_addr().unwrap()), max_rounds: 4, ..Default::default() };
+            endpoint: format!("http://{}",listener.local_addr().unwrap()), max_rounds: 5, ..Default::default() };
         let model = thread::spawn(move || {
             let call = |name: &str,args: Value| json!({"tool_calls":[{"type":"function","id":name,
                 "function":{"name":name,"arguments":args.to_string()}}]});
             let replies = [
                 call("write_file",json!({"path":"index.html","content":"<!doctype html><h1>Welcome</h1>"})),
                 json!({"content":"Premature answer"}),
+                call("screenshot",json!({"path":"index.html","expect_text":"Welcome\nmarquee","width":800,"height":600})),
                 call("screenshot",json!({"path":"index.html","expect_text":"Welcome","width":800,"height":600})),
                 json!({"content":"Verified"})];
             for (i, reply) in replies.iter().enumerate() {
@@ -1984,6 +1991,10 @@ mod tests {
                 let request = String::from_utf8(body).unwrap();
                 if i == 2 { assert!(request.contains("Verification pending")); }
                 if i == 3 {
+                    assert!(request.contains("data:image/jpeg;base64,"));
+                    assert!(request.contains("rendered text assertion failed"));
+                }
+                if i == 4 {
                     assert!(request.contains("data:image/jpeg;base64,"));
                     assert!(request.contains("Rendered text assertion passed"));
                 }
