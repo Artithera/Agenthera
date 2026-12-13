@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Artithera and Agenthera contributors.
 // Licensed under AGPL-3.0-only with additional terms under Section 7.
 
-//! Fail closed command isolation by default. Windows host execution is a
-//! separate, explicitly approved mode.
+//! Linux command isolation and explicitly approved native Windows execution.
 use crate::agent::{self, Event};
 use std::{
     fs, path::{Path, PathBuf}, process::{Child, Command, ExitStatus, Stdio},
@@ -10,10 +9,9 @@ use std::{
 };
 
 const MAX_ENTRIES: usize = 100_000;
-const OUTPUT_LIMIT: usize = 32_768;
 
 pub fn backend_label() -> &'static str {
-    if cfg!(windows) { "Windows Sandbox (isolated VM)" }
+    if cfg!(windows) { "Native Windows commands (manual approval; no process isolation)" }
     else if cfg!(target_os = "linux") { "Linux Bubblewrap (isolated namespaces)" }
     else { "No supported sandbox backend; commands disabled" }
 }
@@ -237,9 +235,34 @@ impl HostPlan {
                 }
             }
         }
-        if matches!(name,"tar"|"curl") {
-            if let Some(system) = std::env::var_os("SystemRoot") {
-                candidates.push(PathBuf::from(system).join("System32").join(format!("{name}.exe")));
+        if let Some(system)=std::env::var_os("SystemRoot") {
+            let system32=PathBuf::from(system).join("System32");
+            match name {
+                "powershell"=>candidates.push(system32.join("WindowsPowerShell/v1.0/powershell.exe")),
+                "cmd"|"where"|"tar"|"curl"|"msiexec"=>candidates.push(system32.join(format!("{name}.exe"))),
+                _=>{}
+            }
+        }
+        if name=="choco" {
+            for base in ["ChocolateyInstall","ProgramData"].into_iter().filter_map(std::env::var_os).map(PathBuf::from) {
+                candidates.push(base.join("bin/choco.exe"));
+                candidates.push(base.join("chocolatey/bin/choco.exe"));
+            }
+        }
+        if name=="vswhere" {
+            if let Some(base)=std::env::var_os("ProgramFiles(x86)") {
+                candidates.push(PathBuf::from(base).join("Microsoft Visual Studio/Installer/vswhere.exe"));
+            }
+        }
+        if matches!(name,"cmake"|"ninja") {
+            for base in ["ProgramFiles","ProgramFiles(x86)"].into_iter().filter_map(std::env::var_os).map(PathBuf::from) {
+                let vs=base.join("Microsoft Visual Studio");
+                for version in ["2022","18","2019"] {
+                    for edition in ["BuildTools","Community","Professional","Enterprise","Preview"] {
+                        let bin=vs.join(version).join(edition).join("Common7/IDE/CommonExtensions/Microsoft/CMake");
+                        candidates.push(if name=="cmake" {bin.join("CMake/bin/cmake.exe")} else {bin.join("Ninja/ninja.exe")});
+                    }
+                }
             }
         }
         let executable = candidates.into_iter().find(|p| p.is_file())
@@ -305,303 +328,11 @@ impl HostPlan {
     }
 }
 
-#[cfg(windows)]
-fn platform_plan(root: &Path, cwd: &Path, program: &str) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
-    let system = std::env::var_os("SystemRoot").ok_or("SystemRoot unavailable.")?;
-    let system32 = PathBuf::from(system).join("System32").join("wsb.exe");
-    let alias = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Microsoft/WindowsApps/wsb.exe"));
-    let launcher = std::iter::once(system32).chain(alias).find(|p| p.is_file())
-        .ok_or("Windows Sandbox CLI (wsb.exe) is required. Enable Windows Sandbox on Windows 11 24H2 or newer and update its client. No host execution fallback exists.")?;
-    if program.is_empty() { return Err("Executable is empty.".into()); }
-    // Never execute a host installation by name. Bare names resolve only to
-    // a fixed guest system directory; project binaries must be explicit.
-    let guest = if program.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) && !program.starts_with('.') && !program.contains("..") {
-        let name = if program.to_ascii_lowercase().ends_with(".exe") { program.to_owned() }
-            else if program.contains('.') { return Err("Use an explicit workspace-relative .exe path.".into()); }
-            else { format!("{program}.exe") };
-        agent::validate_path_components(Path::new(&name))?;
-        let system = Path::new(r"C:\Windows\System32");
-        if name.eq_ignore_ascii_case("powershell.exe") {
-            system.join(r"WindowsPowerShell\v1.0\powershell.exe")
-        } else {
-            system.join(name)
-        }
-    } else {
-        let resolved = agent::resolve_program(root, cwd, program)?;
-        let rel = resolved.strip_prefix(root).map_err(|_| "Only explicit executables inside the workspace are allowed in Windows Sandbox.")?;
-        if !resolved.extension().is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("exe")) {
-            return Err("Windows Sandbox requires a native .exe executable; invoke scripts using a guest interpreter.".into());
-        }
-        Path::new(r"C:\AgentheraWorkspace").join(rel)
-    };
-    // Guest identity cannot be attested from host PATH. Require manual approval.
-    Ok((launcher, guest, None))
-}
-#[cfg(windows)]
-mod windows {
-    use super::*;
-    use std::{io::{Read, Seek, SeekFrom}, os::windows::process::CommandExt};
-    const CONTROL: &str = r"C:\AgentheraControl";
-    const RESULTS: &str = r"C:\AgentheraResults";
-    fn xml(text: &str) -> String {
-        text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
-    }
-    fn mapping(host: &Path, guest: &str, readonly: bool) -> Result<String, String> {
-        let host = agent::display_path(host);
-        if host.contains('%') || host.chars().any(char::is_control) {
-            return Err("Sandbox host path contains unsupported environment or control characters.".into());
-        }
-        Ok(format!("<MappedFolder><HostFolder>{}</HostFolder><SandboxFolder>{}</SandboxFolder><ReadOnly>{readonly}</ReadOnly></MappedFolder>", xml(&host), xml(guest)))
-    }
-    fn config(plan: &Plan, control: &Path, results: &Path) -> Result<String, String> {
-        Ok(format!("<Configuration><Networking>Disable</Networking><vGPU>Disable</vGPU><AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><ClipboardRedirection>Disable</ClipboardRedirection><PrinterRedirection>Disable</PrinterRedirection><ProtectedClient>Enable</ProtectedClient><MemoryInMB>2048</MemoryInMB><MappedFolders>{}{}{}</MappedFolders></Configuration>",
-            mapping(&plan.root, r"C:\AgentheraWorkspace", !plan.writable)?, mapping(control, CONTROL, true)?, mapping(results, RESULTS, false)?))
-    }
-    // Standard Windows command-line argument quoting for CreateProcess.
-    fn quote(arg: &str) -> String {
-        let mut result = String::from("\"");
-        let mut slashes = 0;
-        for c in arg.chars() {
-            if c == '\\' { slashes += 1; continue; }
-            result.extend(std::iter::repeat_n('\\', slashes * if c == '"' { 2 } else { 1 } + usize::from(c == '"')));
-            result.push(c); slashes = 0;
-        }
-        result.extend(std::iter::repeat_n('\\', slashes * 2)); result.push('"'); result
-    }
-    fn control_command(launcher: &Path) -> Command {
-        let mut command = Command::new(launcher);
-        // Keep host working directory away from model-controlled project DLLs.
-        command.current_dir(launcher.parent().unwrap_or(Path::new(r"C:\Windows\System32")))
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x08000000);
-        command
-    }
-    struct Vm { launcher: PathBuf, id: String, stopped: bool }
-    impl Vm {
-        fn stop(&mut self) -> Result<(), String> {
-            if self.stopped { return Ok(()); }
-            let mut child = control_command(&self.launcher).args(["stop", "--id", &self.id]).spawn().map_err(|e| e.to_string())?;
-            let status = wait_child(&mut child, Duration::from_secs(30), &AtomicBool::new(false))?;
-            if !status.success() { return Err(format!("Windows Sandbox stop failed for session {}: {status}. Stop that session manually using wsb.", self.id)); }
-            self.stopped = true; Ok(())
-        }
-    }
-    impl Drop for Vm { fn drop(&mut self) { if !self.stopped { let _ = self.stop(); } } }
-    fn session_id() -> String {
-        let s = crate::history::new_id();
-        format!("{}-{}-{}-{}-{}", &s[..8], &s[8..12], &s[12..16], &s[16..20], &s[20..])
-    }
-    // Pin the output file handles before giving the guest access to the relay.
-    // Never reopen guest-selected paths. A renamed/replaced relay file cannot
-    // redirect reads to unrelated host files. Limit retained output per stream.
-    fn relay_read(file: &mut fs::File, bytes: &mut Vec<u8>) -> Result<(), String> {
-        file.seek(SeekFrom::Start(bytes.len() as u64)).map_err(|e| e.to_string())?;
-        let limit = OUTPUT_LIMIT.saturating_sub(bytes.len());
-        file.take(limit as u64).read_to_end(bytes).map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    fn guest_exit(file: &mut fs::File) -> Result<Option<i32>, String> {
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        file.take(32).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        if bytes.is_empty() { return Ok(None); }
-        if !bytes.ends_with(b"\n") {
-            if bytes.len() < 32 { return Ok(None); }
-            return Err("Invalid guest completion record.".into());
-        }
-        let value = std::str::from_utf8(&bytes[..bytes.len()-1]).map_err(|_| "Invalid guest completion encoding.")?;
-        let code = value.parse::<i32>().map_err(|_| "Invalid guest exit code.")?;
-        if code.to_string() != value { return Err("Invalid guest completion record.".into()); }
-        Ok(Some(code))
-    }
-    // Fixed guest bootstrap. It never interprets model arguments as PowerShell
-    // source. The VM writes only bounded output into a dedicated relay folder.
-    const SCRIPT: &str = include_str!("sandbox_guest.ps1");
-    pub(super) fn run(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64, show_desktop: bool) -> Result<String, String> {
-        let temp = std::env::temp_dir().canonicalize().map_err(|e| e.to_string())?;
-        let relay = temp.join(format!("agenthera-sandbox-{}", crate::history::new_id()));
-        if relay.starts_with(&plan.root) { return Err("Sandbox control directory overlaps the workspace.".into()); }
-        fs::create_dir(&relay).map_err(|e| e.to_string())?;
-        let control = relay.join("control"); let results = relay.join("results");
-        fs::create_dir(&control).map_err(|e| e.to_string())?;
-        fs::create_dir(&results).map_err(|e| e.to_string())?;
-        let cwd = Path::new(r"C:\AgentheraWorkspace").join(plan.cwd.strip_prefix(&plan.root).map_err(|_| "Invalid sandbox cwd.")?);
-        let request = serde_json::json!({"program": plan.program, "cwd": cwd, "arguments": plan.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")});
-        fs::write(control.join("run.ps1"), SCRIPT).map_err(|e| e.to_string())?;
-        fs::write(control.join("request.json"), serde_json::to_vec(&request).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let mut output_files = [
-            fs::OpenOptions::new().read(true).write(true).create_new(true).open(results.join("stdout.bin")).map_err(|e| e.to_string())?,
-            fs::OpenOptions::new().read(true).write(true).create_new(true).open(results.join("stderr.bin")).map_err(|e| e.to_string())?,
-        ];
-        let mut status_file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(results.join("status.bin")).map_err(|e| e.to_string())?;
-        let mut output = [Vec::new(), Vec::new()];
-        let xml = config(plan, &control, &results)?;
-        let mut vm = Vm { launcher: plan.launcher.clone(), id: session_id(), stopped: false };
-        let _ = tx.send(Event::Activity(format!("Starting isolated Windows Sandbox session {}", vm.id)));
-        let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox startup] Session: {}\nLauncher: {}\nGuest executable: {}\nWorkspace: {}\nMemory: 2048 MiB; network disabled; timeout: {}s\n", vm.id, agent::display_path(&vm.launcher), agent::display_path(&plan.program), agent::display_path(&plan.root), timeout.as_secs()), at: Instant::now() });
-        let start = Instant::now();
-        let operation = (|| {
-            let mut launch = control_command(&vm.launcher).args(["start", "--id", &vm.id, "--config", &xml])
-                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-                .map_err(|e| format!("Cannot start Windows Sandbox: {e}"))?;
-            let startup_out = agent::capture(launch.stdout.take().ok_or("Missing launcher stdout")?, tx.clone(), id, "sandbox start stdout");
-            let startup_err = agent::capture(launch.stderr.take().ok_or("Missing launcher stderr")?, tx.clone(), id, "sandbox start stderr");
-            let mut heartbeat = Instant::now();
-            let boot = loop {
-                if cancel.load(Ordering::Relaxed) || start.elapsed() >= timeout {
-                    let _ = launch.kill(); let _ = launch.wait();
-                    let diagnostic = startup_err.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
-                    return Err(format!("Windows Sandbox startup {} after {:.1}s. Session: {}. Launcher diagnostics: {diagnostic}",
-                        if cancel.load(Ordering::Relaxed) { "cancelled" } else { "timed out" }, start.elapsed().as_secs_f64(), vm.id));
-                }
-                match launch.try_wait() {
-                    Ok(Some(exit)) => break exit,
-                    Ok(None) => {},
-                    Err(e) => { let _ = launch.kill(); let _ = launch.wait(); return Err(format!("Cannot poll sandbox launcher: {e}")); }
-                }
-                if heartbeat.elapsed() >= Duration::from_secs(5) {
-                    let text = format!("Sandbox startup: {:.0}/{}s elapsed; waiting for wsb start (PID {})", start.elapsed().as_secs_f64(), timeout.as_secs(), launch.id());
-                    let _ = tx.send(Event::Activity(text.clone()));
-                    let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox] {text}\n"), at: Instant::now() });
-                    heartbeat = Instant::now();
-                }
-                thread::sleep(Duration::from_millis(100));
-            };
-            let out = startup_out.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
-            let err = startup_err.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
-            if !boot.success() { return Err(format!("Windows Sandbox initialization failed: {boot}. Session: {}. stdout: {out} stderr: {err}", vm.id)); }
-            let ready = format!("Sandbox ready in {:.1}s; session {}", start.elapsed().as_secs_f64(), vm.id);
-            let _ = tx.send(Event::Activity(ready.clone()));
-            let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox] {ready}\n"), at: Instant::now() });
-            if cancel.load(Ordering::Relaxed) { return Err("Sandbox command cancelled.".into()); }
-            if show_desktop {
-                // Only the trusted controller receives the runtime-generated ID.
-                // This opens the actual remote desktop, not a host screen capture.
-                match control_command(&vm.launcher).args(["connect", "--id", &vm.id]).spawn() {
-                    Ok(mut viewer) => {
-                        let _ = tx.send(Event::ToolOutput { id, text: "[sandbox] Opening live desktop window. System commands remain headless; see streamed output below.\n".into(), at: Instant::now() });
-                        thread::spawn(move || { let _ = viewer.wait(); });
-                    }
-                    Err(error) => { let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox] Cannot open live desktop: {error}\n"), at: Instant::now() }); }
-                }
-            }
-            let remaining = timeout.checked_sub(start.elapsed()).ok_or("Sandbox startup exceeded the command timeout.")?;
-            let _ = tx.send(Event::Activity(format!("Running guest command: {}", agent::display_path(&plan.program))));
-            let mut child = control_command(&vm.launcher).args(["exec", "--id", &vm.id, "--run-as", "System", "--command",
-                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\AgentheraControl\run.ps1"]).spawn()
-                .map_err(|e| format!("Cannot execute inside Windows Sandbox: {e}"))?;
-            let began = Instant::now();
-            let mut heartbeat = Instant::now();
-            let mut launcher_exit = None;
-            let exit = loop {
-                if cancel.load(Ordering::Relaxed) || began.elapsed() >= remaining {
-                    let _ = child.kill(); let _ = child.wait();
-                    return Err(if cancel.load(Ordering::Relaxed) { "Sandbox command cancelled.".into() }
-                        else { format!("Sandbox timed out waiting for guest completion (launcher: {}). No successful exit was verified.",
-                            launcher_exit.map_or_else(|| "still running".into(), |s: ExitStatus| s.to_string())) });
-                }
-                for i in 0..2 {
-                    let before = output[i].len();
-                    if relay_read(&mut output_files[i], &mut output[i]).is_ok() && output[i].len() > before {
-                        let _ = tx.send(Event::ToolOutput { id, text: String::from_utf8_lossy(&output[i][before..]).into_owned(), at: Instant::now() });
-                    }
-                }
-                // wsb exec can finish before the actual guest process. Its
-                // status alone is never evidence that the command succeeded.
-                if launcher_exit.is_none() {
-                    match child.try_wait() {
-                        Ok(exit) => launcher_exit = exit,
-                        Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
-                    }
-                }
-                match guest_exit(&mut status_file) {
-                    Ok(Some(code)) => {
-                        if launcher_exit.is_none() { let _ = child.kill(); let _ = child.wait(); }
-                        break code;
-                    }
-                    Ok(None) => {}
-                    Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e); }
-                }
-                if launcher_exit.is_some_and(|s| !s.success()) {
-                    return Err(format!("Windows Sandbox exec failed ({}); no guest completion record was received.", launcher_exit.unwrap()));
-                }
-                if heartbeat.elapsed() >= Duration::from_secs(5) {
-                    let _ = tx.send(Event::Activity(format!("Guest running: {:.0}/{}s; stdout {} B, stderr {} B; awaiting exit record", began.elapsed().as_secs_f64(), remaining.as_secs(), output[0].len(), output[1].len())));
-                    heartbeat = Instant::now();
-                }
-                thread::sleep(Duration::from_millis(150));
-            };
-            Ok(exit)
-        })();
-        let _ = tx.send(Event::Activity(format!("Stopping sandbox session {}", vm.id)));
-        let stopped = vm.stop();
-        if let Err(error) = stopped { return Err(format!("{error}\nThe sandbox relay is retained at {}. No further host command was executed.", agent::display_path(&relay))); }
-        let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox] Session stopped; total {:.1}s\n", start.elapsed().as_secs_f64()), at: Instant::now() });
-        let result = operation.and_then(|exit| {
-            // Read the final pinned streams from their start. A guest error
-            // may have replaced earlier partial stderr with its diagnostic.
-            for i in 0..2 {
-                output[i].clear();
-                relay_read(&mut output_files[i], &mut output[i])?;
-            }
-            let stdout = &output[0];
-            let stderr = &output[1];
-            Ok(format!("Exit: exit code: {exit}\nIsolation: {}\nWorking directory: {}\nGuest executable: {}\nstdout:\n{}\nstderr:\n{}", plan.description(),
-                agent::display_path(&plan.cwd), agent::display_path(&plan.program), String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)))
-        });
-        drop(output_files);
-        drop(status_file);
-        // Do not recurse over guest-controlled output directories. Delete only
-        // known regular files; leave unexpected contents for inspection.
-        for (dir, names) in [(&control, &["run.ps1", "request.json"][..]), (&results, &["stdout.bin", "stderr.bin", "status.bin"][..])] {
-            if dir.canonicalize().ok().as_deref() == Some(dir.as_path()) {
-                for name in names {
-                    let path = dir.join(name);
-                    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !redirected(&m)) { let _ = fs::remove_file(path); }
-                }
-                let _ = fs::remove_dir(dir);
-            }
-        }
-        let _ = fs::remove_dir(&relay);
-        result
-    }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn guest_completion_requires_a_complete_exit_record() {
-            let path = std::env::temp_dir().join(format!("agenthera-status-{}", crate::history::new_id()));
-            let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
-            assert_eq!(guest_exit(&mut file).unwrap(), None);
-            fs::write(&path, b"7").unwrap();
-            assert_eq!(guest_exit(&mut file).unwrap(), None);
-            fs::write(&path, b"7\n").unwrap();
-            assert_eq!(guest_exit(&mut file).unwrap(), Some(7));
-            fs::write(&path, b"0\n").unwrap();
-            assert_eq!(guest_exit(&mut file).unwrap(), Some(0));
-            fs::write(&path, b"fake\n").unwrap();
-            assert!(guest_exit(&mut file).is_err());
-            drop(file);
-            fs::remove_file(path).unwrap();
-        }
-        #[test]
-        fn argument_quoting_and_xml_escaping() {
-            assert_eq!(quote(""), "\"\"");
-            assert_eq!(quote("a b"), "\"a b\"");
-            assert_eq!(quote("a\"b"), "\"a\\\"b\"");
-            assert_eq!(quote("a\\"), "\"a\\\\\"");
-            assert_eq!(xml("a<&\""), "a&lt;&amp;&quot;");
-        }
-    }
-}
-#[cfg(windows)]
-fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64, show_desktop: bool) -> Result<String, String> {
-    windows::run(plan, timeout, cancel, tx, id, show_desktop)
-}
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn platform_plan(_: &Path, _: &Path, _: &str) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
-    Err("No operating system sandbox backend on this platform. Commands are disabled.".into())
+    Err("No isolated command backend on this platform. Windows commands use explicit native approval.".into())
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn run_platform(_: &Plan, _: Duration, _: &AtomicBool, _: &mpsc::SyncSender<Event>, _: u64, _: bool) -> Result<String, String> {
     Err("No supported sandbox backend.".into())
 }
@@ -611,34 +342,18 @@ mod tests {
     use super::*;
     #[test]
     #[cfg(windows)]
-    #[ignore = "Requires Windows Sandbox and its CLI"]
-    fn guest_powershell_smoke() {
-        let dir = std::env::current_dir().unwrap().join(format!("agenthera-guest-{}", crate::history::new_id()));
+    fn native_powershell_reports_actual_workspace_and_exit() {
+        let dir=std::env::temp_dir().join(format!("agenthera-native-smoke-{}",crate::history::new_id()));
         fs::create_dir(&dir).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let args = ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'guest ready'"].map(String::from);
-        let plan = Plan::new(&root, &root, "powershell", &args, false).unwrap();
-        let (tx, _rx) = mpsc::sync_channel(32);
-        let result = plan.run(90, &AtomicBool::new(false), &tx, 1, false);
-        fs::remove_dir(&root).unwrap();
-        let output = result.unwrap();
-        assert!(output.starts_with("Exit: exit code: 0\n") && output.contains("guest ready"), "{output}");
-    }
-
-    #[test]
-    #[cfg(windows)]
-    #[ignore = "Requires Windows Sandbox and its CLI"]
-    fn guest_nonzero_exit_is_not_reported_as_success() {
-        let dir = std::env::current_dir().unwrap().join(format!("agenthera-guest-{}", crate::history::new_id()));
-        fs::create_dir(&dir).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let args = [ "-NoProfile", "-NonInteractive", "-Command", "exit 7" ].map(String::from);
-        let plan = Plan::new(&root, &root, "powershell", &args, false).unwrap();
-        let (tx, _rx) = mpsc::sync_channel(32);
-        let result = plan.run(90, &AtomicBool::new(false), &tx, 1, false);
-        fs::remove_dir(&root).unwrap();
-        let output = result.unwrap();
-        assert!(output.starts_with("Exit: exit code: 7\n"), "{output}");
+        let root=dir.canonicalize().unwrap();
+        fs::write(root.join("native-marker.txt"),b"workspace marker").unwrap();
+        let args=["-NoProfile","-NonInteractive","-Command","Get-Content -LiteralPath native-marker.txt; exit 7"].map(String::from);
+        let plan=HostPlan::new(&root,&root,"powershell",&args).unwrap();
+        let (tx,_rx)=mpsc::sync_channel(64);
+        let output=plan.run(30,&AtomicBool::new(false),&tx,1).unwrap();
+        assert!(output.starts_with("Exit: exit code: 7\n") && output.contains("workspace marker"),"{output}");
+        assert!(platform_plan(&root,&root,"powershell").is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

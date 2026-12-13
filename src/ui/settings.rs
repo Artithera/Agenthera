@@ -815,19 +815,17 @@ impl Agenthera {
                         muted(ui, "Applied to future tasks. Keep project specific notes in workspace memory.");
                         ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(6).desired_width(f32::INFINITY));
                     });
-                    group(ui, "Command isolation", |ui| {
+                    group(ui, "Command execution", |ui| {
                         ui.label(crate::sandbox::backend_label());
                         ui.checkbox(
                             &mut self.config.sandbox_workspace_writes,
-                            "Allow commands to modify the selected workspace",
+                            if cfg!(windows) { "Enable native commands (manual approval required)" } else { "Allow commands to modify the selected workspace" },
                         );
-                        muted(ui, "Sandbox commands run without network or host home access. There is no automatic fallback to host execution.");
-                        #[cfg(windows)]
-                        {
-                            ui.checkbox(&mut self.config.sandbox_show_desktop, "Open live Windows Sandbox desktop");
-                            muted(ui, "Opens a separate interactive desktop window when the VM is ready. System commands still run headlessly with streamed output. The window closes when the session ends.");
-                            muted(ui, "The agent may request host execution for installed tools, downloads and builds. Every host command requires explicit approval, even with workspace auto approval enabled.");
-                        }
+                        muted(ui, if cfg!(windows) {
+                            "File tools stay within the selected workspace. Native commands start there but are not OS isolated; each requires approval and may access host files, tools and the network. Disable native commands to use file tools only."
+                        } else {
+                            "Sandbox commands run without network or host home access. There is no fallback to host execution."
+                        });
                     });
                     group(ui, "Screenshot permissions", |ui| {
                         muted(ui, "Choose Always allow screenshots in a preview prompt to trust a workspace. Previews run outside the command sandbox. Save settings after revoking access.");
@@ -853,7 +851,7 @@ impl Agenthera {
                                 ui.checkbox(&mut self.config.review.workspace_edits, "Automatically approve ordinary workspace source edits");
                                 ui.checkbox(&mut self.config.review.low_risk_commands, "Automatically accept low risk CLI reviewer verdicts");
                                 ui.checkbox(&mut self.config.review.rust_commands, "Automatically approve trusted Rust project commands");
-                                muted(ui, "Enable these only for trusted workspaces. Builds and tests can execute project code inside the sandbox and may modify the selected workspace.");
+                                muted(ui, if cfg!(windows) { "Native commands always require explicit approval regardless of these settings. File tool approval settings still apply." } else { "Enable these only for trusted workspaces. Builds and tests can execute project code inside the sandbox and may modify the selected workspace." });
                             });
                             if !self.config.review.enabled {
                                 muted(ui, "Manual mode: all file writes and terminal commands require approval.");
