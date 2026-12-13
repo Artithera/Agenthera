@@ -120,9 +120,12 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
     }
     write!(socket, "data: [DONE]\n\n").unwrap();
     drop(socket);
-    for _ in 0..2 {
-        let (socket, _) = request(&server);
-        reply(socket, json!({"content":"PASS"}));
+    for name in ["Critic", "Strategist", "Critic"] {
+        let (socket, body) = request(&server);
+        assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {name},")));
+        if name == "Critic" && body["messages"][1]["content"].as_str().unwrap().contains("Reply to Practicality: Is this ready?") {
+            reply(socket, json!({"content":"Check the parser against the fixture."}));
+        } else { reply(socket, json!({"content":"PASS"})); }
     }
     let (socket, lead) = request(&server);
     let expected = format!("{prefix}@Critic: Is this ready?");
@@ -142,13 +145,13 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
 }
 
 #[test]
-fn external_proposals_overlap_and_only_answers_reach_the_lead() {
+fn external_proposals_are_ordered_and_only_answers_reach_the_lead() {
     let (server, mut config) = fixture(false, true);
     config.max_tokens = 1536;
     let (rx, _, dir) = launch(config);
-    // Both connections must arrive before either proposal receives a response.
-    let pair = [request(&server), request(&server)];
-    for (socket, body) in pair {
+    // External servers also serialize speakers so a directed reply can run next.
+    for _ in 0..2 {
+        let (socket, body) = request(&server);
         assert!(body.get("tools").is_none());
         assert_eq!(body["seed"], 42);
         assert_eq!(body["max_tokens"], 1536);
@@ -282,16 +285,18 @@ fn quality_gate_rejects_questions_and_duplicate_findings() {
 }
 
 #[test]
-fn question_only_opening_retries_before_peer_discussion() {
+fn question_only_opening_routes_immediately_without_polluting_advice() {
     let (server, config) = fixture(true, true);
     let (rx, _, dir) = launch(config);
     let (socket, first) = request(&server);
     assert!(first["messages"][0]["content"].as_str().unwrap().contains("Independently solve"));
     reply(socket, json!({"content":"@Strategist: Which test?"}));
-    let (socket, retry) = request(&server);
-    assert!(retry.to_string().contains("previous reply contained no independent finding"));
+    let (socket, peer) = request(&server);
+    assert!(peer["messages"][0]["content"].as_str().unwrap().starts_with("You are Strategist,"));
+    assert!(peer.to_string().contains("Reply to Practicality: Which test?"));
     reply(socket, json!({"content":"Test malformed input against the parser contract."}));
-    let (socket, _) = request(&server);
+    let (socket, opening) = request(&server);
+    assert!(opening["messages"][0]["content"].as_str().unwrap().starts_with("You are Strategist,"));
     reply(socket, json!({"content":"Use table-driven fixtures."}));
     let (socket, critic) = request(&server);
     assert!(!critic.to_string().contains("@Strategist: Which test?"));
@@ -310,7 +315,9 @@ fn bounded_reports_retain_directed_questions() {
     assert!(brief(&[("Strategist", Advice { text: report, partial: false })], 192).contains("@Critic: Is this safe?"));
     assert!(addressed("Mention @Critic: in passing").is_none());
     assert!(addressed("@SomeoneElse: Please reply").is_none());
-    assert!(addressed("@Critic: An old question\nFinal conclusion").is_none());
+    assert_eq!(addressed("@Critic: An earlier question\nFinal conclusion").map(|r| r.name), Some("Critic"));
+    assert_eq!(addressed("@Strategist, check the plan").map(|r| r.name), Some("Strategist"));
+    assert!(addressed("```\n@Critic: example\n```").is_none());
 }
 
 #[test]
@@ -592,6 +599,7 @@ fn local_team_smoke() {
     };
     fs::remove_dir(dir).unwrap();
     println!("{}", result.unwrap());
-    assert!(started.starts_with(&["Practicality".into(), "Strategist".into(), "Critic".into()]));
+    assert_eq!(started.first().map(String::as_str), Some("Practicality"));
+    assert!(MEMBERS.iter().all(|role| started.iter().any(|name| name == role.name)));
     assert!(completed > 0, "At least one advisor must provide useful advice.");
 }

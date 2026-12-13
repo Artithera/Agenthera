@@ -905,7 +905,7 @@ impl Agenthera {
                             ui.selectable_value(&mut team.opening, Opening::OnDemand, "On demand");
                         });
                         muted(ui, match team.opening {
-                            Opening::Full => "Practicality and Strategist propose solutions. Critic checks both. Local models run these requests in sequence.",
+                            Opening::Full => "Practicality and Strategist propose solutions. Critic checks both. A tagged advisor responds next, before the normal sequence resumes.",
                             Opening::Critic => "One independent risk review before Agenthera starts. Skip opening proposals and peer replies.",
                             Opening::OnDemand => "Agenthera starts immediately and consults members only when it asks a specific question.",
                         });
@@ -925,7 +925,7 @@ impl Agenthera {
                                 ui.add(egui::DragValue::new(&mut team.failure_reviews).range(0..=4));
                             }
                         });
-                        muted(ui, "Each reply uses one model request. Set peer replies to zero to skip followups. Successful tools never trigger reviews. Only Agenthera can use tools.");
+                        muted(ui, "Each reply uses one model request. Mentions immediately prioritize the named advisor within the reply budget. Set peer replies to zero to skip followups. Only Agenthera can use tools.");
                     });
                     group(ui, "Team system prompts", |ui| {
                         muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and follow a useful finding. Reasoning and replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
