@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Artithera and Agenthera contributors.
 // Licensed under AGPL-3.0-only with additional terms under Section 7.
 
-//! Fail closed command isolation. The host launches only the OS sandbox
-//! controller, never a model-selected executable.
+//! Fail closed command isolation by default. Windows host execution is a
+//! separate, explicitly approved mode.
 use crate::agent::{self, Event};
 use std::{
     fs, path::{Path, PathBuf}, process::{Child, Command, ExitStatus, Stdio},
@@ -198,6 +198,91 @@ fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::
         plan.description(), agent::display_path(&plan.cwd),
         stdout.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| "[Pipe unavailable]".into()),
         stderr.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| "[Pipe unavailable]".into())))
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HostPlan {
+    cwd: PathBuf, program: PathBuf, identity: PathBuf, args: Vec<String>,
+}
+
+#[cfg(windows)]
+impl HostPlan {
+    pub fn new(root: &Path, cwd: &Path, program: &str, args: &[String]) -> Result<Self, String> {
+        reject_broad_root(root)?;
+        if !cwd.starts_with(root) || cwd.canonicalize().ok().as_deref() != Some(cwd) { return Err("Invalid host command cwd.".into()); }
+        let name = program.to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        let mut candidates = Vec::new();
+        for base in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].into_iter()
+            .filter_map(std::env::var_os).map(PathBuf::from) {
+            let paths: &[&str] = match name {
+                "bash" | "sh" => &["Git/bin/bash.exe", "Programs/Git/bin/bash.exe"],
+                "git" => &["Git/cmd/git.exe", "Programs/Git/cmd/git.exe"],
+                "7z" => &["7-Zip/7z.exe"],
+                "cmake" => &["CMake/bin/cmake.exe"],
+                _ => &[],
+            };
+            candidates.extend(paths.iter().map(|path| base.join(path)));
+        }
+        if matches!(name, "bash" | "sh") {
+            if let Some(drive) = std::env::var_os("SystemDrive") {
+                candidates.push(PathBuf::from(format!(r"{}\msys64\usr\bin\bash.exe", drive.to_string_lossy())));
+            }
+        }
+        if name == "tar" {
+            if let Some(system) = std::env::var_os("SystemRoot") {
+                candidates.push(PathBuf::from(system).join("System32/tar.exe"));
+            }
+        }
+        let executable = candidates.into_iter().find(|p| p.is_file())
+            .or_else(|| agent::resolve_program(root, cwd, program).ok())
+            .ok_or_else(|| format!("Host executable {program:?} not found. Try an installed alternative, explicit .exe path, or approved package-manager command."))?;
+        let identity = executable.canonicalize().map_err(|e| e.to_string())?;
+        if !identity.is_file() || !identity.extension().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("exe")) {
+            return Err("Host execution requires a native Windows .exe; invoke scripts using Bash or PowerShell.".into());
+        }
+        Ok(Self { cwd: cwd.to_owned(), program: executable, identity, args: args.to_vec() })
+    }
+    pub fn description(&self) -> String {
+        format!("UNSANDBOXED HOST COMMAND. Runs as your Windows user; may access files outside the workspace, credentials and the network. Approve only if you trust this exact command.\nExecutable: {}\nResolved: {}\nWorking directory: {}\nArguments: {:?}",
+            agent::display_path(&self.program), agent::display_path(&self.identity), agent::display_path(&self.cwd), self.args)
+    }
+    pub fn run(&self, timeout: u64, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        if cancel.load(Ordering::Relaxed) { return Err("Host command cancelled.".into()); }
+        let _ = tx.send(Event::Activity(format!("Running approved host executable {}", agent::display_path(&self.program))));
+        let mut command = Command::new(&self.program);
+        command.current_dir(agent::display_path(&self.cwd)).args(&self.args).stdin(Stdio::null())
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x08000000);
+        let mut child = command.spawn().map_err(|e| format!("Cannot launch host command: {e}"))?;
+        let stdout = agent::capture(child.stdout.take().ok_or("Missing host stdout")?, tx.clone(), id, "stdout");
+        let stderr = agent::capture(child.stderr.take().ok_or("Missing host stderr")?, tx.clone(), id, "stderr");
+        let started = Instant::now();
+        let timeout = Duration::from_secs(timeout.clamp(10, 3600));
+        let exit = loop {
+            if cancel.load(Ordering::Relaxed) || started.elapsed() >= timeout {
+                // Best effort tree termination; detached processes may survive.
+                if let Some(system) = std::env::var_os("SystemRoot") {
+                    if let Ok(mut killer) = Command::new(PathBuf::from(system).join("System32/taskkill.exe"))
+                        .args(["/PID", &child.id().to_string(), "/T", "/F"]).stdin(Stdio::null())
+                        .stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x08000000).spawn() {
+                        let _ = wait_child(&mut killer, Duration::from_secs(5), &AtomicBool::new(false));
+                    }
+                }
+                let _ = child.kill(); let _ = child.wait();
+                return Err("Host command cancelled or timed out; process-tree termination attempted. Detached children may remain.".into());
+            }
+            match child.try_wait() {
+                Ok(Some(exit)) => break exit,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error.to_string()); }
+            }
+        };
+        Ok(format!("Exit: {exit}\nIsolation: none (explicitly approved Windows host)\nWorking directory: {}\nstdout:\n{}\nstderr:\n{}",
+            agent::display_path(&self.cwd), stdout.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| "[Output pipe still open]".into()),
+            stderr.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| "[Output pipe still open]".into())))
+    }
 }
 
 #[cfg(windows)]
