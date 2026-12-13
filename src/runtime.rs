@@ -43,6 +43,10 @@ impl CacheType {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpertPlacement { Default, FirstLayers, AllCpu }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -56,6 +60,15 @@ pub struct Settings {
     pub mtp_draft: u32,
     pub context: u32,
     pub gpu_layers: u32,
+    pub auto_fit: bool,
+    pub fit_margin: u32,
+    pub experts: ExpertPlacement,
+    pub cpu_expert_layers: u32,
+    pub expert_cache_mib: u32,
+    pub expert_cpu_percent: u32,
+    pub cpu_kv: bool,
+    pub micro_batch: u32,
+    pub prompt_threads: u32,
     pub threads: u32,
     pub batch: u32,
     pub flash: bool,
@@ -108,6 +121,9 @@ impl Default for Settings {
             model_dir: "models".into(), model_path: String::new(), projector_path: String::new(),
             auto_projector: true, projector_cpu: false, mtp: true, mtp_draft: 3,
             context: 4096, gpu_layers: 99,
+            auto_fit: false, fit_margin: 1024, experts: ExpertPlacement::Default,
+            cpu_expert_layers: 28, expert_cache_mib: 0, expert_cpu_percent: 0,
+            cpu_kv: false, micro_batch: 0, prompt_threads: 0,
             threads: std::thread::available_parallelism().map(|n| (n.get() / 2).max(1) as u32).unwrap_or(4),
             batch: 256, flash: false,
             cache_type_k: CacheType::F16, cache_type_v: CacheType::F16,
@@ -207,6 +223,9 @@ pub(crate) struct GgufInfo {
     pub projector: bool,
     pub projector_type: String,
     pub nextn: u64,
+    pub experts: u64,
+    pub active_experts: u64,
+    pub blocks: u64,
 }
 
 // Read metadata only, never map or allocate model weights. Bound header sizes,
@@ -237,7 +256,7 @@ fn read_gguf_info(path: &Path, identify_only: bool) -> Result<GgufInfo, String> 
         let count = u64le(&mut reader)?;
         if count > 65536 { return Err(std::io::Error::other("Too many GGUF metadata entries")); }
         let mut info = GgufInfo::default();
-        let mut nextn = Vec::new();
+        let mut counts = Vec::new();
         for _ in 0..count {
             let key = string(&mut reader,limit,true)?;
             let ty = u32le(&mut reader)?;
@@ -258,16 +277,26 @@ fn read_gguf_info(path: &Path, identify_only: bool) -> Result<GgufInfo, String> 
                     if elem == 8 { for _ in 0..len { string(&mut reader,limit,false)?; } }
                     else { skip(&mut reader, len * width(elem).ok_or_else(|| std::io::Error::other("Unsupported GGUF array type"))?,limit)?; }
                 }
-                4|10 if key.ends_with(".nextn_predict_layers") => {
+                4|10 if matches!(key.rsplit('.').next(), Some("nextn_predict_layers" | "expert_count" | "expert_used_count" | "block_count")) => {
                     let n = if ty == 4 { u32le(&mut reader)? as u64 } else { u64le(&mut reader)? };
-                    nextn.push((key,n));
+                    counts.push((key,n));
                 }
                 _ => skip(&mut reader,width(ty).ok_or_else(|| std::io::Error::other("Unsupported GGUF metadata type"))?,limit)?,
             }
             if reader.stream_position()? > limit { return Err(std::io::Error::other("GGUF metadata exceeds bounds")); }
             if identify_only && (info.projector || !info.architecture.is_empty()) { return Ok(info); }
         }
-        info.nextn = nextn.into_iter().find(|(k,_)| k == &format!("{}.nextn_predict_layers",info.architecture)).map_or(0,|(_,n)| n);
+        for (key, value) in counts {
+            let Some((arch, field)) = key.split_once('.') else { continue };
+            if arch != info.architecture { continue; }
+            match field {
+                "nextn_predict_layers" => info.nextn = value,
+                "expert_count" => info.experts = value,
+                "expert_used_count" => info.active_experts = value,
+                "block_count" => info.blocks = value,
+                _ => {}
+            }
+        }
         Ok(info)
     })();
     read.map_err(|e| format!("GGUF metadata {}: {e}",path.display()))
@@ -457,6 +486,59 @@ fn stopped(rx: &mpsc::Receiver<()>) -> bool {
     !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
 }
 
+impl Settings {
+    pub fn ornith_8gb(&mut self) {
+        self.context = 8192;
+        self.auto_fit = false;
+        self.gpu_layers = 99;
+        self.experts = ExpertPlacement::FirstLayers;
+        self.cpu_expert_layers = 28;
+        self.expert_cache_mib = 0;
+        self.batch = 256;
+        self.micro_batch = 128;
+        self.prompt_threads = 0;
+        self.cpu_kv = false;
+        self.cache_type_k = CacheType::F16;
+        self.cache_type_v = CacheType::F16;
+        self.flash = false;
+        self.mtp = true;
+        self.mtp_draft = 3;
+        self.auto_projector = false;
+        self.projector_path.clear();
+    }
+}
+
+fn configure_placement(cmd: &mut Command, s: &Settings, info: &GgufInfo) {
+    if s.auto_fit {
+        cmd.args(["--fit", "on", "--fit-target"]).arg(s.fit_margin.min(65536).to_string());
+    } else {
+        cmd.arg("--n-gpu-layers").arg(s.gpu_layers.to_string());
+    }
+    if s.micro_batch > 0 {
+        cmd.arg("--ubatch-size").arg(s.micro_batch.min(s.batch).to_string());
+    }
+    if s.prompt_threads > 0 {
+        cmd.arg("--threads-batch").arg(s.prompt_threads.min(256).to_string());
+    }
+    if s.cpu_kv { cmd.arg("--no-kv-offload"); }
+    if info.experts == 0 || (!s.auto_fit && s.gpu_layers == 0) { return; }
+    match s.experts {
+        ExpertPlacement::Default => return,
+        ExpertPlacement::AllCpu => { cmd.arg("--cpu-moe"); }
+        ExpertPlacement::FirstLayers => {
+            let mut layers = u64::from(s.cpu_expert_layers.clamp(1, 999));
+            if info.blocks > 0 { layers = layers.min(info.blocks); }
+            cmd.arg("--n-cpu-moe").arg(layers.to_string());
+        }
+    }
+    if s.expert_cache_mib > 0 {
+        cmd.arg("--moe-cache-mib").arg(s.expert_cache_mib.min(65536).to_string());
+        if s.expert_cpu_percent > 0 {
+            cmd.arg("--moe-cache-cpu-share").arg((s.expert_cpu_percent.min(100) as f64 / 100.).to_string());
+        }
+    }
+}
+
 fn configure_cache(cmd: &mut Command, settings: &Settings) {
     cmd.args(["--cache-type-k", settings.cache_type_k.as_str(),
         "--cache-type-v", settings.cache_type_v.as_str()]);
@@ -490,6 +572,10 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
     let vision = projector.is_some();
     let mut cmd = Command::new(&exe);
     let mtp = inference_options(&mut cmd, &settings, &info, projector.as_deref());
+    configure_placement(&mut cmd, &settings, &info);
+    if info.experts > 0 {
+        let _ = logs.try_send(format!("MoE: {} experts, {} active per token, {} blocks", info.experts, info.active_experts, info.blocks));
+    }
     let _ = logs.try_send(format!("Detected architecture: {}; MTP metadata layers: {}; MTP requested: {mtp}", info.architecture, info.nextn));
     if let Some(path) = &projector {
         let _ = logs.try_send(format!("Vision projector: {} ({})", path.display(), if settings.projector_cpu {"CPU"} else {"GPU default"}));
@@ -497,7 +583,6 @@ fn serve(settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Ev
     cmd.arg("--model").arg(&model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string(),
             "--ctx-size", &settings.context.to_string(),
-            "--n-gpu-layers", &settings.gpu_layers.to_string(),
             "--threads", &settings.threads.to_string(),
             "--batch-size", &settings.batch.to_string(),
             "--parallel", "1", "--jinja", "--alias", "agenthera-local"])
@@ -572,6 +657,63 @@ mod tests {
         let absolute = root.join("elsewhere.gguf");
         assert_eq!(resolve_from(&release, absolute.to_str().unwrap()), absolute);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ornith_preset_and_expert_placement() {
+        let dir = std::env::temp_dir().join(format!("agenthera-moe-{}", crate::history::new_id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let mut data = b"GGUF".to_vec();
+        data.extend(3u32.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        data.extend(6u64.to_le_bytes());
+        fn string(data: &mut Vec<u8>, value: &str) {
+            data.extend((value.len() as u64).to_le_bytes());
+            data.extend(value.as_bytes());
+        }
+        for (key, value) in [("expert_count",256u32), ("expert_used_count",8), ("block_count",41), ("nextn_predict_layers",1)] {
+            string(&mut data, &format!("qwen35moe.{key}"));
+            data.extend(4u32.to_le_bytes());
+            data.extend(value.to_le_bytes());
+        }
+        string(&mut data, "other.expert_count");
+        data.extend(10u32.to_le_bytes());
+        data.extend(99u64.to_le_bytes());
+        string(&mut data, "general.architecture");
+        data.extend(8u32.to_le_bytes());
+        string(&mut data, "qwen35moe");
+        fs::write(&path, data).unwrap();
+        let info = gguf_info(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!((info.experts, info.active_experts, info.blocks, info.nextn), (256,8,41,1));
+        let args = |s: &Settings, model: &GgufInfo| {
+            let mut cmd = Command::new("llama-server");
+            configure_placement(&mut cmd, s, model);
+            cmd.get_args().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let mut s: Settings = serde_json::from_str(r#"{"gpu_layers":17,"model_path":"keep.gguf","projector_path":"old.gguf"}"#).unwrap();
+        assert_eq!(args(&s, &info), ["--n-gpu-layers", "17"]);
+        s.ornith_8gb();
+        assert_eq!(s.model_path,"keep.gguf");
+        assert!(!s.auto_projector && s.projector_path.is_empty());
+        assert!(inference_options(&mut Command::new("llama-server"), &s, &info, None));
+        assert_eq!(args(&s, &info), ["--n-gpu-layers","99","--ubatch-size","128","--n-cpu-moe","28"]);
+        assert_eq!(args(&s, &GgufInfo::default()), ["--n-gpu-layers","99","--ubatch-size","128"]);
+        s.cpu_expert_layers = 65;
+        assert_eq!(args(&s, &info).last().unwrap(),"41");
+        s.gpu_layers = 0;
+        assert_eq!(args(&s, &info), ["--n-gpu-layers","0","--ubatch-size","128"]);
+        s.auto_fit = true;
+        s.experts = ExpertPlacement::AllCpu;
+        s.expert_cache_mib = 512;
+        s.expert_cpu_percent = 25;
+        s.micro_batch = 512;
+        s.prompt_threads = 6;
+        s.cpu_kv = true;
+        let loaded: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(args(&loaded, &info), ["--fit","on","--fit-target","1024","--ubatch-size","256",
+            "--threads-batch","6","--no-kv-offload","--cpu-moe","--moe-cache-mib","512","--moe-cache-cpu-share","0.25"]);
     }
 
     #[test]

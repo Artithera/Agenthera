@@ -6,7 +6,7 @@ use egui::{pos2, vec2, Rect, Ui, UiBuilder};
 
 const PAGES: [(&str, &str, &str); 8] = [
     ("Models", "Choose a provider and manage your model library.", "gguf vision projector server endpoint api key llama executable scan"),
-    ("Inference", "Tune hardware, context and sampling.", "temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens"),
+    ("Inference", "Tune hardware, context and sampling.", "temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens moe mixture experts ornith mtp vram fit microbatch kv"),
     ("Agent", "Set team mode, tool limits and permissions.", "team practicality strategist critic system prompts instructions approval auto review command isolation sandbox trust timeout parallel rounds batch screenshot preview revoke"),
     ("Workspace", "Choose a project folder and manage persistent memory.", "directory files refresh objectives"),
     ("Runtime logs", "Inspect output from the local model server.", "diagnostics errors console filter"),
@@ -655,6 +655,14 @@ impl Agenthera {
                     }
                     ui.add_enabled_ui(!busy && !active, |ui| {
                         group(ui, "Hardware and context", |ui| {
+                            let s = &mut self.runtime_settings;
+                            ui.checkbox(&mut s.auto_fit, "Let llama.cpp fit GPU layers to available VRAM");
+                            if s.auto_fit {
+                                ui.horizontal(|ui| {
+                                    ui.label("Reserve per GPU");
+                                    ui.add(egui::DragValue::new(&mut s.fit_margin).range(0..=65536).speed(64).suffix(" MiB"));
+                                });
+                            }
                             egui::Grid::new("hardware").spacing(vec2(18., 8.)).show(ui, |ui| {
                                 ui.label("Context tokens");
                                 ui.add(egui::DragValue::new(&mut self.runtime_settings.context).range(512..=262144).speed(256));
@@ -664,18 +672,29 @@ impl Agenthera {
                                     }
                                 });
                                 ui.end_row();
-                                ui.label("GPU layers");
-                                ui.add(egui::DragValue::new(&mut self.runtime_settings.gpu_layers).range(0..=999));
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut self.runtime_settings.gpu_layers, 0, "CPU only");
-                                    ui.selectable_value(&mut self.runtime_settings.gpu_layers, 99, "99 layers");
-                                });
-                                ui.end_row();
+                                if !self.runtime_settings.auto_fit {
+                                    ui.label("GPU layers");
+                                    ui.add(egui::DragValue::new(&mut self.runtime_settings.gpu_layers).range(0..=999));
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(&mut self.runtime_settings.gpu_layers, 0, "CPU only");
+                                        ui.selectable_value(&mut self.runtime_settings.gpu_layers, 99, "99 layers");
+                                    });
+                                    ui.end_row();
+                                }
                                 ui.label("CPU threads");
                                 ui.add(egui::DragValue::new(&mut self.runtime_settings.threads).range(1..=256));
                                 ui.end_row();
                                 ui.label("Batch size");
                                 ui.add(egui::DragValue::new(&mut self.runtime_settings.batch).range(32..=4096).speed(32));
+                                ui.end_row();
+                                let s = &mut self.runtime_settings;
+                                ui.label("Prompt threads");
+                                ui.add(egui::DragValue::new(&mut s.prompt_threads).range(0..=256));
+                                ui.label("0 uses CPU threads");
+                                ui.end_row();
+                                ui.label("Microbatch");
+                                ui.add(egui::DragValue::new(&mut s.micro_batch).range(0..=s.batch).speed(16));
+                                ui.label("0 uses runtime default");
                                 ui.end_row();
                                 for (label, cache) in [("K cache", &mut self.runtime_settings.cache_type_k), ("V cache", &mut self.runtime_settings.cache_type_v)] {
                                     ui.label(label);
@@ -689,6 +708,7 @@ impl Agenthera {
                                 }
                             });
                             muted(ui, "Longer contexts use more memory. Lower cache precision can save memory at a cost to quality.");
+                            ui.checkbox(&mut self.runtime_settings.cpu_kv, "Keep KV cache on CPU to save VRAM");
                             let required_flash = self.runtime_settings.cache_type_v.requires_flash();
                             if required_flash {
                                 let mut enabled = true;
@@ -704,6 +724,40 @@ impl Agenthera {
                 }
                 if self.config.managed {
                     ui.add_enabled_ui(!busy && !active, |ui| {
+                        group(ui, "Mixture of experts (MoE)", |ui| {
+                            use runtime::ExpertPlacement;
+                            let s = &mut self.runtime_settings;
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Apply Ornith 35B · 8 GiB preset").clicked() { s.ornith_8gb(); }
+                                muted(ui, "Text only · 8K context · 28 CPU expert layers · MTP 3");
+                            });
+                            muted(ui, "The preset resets hardware and cache options and clears the vision projector. It keeps your selected model and CPU thread count.");
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Expert weights");
+                                ui.selectable_value(&mut s.experts, ExpertPlacement::Default, "Runtime default");
+                                ui.selectable_value(&mut s.experts, ExpertPlacement::FirstLayers, "First layers on CPU");
+                                ui.selectable_value(&mut s.experts, ExpertPlacement::AllCpu, "All on CPU");
+                            });
+                            if s.experts != ExpertPlacement::Default {
+                                if s.experts == ExpertPlacement::FirstLayers {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Layers with CPU experts");
+                                        ui.add(egui::DragValue::new(&mut s.cpu_expert_layers).range(1..=999));
+                                    });
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("GPU expert cache");
+                                    ui.add(egui::DragValue::new(&mut s.expert_cache_mib).range(0..=65536).speed(64).suffix(" MiB"));
+                                    if s.expert_cache_mib > 0 {
+                                        ui.label("Cache misses handled by CPU");
+                                        ui.add(egui::DragValue::new(&mut s.expert_cpu_percent).range(0..=100).suffix("%"));
+                                    }
+                                });
+                                muted(ui, "More CPU layers save VRAM while attention can stay on the GPU. The optional expert cache uses extra VRAM. Set it to 0 to disable it.");
+                            }
+                            muted(ui, "Expert settings apply only to MoE models with GPU layers. They do not change how many experts the model uses per token.");
+                        });
                         group(ui, "Acceleration", |ui| {
                             ui.checkbox(&mut self.runtime_settings.mtp, "Enable native MTP when model metadata supports it");
                             ui.add_enabled_ui(self.runtime_settings.mtp, |ui| {
@@ -1004,6 +1058,8 @@ mod tests {
             assert!(page_matches(index, &name.to_lowercase()));
         }
         assert!(page_matches(1, "gpu cache"));
+        assert!(page_matches(1, "moe"));
+        assert!(page_matches(1, "ornith"));
         assert!(page_matches(2, "auto review"));
         assert!(page_matches(7, "font size"));
         assert!(!page_matches(0, "font size"));

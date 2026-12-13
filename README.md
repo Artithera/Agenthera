@@ -94,6 +94,16 @@ Use **Find settings** to locate a section by topic, such as GPU, approval or fon
 
 In **Inference**, the Focused, Balanced and Creative presets change only temperature and Top P. **Runtime logs** lets you filter and copy matching entries. Check copied logs for private details before sharing.
 
+### Running a mixture of experts model
+
+Unload the managed model before changing hardware options. For [Ornith 1.5 35B IQ3_XXS](https://huggingface.co/lavendercomputing/Ornith-1.5-35B-A3B-Heretic-MTP-APEX-GSQ-RCO-GGUF), select the GGUF in **Models**, then open **Inference → Mixture of experts (MoE)** and select **Apply Ornith 35B · 8 GiB preset**. Save settings and load the model. This text preset clears the projector selection and turns off automatic projector discovery. It keeps the selected model, CPU thread count and sampling preferences. To use vision, select the matching projector separately.
+
+The preset requests 99 GPU layers, keeps expert weights for the first 28 layers on CPU, uses 8192 context tokens, a batch of 256, a microbatch of 128 and F16 caches. Native MTP requests three draft tokens when supported by the model metadata. These settings apply to subsequent model loads until changed. Expert controls are skipped for dense models.
+
+* If VRAM is tight, increase the number of CPU expert layers or select **All on CPU**. This still lets attention run on the GPU. Lowering the microbatch can reduce temporary memory during prompt processing.
+* Automatic fitting lets llama.cpp choose the GPU layer count with a configurable memory reserve. Your explicit context size still applies.
+* The optional GPU expert cache uses additional VRAM for CPU resident experts. Start at zero. With a cache enabled, the CPU percentage controls how often the CPU handles cache misses after the cache fills. Older servers may lack these options.
+
 ## Documentation
 
 | I want to… | Guide |
