@@ -171,6 +171,7 @@ pub struct Completion {
     pub cached_tokens: Option<u64>,
     pub stats: Option<GenerationStats>,
     pub length_limited: bool,
+    pub discarded_tool_calls: bool,
     pub interrupted: Option<String>,
     pub deferred: bool,
 }
@@ -285,7 +286,8 @@ impl Decoder {
         self.text.content("", true, publish);
         if self.finish.as_deref() == Some("length") {
             let calls = self.completed_write_prefix();
-            return Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens, stats: self.stats, length_limited: true, ..Default::default() });
+            let discarded_tool_calls = self.calls.len() > calls.len();
+            return Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens, stats: self.stats, length_limited: true, discarded_tool_calls, ..Default::default() });
         }
         if !self.calls.is_empty() && !matches!(self.finish.as_deref(), Some("tool_calls" | "stop")) {
             return Err("Model did not finish generating tool calls. No incomplete calls were executed.".into());
@@ -372,7 +374,7 @@ pub fn read_agent_checked(
         };
         if calls.len() > MAX_CALLS { return Err("Model exceeded the per-request tool limit.".into()); }
         if choice["finish_reason"].as_str() == Some("length") {
-            return Ok(Completion { answer: text.answer, calls: Vec::new(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: true, ..Default::default() });
+            return Ok(Completion { answer: text.answer, discarded_tool_calls: !calls.is_empty(), usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: true, ..Default::default() });
         }
         if !calls.is_empty() && !matches!(choice["finish_reason"].as_str(), Some("tool_calls" | "stop")) {
             return Err("Incomplete tool calls were not executed.".into());
@@ -564,6 +566,7 @@ mod tests {
         let limited = read(source.as_bytes(), true, &AtomicBool::new(false), |_,_|{}).unwrap();
         assert!(limited.length_limited);
         assert!(limited.calls.is_empty());
+        assert!(limited.discarded_tool_calls);
     }
 }
 

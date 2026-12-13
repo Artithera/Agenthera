@@ -130,9 +130,22 @@ impl Speaker {
     }
 }
 
+#[derive(Clone)]
+struct Advice {
+    text: String,
+    partial: bool,
+}
+
+impl Advice {
+    fn recipient(&self) -> Option<&'static Role> {
+        // A question cut off mid sentence should not consume a peer turn.
+        if self.partial { None } else { addressed(&self.text) }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Discussion {
-    notes: Vec<(&'static str, String)>,
+    notes: Vec<(&'static str, Advice)>,
     turns: usize,
     evidence: String,
 }
@@ -186,8 +199,8 @@ impl Team<'_> {
         self.discussion.notes = reports;
         // Critic already saw the two opening proposals. Queue other questions
         // instead of dropping an earlier question when Critic also asks one.
-        let questions: Vec<_> = self.discussion.notes.iter().filter_map(|(name, text)| {
-            addressed(text).filter(|r| r.name != CRITIC.name)
+        let questions: Vec<_> = self.discussion.notes.iter().filter_map(|(name, note)| {
+            note.recipient().filter(|r| r.name != CRITIC.name)
                 .map(|role| (role, format!("Reply to {name}")))
         }).collect();
         if !questions.is_empty() {
@@ -229,7 +242,7 @@ impl Team<'_> {
                 self.discussion.evidence, brief(&self.discussion.notes, bytes));
             let messages = [json!({"role":"system"}), json!({"role":"user","content":prompt})];
             let Some(note) = self.advise(&speaker, &messages, None, "", &phase) else { continue };
-            if let Some(next) = addressed(&note).filter(|r| speaker.peers.contains(&r.name)) {
+            if let Some(next) = note.recipient().filter(|r| speaker.peers.contains(&r.name)) {
                 taken.push(next.name);
                 queue.push((next, format!("Reply to {}", role.name)));
             }
@@ -277,7 +290,7 @@ impl Team<'_> {
         Ok(if reply.is_empty() { "No additional advice available. Continue using verified evidence.".into() } else { reply })
     }
 
-    fn advise(&self, speaker: &Speaker, messages: &[Value], fallback: Option<&str>, proposals: &str, phase: &str) -> Option<String> {
+    fn advise(&self, speaker: &Speaker, messages: &[Value], fallback: Option<&str>, proposals: &str, phase: &str) -> Option<Advice> {
         let role = speaker.role;
         if self.cancel.load(Ordering::Relaxed) { return None; }
         let id = NEXT_SUBAGENT.fetch_add(1, Ordering::Relaxed);
@@ -296,17 +309,27 @@ impl Team<'_> {
             if let Some(n) = tokens { let _ = self.tx.send(Event::Tokens(n)); }
             if let Some(n) = completion_tokens { let _ = self.tx.send(Event::CompletionTokens(n)); }
             check_cancel(self.cancel)?;
-            if !c.calls.is_empty() || c.interrupted.is_some() || c.length_limited || c.answer.trim().is_empty() {
-                return Err("No complete text recommendation received. Contribution omitted.".into());
+            if !c.calls.is_empty() || c.discarded_tool_calls || c.interrupted.is_some() {
+                return Err("Expected a text reply without tool calls. Contribution omitted.".into());
             }
-            Ok(c.answer)
+            let text = c.answer.trim();
+            if text.is_empty() {
+                return Err(if c.length_limited { "Token limit reached before any reply text." }
+                    else { "No reply text received." }.into());
+            }
+            let partial = c.length_limited && !text.eq_ignore_ascii_case("PASS");
+            Ok(Advice { text: text.to_owned(), partial })
         });
-        let result = result.map(|note| note.trim().to_owned());
+        let detail = match &result {
+            Err(error) => error.clone(),
+            Ok(note) if note.partial => "Partial reply. Token limit reached.".into(),
+            Ok(_) => String::new(),
+        };
         let _ = self.tx.send(Event::SubagentFinished {
-            id, detail: result.as_ref().err().cloned().unwrap_or_default(), success: result.is_ok(),
+            id, detail, success: result.is_ok(),
             elapsed: started.elapsed(), tokens, completion_tokens,
         });
-        result.ok().filter(|s| !s.eq_ignore_ascii_case("PASS"))
+        result.ok().filter(|note| !note.text.eq_ignore_ascii_case("PASS"))
     }
 
     fn infer(&self, id: u64, speaker: &Speaker, history: &[Value], fallback: Option<&str>, proposals: &str)
@@ -318,10 +341,11 @@ impl Team<'_> {
         let latest = messages.iter_mut().rfind(|m| m["role"] == "user").ok_or("Missing team objective.")?;
         latest["content"] = json!(format!("{}{proposals}", latest["content"].as_str().unwrap_or("")));
         let mut context = Context::new(self.capacity, &messages, fallback.map(|s| format!("{s}{proposals}")));
-        let budget = output_budget(self.config.max_tokens).unwrap_or(512).min(512);
-        let prompt = context.prepare(&mut messages, &[], Some(budget), 0)?;
+        let budget = output_budget(self.config.max_tokens);
+        let prompt = context.prepare(&mut messages, &[], budget, 0)?;
         let mut request = model_request(self.config, &messages, false)?;
-        request["max_tokens"] = json!(budget.min(context.remaining_output(prompt)));
+        let remaining = context.remaining_output(prompt);
+        request["max_tokens"] = json!(budget.unwrap_or(remaining).min(remaining));
         check_cancel(self.cancel)?;
         let started = Instant::now();
         let response = model_post(self.http, self.config).send_string(&request.to_string())
@@ -349,11 +373,15 @@ impl Team<'_> {
     }
 }
 
-fn brief(reports: &[(&str, String)], limit: usize) -> String {
+fn brief(reports: &[(&str, Advice)], limit: usize) -> String {
     if reports.is_empty() { return String::new(); }
-    let advice: Vec<_> = reports.iter().map(|(name, text)| {
+    let advice: Vec<_> = reports.iter().map(|(name, report)| {
+        let text = &report.text;
         // Preserve a directed question even if its preceding rationale is long.
-        let note = if text.len() > limit && addressed(text).is_some() {
+        let note = if report.partial {
+            let label = "[Partial reply at token limit] ";
+            format!("{label}{}", excerpt(text, limit.saturating_sub(label.len())))
+        } else if text.len() > limit && report.recipient().is_some() {
             let question = text.trim_end().lines().last().unwrap_or("");
             let question = excerpt(question, limit * 2 / 3);
             format!("{}\n{question}", excerpt(text, limit - question.len() - 1))

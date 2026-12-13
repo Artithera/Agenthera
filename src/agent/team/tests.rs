@@ -53,8 +53,12 @@ fn request(server: &TcpListener) -> (TcpStream, Value) {
     (socket, serde_json::from_slice(&body).unwrap())
 }
 
-fn reply(mut socket: TcpStream, message: Value) {
-    let body = json!({"choices":[{"message":message,"finish_reason":"stop"}],
+fn reply(socket: TcpStream, message: Value) {
+    reply_with_reason(socket, message, "stop");
+}
+
+fn reply_with_reason(mut socket: TcpStream, message: Value, reason: &str) {
+    let body = json!({"choices":[{"message":message,"finish_reason":reason}],
         "usage":{"total_tokens":100,"completion_tokens":10}}).to_string();
     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
 }
@@ -135,14 +139,15 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
 
 #[test]
 fn external_proposals_overlap_and_only_answers_reach_the_lead() {
-    let (server, config) = fixture(false, true);
+    let (server, mut config) = fixture(false, true);
+    config.max_tokens = 1536;
     let (rx, _, dir) = launch(config);
     // Both connections must arrive before either proposal receives a response.
     let pair = [request(&server), request(&server)];
     for (socket, body) in pair {
         assert!(body.get("tools").is_none());
         assert_eq!(body["seed"], 42);
-        assert_eq!(body["max_tokens"], 512);
+        assert_eq!(body["max_tokens"], 1536);
         let system = body["messages"][0]["content"].as_str().unwrap();
         let note = if system.starts_with("You are Practicality,") { "Use fixture A" } else {
             assert!(system.starts_with("You are Strategist,"));
@@ -168,6 +173,66 @@ fn external_proposals_overlap_and_only_answers_reach_the_lead() {
     assert_eq!(events.iter().filter(|e| matches!(e, Event::SubagentFinished { success: true, tokens: Some(100), .. })).count(), 3);
     assert_eq!(events.iter().filter(|e| matches!(e, Event::InferenceMetrics(_))).count(), 4);
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Tokens(100))).count(), 4);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn unlimited_advisors_share_streamed_partial_text_without_scheduling_cut_off_questions() {
+    let (server, mut config) = fixture(true, true);
+    config.max_tokens = -1;
+    let capacity = u64::from(config.context_capacity);
+    let (rx, _, dir) = launch(config);
+    let (socket, _) = request(&server);
+    reply(socket, json!({"content":"PASS"}));
+    let (mut socket, strategist) = request(&server);
+    assert!(strategist.to_string().contains("You are Strategist,"));
+    let budget = strategist["max_tokens"].as_u64().unwrap();
+    assert!(budget > 512 && budget < capacity);
+    let text = "Check valid inputs first.\n@Practicality: Can we";
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+    writeln!(socket, "data: {}\n", json!({"choices":[{"index":0,"delta":{"content":text}}]})).unwrap();
+    writeln!(socket, "data: {}\n", json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}],
+        "usage":{"total_tokens":1238,"completion_tokens":512}})).unwrap();
+    write!(socket, "data: [DONE]\n\n").unwrap();
+    drop(socket);
+    for response in ["PASS", "Done"] {
+        let (socket, body) = request(&server);
+        assert_eq!(body["tools"].is_array(), response == "Done");
+        assert!(body["messages"][1]["content"].as_str().unwrap().contains("[Partial reply at token limit] Check valid inputs first."));
+        reply(socket, json!({"content":response}));
+    }
+    let events: Vec<_> = rx.iter().collect();
+    assert!(matches!(events.last(), Some(Event::Done(Ok(_)))));
+    assert!(events.iter().any(|e| matches!(e, Event::SubagentDelta { text: shown, .. } if shown == text)));
+    assert!(events.iter().any(|e| matches!(e, Event::SubagentFinished {
+        success: true, tokens: Some(1238), completion_tokens: Some(512), detail, ..
+    } if detail.contains("Partial reply"))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn small_output_limit_keeps_only_plain_text_advice() {
+    let (server, mut config) = fixture(true, true);
+    config.max_tokens = 64;
+    let (rx, _, dir) = launch(config);
+    for message in [
+        json!({"content":"discard this", "tool_calls":[{"type":"function","id":"bad",
+            "function":{"name":"write_file","arguments":"{"}}]}),
+        json!({"content":"", "reasoning_content":"private draft"}),
+        json!({"content":"Test input boundaries"}),
+    ] {
+        let (socket, body) = request(&server);
+        assert_eq!(body["max_tokens"], 64);
+        reply_with_reason(socket, message, "length");
+    }
+    let (socket, lead) = request(&server);
+    assert!(lead.to_string().contains("[Partial reply at token limit] Test input boundaries"));
+    assert!(!lead.to_string().contains("discard this"));
+    assert!(!lead.to_string().contains("private draft"));
+    reply(socket, json!({"content":"Done"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::SubagentFinished { success: false, .. })).count(), 2);
+    assert!(matches!(events.last(), Some(Event::Done(Ok(_)))));
     fs::remove_dir(dir).unwrap();
 }
 
@@ -199,7 +264,7 @@ fn managed_team_omits_failed_and_tool_calling_advisors() {
 #[test]
 fn bounded_reports_retain_directed_questions() {
     let report = format!("{}\n@Critic: Is this safe?", "evidence ".repeat(100));
-    assert!(brief(&[("Strategist", report)], 192).contains("@Critic: Is this safe?"));
+    assert!(brief(&[("Strategist", Advice { text: report, partial: false })], 192).contains("@Critic: Is this safe?"));
     assert!(addressed("Mention @Critic: in passing").is_none());
     assert!(addressed("@SomeoneElse: Please reply").is_none());
 }

@@ -63,6 +63,8 @@ Select **Team** beside the model picker before sending a message. **Practicality
 
 Team replies stream directly into chat, including directory paths and code snippets. Agenthera adds “Do not write full code” immediately after each member’s default or custom system prompt. This is guidance for the model. Only Agenthera has access to workspace tools.
 
+Each member uses **Maximum output tokens** within the remaining context. If the model reaches a token limit after producing text, Agenthera marks the reply as partial and shares the available advice. A partial reply cannot trigger another member’s turn.
+
 Open **Settings → Agent → Team system prompts** and expand a member’s name to edit their prompt. **Reset to default** restores that member’s instructions. A blank prompt also uses the default. Shared project instructions still apply. Select **Save settings** to keep edits after restarting.
 
 Team mode is off by default. The toggle applies to future chat messages across conversations. To keep it after restarting, use **Settings → Agent → Use team mode for chat** and select **Save settings**.

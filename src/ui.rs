@@ -1903,6 +1903,7 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
                     match &agent.result {
                         None if text.is_empty() => { ui.spinner(); }
                         Some(result) if !result.success => { ui.colored_label(RED, &result.detail); }
+                        Some(result) if !result.detail.is_empty() => muted(ui, &result.detail),
                         _ => {}
                     }
                 }
