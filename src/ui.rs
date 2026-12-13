@@ -2419,9 +2419,11 @@ mod activity_tests {
         let mut chat = session();
         chat.start_subagent(1, "Strategist".into(), "Assignment".into(), true);
         chat.subagent_delta(1, false, "@Critic: Ready?", Instant::now());
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             reply_bubble(ui, &mut cache, &chat.messages[0], 520.0, 32.0);
         });
+        // Headless test: no renderer owns these texture deltas.
+        output.textures_delta.clear();
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
         assert!(primitives.iter().any(|shape| match &shape.primitive {
             egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == MENTION_BLUE),
@@ -2459,9 +2461,11 @@ mod activity_tests {
         });
         chat.push_activity(Message::new("reasoning", "Continuing".into()));
         let saved: Session = serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap();
-        let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
             reply_bubble(ui, &mut CommonMarkCache::default(), &saved.messages[0], 480.0, 32.0);
         });
+        // Headless test: no renderer owns these texture deltas.
+        output.textures_delta.clear();
         for expected in ["Critic", "Pass"] {
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == expected)));
         }
@@ -2478,10 +2482,12 @@ mod activity_tests {
         let restored: Session = serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap();
         let ctx = egui::Context::default();
         let mut cache = CommonMarkCache::default();
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             reply_bubble(ui, &mut cache, &restored.messages[0], 600.0, 32.0);
             assert!(ui.min_rect().height() > 300.0);
         });
+        // Headless test: no renderer owns these texture deltas.
+        output.textures_delta.clear();
         let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t) => Some(t.galley.text()),
             _ => None,
@@ -2493,7 +2499,7 @@ mod activity_tests {
     #[test]
     fn team_avatars_are_distinct_and_match_their_chat_messages() {
         let render = |avatars: bool, width: f32| {
-            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(width);
                 team_roster(ui, avatars);
                 let mut chat = session();
@@ -2504,6 +2510,8 @@ mod activity_tests {
                     reply_bubble(ui, &mut cache, &chat.messages[i], width, if avatars { 32.0 } else { 0.0 });
                 }
             });
+            // Headless test: no renderer owns these texture deltas.
+            output.textures_delta.clear();
             output.shapes.into_iter().filter_map(|shape| match shape.shape {
                 egui::Shape::Circle(c) if c.radius >= 11.0 => Some((c.center, c.fill)),
                 _ => None,

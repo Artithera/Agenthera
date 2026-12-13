@@ -109,7 +109,12 @@ impl Context {
         let before = self.tokens(tool_bytes + sizes.iter().sum::<u64>());
         // Account for transient instructions and pixels before choosing history.
         let threshold = (self.capacity * 95 / 100).saturating_sub(extra);
-        let reserve = self.reserve(requested);
+        let preferred = self.reserve(requested);
+        // The reserve is a preference, not a minimum model output requirement.
+        // When the complete prompt already fits, keep it instead of dropping
+        // useful evidence just to reserve an arbitrary quarter of the window.
+        let minimum = preferred.min(256);
+        let reserve = preferred.min(threshold.saturating_sub(before + 1).max(minimum));
         if !self.force && before + reserve < threshold { return Ok(before); }
         self.force = false;
         let current = messages.iter().rposition(|m| role(m) == "user").ok_or("No current user objective in context.")?;
@@ -151,12 +156,14 @@ impl Context {
             self.push_note(describe_group(&messages[pair[0]..pair[1]]));
         }
         let mut after = self.tokens(base(self) + retained);
-        let reserve = if retained > 0 && self.tokens(fixed + retained) > target { minimum } else { reserve };
+        let mut reserve = if retained > 0 && self.tokens(fixed + retained) > target { minimum } else { reserve };
         while after + reserve >= threshold {
             if let Some(fallback) = self.fallback_user.take() {
                 self.original_user = fallback;
             } else if !self.notes.is_empty() {
                 self.notes.remove(0);
+            } else if reserve > minimum {
+                reserve = minimum;
             } else { break; }
             after = self.tokens(base(self) + retained);
         }
@@ -212,6 +219,20 @@ mod tests {
         assert!(context.prepare(&mut messages, &[], Some(512), 0).is_ok());
         assert_eq!(context.count(), 2);
     }
+    #[test]
+    fn small_context_keeps_valid_prompt_when_preferred_reserve_does_not_fit() {
+        let mut messages = vec![json!({"role":"system","content":"policy"}),
+            json!({"role":"user","content":"objective"})];
+        let tools = vec![json!({"schema":"x".repeat(9600)})];
+        let original = messages.clone();
+        let mut context = Context::new(4096, &messages, None);
+        let used = context.prepare(&mut messages, &tools, Some(2048), 0).unwrap();
+        assert!(used + 1024 >= 4096 * 95 / 100);
+        assert!(used + 256 < 4096 * 95 / 100);
+        assert_eq!(messages, original);
+        assert!(context.remaining_output(used) >= 256);
+    }
+
     #[test]
     fn huge_inventory_does_not_displace_original_request() {
         let mut messages = vec![json!({"role":"system","content":"policy"}),
