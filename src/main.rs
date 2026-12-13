@@ -22,6 +22,7 @@ mod agent_memory;
 mod editing;
 mod source;
 mod screenshot;
+mod web_browse;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

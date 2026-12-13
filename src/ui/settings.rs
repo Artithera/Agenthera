@@ -827,6 +827,10 @@ impl Agenthera {
                             "Sandbox commands run without network or host home access. There is no fallback to host execution."
                         });
                     });
+                    group(ui, "Web browsing", |ui| {
+                        ui.checkbox(&mut self.config.web_browsing,"Enable public web search and page reading");
+                        muted(ui,"Read-only HTTPS requests require approval; no browser account or API key is used. Search queries and page URLs are sent to external sites. Web content is untrusted.");
+                    });
                     group(ui, "Screenshot permissions", |ui| {
                         muted(ui, "Choose Always allow screenshots in a preview prompt to trust a workspace. Previews run outside the command sandbox. Save settings after revoking access.");
                         if self.config.screenshot_workspaces.is_empty() { muted(ui, "All workspaces require approval."); }
