@@ -47,6 +47,7 @@ pub struct Config {
     pub timeout_secs: u64,
     pub command_timeout_secs: u64,
     pub sandbox_workspace_writes: bool,
+    pub sandbox_show_desktop: bool,
     pub auto_approve_workspace: bool,
     pub screenshot_workspaces: Vec<PathBuf>,
     pub vision: bool,
@@ -67,7 +68,7 @@ impl Default for Config {
             workspace: std::env::current_dir().unwrap_or_default().display().to_string(),
             managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05, seed: None,
-            max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
+            max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, sandbox_show_desktop: false, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
             screenshot_workspaces: Vec::new(),
             team_prompts: Default::default(),
             vision: false, reasoning: true, team_mode: false, instructions: String::new(), review: review::Settings::default(), semantic: None,
@@ -1559,7 +1560,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 if existing(root, cwd_value)? != cwd || !plan.revalidate(root, &cwd, program, &args)? {
                     return Err("Command directory or executable changed before launch.".into());
                 }
-                let outcome = plan.run(config.command_timeout_secs, cancel, tx, activity_id);
+                let outcome = plan.run(config.command_timeout_secs, cancel, tx, activity_id, config.sandbox_show_desktop && config.semantic.is_none());
                 let _ = tx.send(Event::WorkspaceChanged(None));
                 return outcome;
             }
@@ -1616,7 +1617,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             if existing(root, cwd_value)? != cwd || !plan.revalidate(root, &cwd, program, &args)? {
                 return Err("Command directory or executable changed after review; submit a new command.".into());
             }
-            let outcome = plan.run(config.command_timeout_secs, cancel, tx, activity_id);
+            let outcome = plan.run(config.command_timeout_secs, cancel, tx, activity_id, config.sandbox_show_desktop && config.semantic.is_none());
             let _ = tx.send(Event::WorkspaceChanged(None));
             outcome
         }

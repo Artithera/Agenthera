@@ -821,7 +821,13 @@ impl Agenthera {
                             &mut self.config.sandbox_workspace_writes,
                             "Allow commands to modify the selected workspace",
                         );
-                        muted(ui, "Commands always run in a sandbox without network or host home access. If the sandbox is unavailable, commands cannot run.");
+                        muted(ui, "Sandbox commands run without network or host home access. There is no automatic fallback to host execution.");
+                        #[cfg(windows)]
+                        {
+                            ui.checkbox(&mut self.config.sandbox_show_desktop, "Open live Windows Sandbox desktop");
+                            muted(ui, "Opens a separate interactive desktop window when the VM is ready. System commands still run headlessly with streamed output. The window closes when the session ends.");
+                            muted(ui, "The agent may request host execution for installed tools, downloads and builds. Every host command requires explicit approval, even with workspace auto approval enabled.");
+                        }
                     });
                     group(ui, "Screenshot permissions", |ui| {
                         muted(ui, "Choose Always allow screenshots in a preview prompt to trust a workspace. Previews run outside the command sandbox. Save settings after revoking access.");

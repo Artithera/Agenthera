@@ -58,6 +58,8 @@ Expand a `read_file` card to compare the answer with the source. If the model on
 > [!IMPORTANT]
 > Workspace tools are approved automatically by default. Writes and sandboxed commands can change or delete project files. For manual review, turn off **Automatically approve workspace tools** and leave **Auto Review** off in **Settings → Agent**. Commands require [Windows Sandbox or Bubblewrap](https://github.com/Artithera/Agenthera/wiki/Command-Isolation).
 
+On Windows, `run_command` may explicitly request `backend: "host"` for installed tools (Git Bash, Git, 7-Zip, compilers, dependency downloads). Each host command requires manual approval and runs without isolation as your Windows user; never approve untrusted commands. The default remains the offline sandbox; there is no silent fallback. In **Settings → Agent → Command isolation**, enable **Open live Windows Sandbox desktop** to view the real VM in a separate interactive window. Startup and command progress stream in the tool activity and status; system-context commands remain headless. The window closes when the VM stops.
+
 Browser previews run outside the command sandbox. Choose **Approve once** for a single preview or **Always allow screenshots** for all HTML previews in the displayed workspace, including future chats. Only trust workspaces whose scripts you trust. Vision settings still control whether images go to the model. To remove a grant, open **Settings → Agent → Screenshot permissions**, select **Revoke** and save settings.
 
 ## Team mode

@@ -122,10 +122,12 @@ impl Plan {
     pub fn revalidate(&self, root: &Path, cwd: &Path, program: &str, args: &[String]) -> Result<bool, String> {
         Ok(*self == Self::new(root, cwd, program, args, self.writable)?)
     }
-    pub fn run(&self, timeout: u64, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
+    pub fn run(&self, timeout: u64, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64, show_desktop: bool) -> Result<String, String> {
         let _ = tx.send(Event::Activity(format!("Validating workspace for {}", self.description())));
+        let started = Instant::now();
         check_workspace(&self.root, cancel)?;
-        run_platform(self, Duration::from_secs(timeout.clamp(10, 3600)), cancel, tx, id)
+        let _ = tx.send(Event::Activity(format!("Workspace validated in {:.1}s; launching sandbox", started.elapsed().as_secs_f64())));
+        run_platform(self, Duration::from_secs(timeout.clamp(10, 3600)), cancel, tx, id, show_desktop)
     }
 }
 fn wait_child(child: &mut Child, timeout: Duration, cancel: &AtomicBool) -> Result<ExitStatus, String> {
@@ -187,7 +189,7 @@ fn linux_command(plan: &Plan) -> Command {
     cmd
 }
 #[cfg(target_os = "linux")]
-fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
+fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64, _show_desktop: bool) -> Result<String, String> {
     let mut cmd = linux_command(plan);
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         .map_err(|e| format!("Cannot launch Bubblewrap: {e}. No host command was executed."))?;
@@ -396,7 +398,7 @@ mod windows {
     // Fixed guest bootstrap. It never interprets model arguments as PowerShell
     // source. The VM writes only bounded output into a dedicated relay folder.
     const SCRIPT: &str = include_str!("sandbox_guest.ps1");
-    pub(super) fn run(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
+    pub(super) fn run(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64, show_desktop: bool) -> Result<String, String> {
         let temp = std::env::temp_dir().canonicalize().map_err(|e| e.to_string())?;
         let relay = temp.join(format!("agenthera-sandbox-{}", crate::history::new_id()));
         if relay.starts_with(&plan.root) { return Err("Sandbox control directory overlaps the workspace.".into()); }
@@ -417,18 +419,60 @@ mod windows {
         let xml = config(plan, &control, &results)?;
         let mut vm = Vm { launcher: plan.launcher.clone(), id: session_id(), stopped: false };
         let _ = tx.send(Event::Activity(format!("Starting isolated Windows Sandbox session {}", vm.id)));
+        let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox startup] Session: {}\nLauncher: {}\nGuest executable: {}\nWorkspace: {}\nMemory: 2048 MiB; network disabled; timeout: {}s\n", vm.id, agent::display_path(&vm.launcher), agent::display_path(&plan.program), agent::display_path(&plan.root), timeout.as_secs()), at: Instant::now() });
         let start = Instant::now();
         let operation = (|| {
-            let mut launch = control_command(&vm.launcher).args(["start", "--id", &vm.id, "--config", &xml]).spawn()
+            let mut launch = control_command(&vm.launcher).args(["start", "--id", &vm.id, "--config", &xml])
+                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
                 .map_err(|e| format!("Cannot start Windows Sandbox: {e}"))?;
-            let boot = wait_child(&mut launch, timeout, cancel)?;
-            if !boot.success() { return Err(format!("Windows Sandbox initialization failed: {boot}. Verify the feature and updated CLI are installed.")); }
+            let startup_out = agent::capture(launch.stdout.take().ok_or("Missing launcher stdout")?, tx.clone(), id, "sandbox start stdout");
+            let startup_err = agent::capture(launch.stderr.take().ok_or("Missing launcher stderr")?, tx.clone(), id, "sandbox start stderr");
+            let mut heartbeat = Instant::now();
+            let boot = loop {
+                if cancel.load(Ordering::Relaxed) || start.elapsed() >= timeout {
+                    let _ = launch.kill(); let _ = launch.wait();
+                    let diagnostic = startup_err.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+                    return Err(format!("Windows Sandbox startup {} after {:.1}s. Session: {}. Launcher diagnostics: {diagnostic}",
+                        if cancel.load(Ordering::Relaxed) { "cancelled" } else { "timed out" }, start.elapsed().as_secs_f64(), vm.id));
+                }
+                match launch.try_wait() {
+                    Ok(Some(exit)) => break exit,
+                    Ok(None) => {},
+                    Err(e) => { let _ = launch.kill(); let _ = launch.wait(); return Err(format!("Cannot poll sandbox launcher: {e}")); }
+                }
+                if heartbeat.elapsed() >= Duration::from_secs(5) {
+                    let text = format!("Sandbox startup: {:.0}/{}s elapsed; waiting for wsb start (PID {})", start.elapsed().as_secs_f64(), timeout.as_secs(), launch.id());
+                    let _ = tx.send(Event::Activity(text.clone()));
+                    let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox] {text}\n"), at: Instant::now() });
+                    heartbeat = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(100));
+            };
+            let out = startup_out.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+            let err = startup_err.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+            if !boot.success() { return Err(format!("Windows Sandbox initialization failed: {boot}. Session: {}. stdout: {out} stderr: {err}", vm.id)); }
+            let ready = format!("Sandbox ready in {:.1}s; session {}", start.elapsed().as_secs_f64(), vm.id);
+            let _ = tx.send(Event::Activity(ready.clone()));
+            let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox] {ready}\n"), at: Instant::now() });
             if cancel.load(Ordering::Relaxed) { return Err("Sandbox command cancelled.".into()); }
+            if show_desktop {
+                // Only the trusted controller receives the runtime-generated ID.
+                // This opens the actual remote desktop, not a host screen capture.
+                match control_command(&vm.launcher).args(["connect", "--id", &vm.id]).spawn() {
+                    Ok(mut viewer) => {
+                        let _ = tx.send(Event::ToolOutput { id, text: "[sandbox] Opening live desktop window. System commands remain headless; see streamed output below.\n".into(), at: Instant::now() });
+                        thread::spawn(move || { let _ = viewer.wait(); });
+                    }
+                    Err(error) => { let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox] Cannot open live desktop: {error}\n"), at: Instant::now() }); }
+                }
+            }
             let remaining = timeout.checked_sub(start.elapsed()).ok_or("Sandbox startup exceeded the command timeout.")?;
+            let _ = tx.send(Event::Activity(format!("Running guest command: {}", agent::display_path(&plan.program))));
             let mut child = control_command(&vm.launcher).args(["exec", "--id", &vm.id, "--run-as", "System", "--command",
                 r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\AgentheraControl\run.ps1"]).spawn()
                 .map_err(|e| format!("Cannot execute inside Windows Sandbox: {e}"))?;
             let began = Instant::now();
+            let mut heartbeat = Instant::now();
             let mut launcher_exit = None;
             let exit = loop {
                 if cancel.load(Ordering::Relaxed) || began.elapsed() >= remaining {
@@ -462,12 +506,18 @@ mod windows {
                 if launcher_exit.is_some_and(|s| !s.success()) {
                     return Err(format!("Windows Sandbox exec failed ({}); no guest completion record was received.", launcher_exit.unwrap()));
                 }
+                if heartbeat.elapsed() >= Duration::from_secs(5) {
+                    let _ = tx.send(Event::Activity(format!("Guest running: {:.0}/{}s; stdout {} B, stderr {} B; awaiting exit record", began.elapsed().as_secs_f64(), remaining.as_secs(), output[0].len(), output[1].len())));
+                    heartbeat = Instant::now();
+                }
                 thread::sleep(Duration::from_millis(150));
             };
             Ok(exit)
         })();
+        let _ = tx.send(Event::Activity(format!("Stopping sandbox session {}", vm.id)));
         let stopped = vm.stop();
         if let Err(error) = stopped { return Err(format!("{error}\nThe sandbox relay is retained at {}. No further host command was executed.", agent::display_path(&relay))); }
+        let _ = tx.send(Event::ToolOutput { id, text: format!("[sandbox] Session stopped; total {:.1}s\n", start.elapsed().as_secs_f64()), at: Instant::now() });
         let result = operation.and_then(|exit| {
             // Read the final pinned streams from their start. A guest error
             // may have replaced earlier partial stderr with its diagnostic.
@@ -526,15 +576,15 @@ mod windows {
     }
 }
 #[cfg(windows)]
-fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
-    windows::run(plan, timeout, cancel, tx, id)
+fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64, show_desktop: bool) -> Result<String, String> {
+    windows::run(plan, timeout, cancel, tx, id, show_desktop)
 }
 #[cfg(not(any(windows, target_os = "linux")))]
 fn platform_plan(_: &Path, _: &Path, _: &str) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
     Err("No operating system sandbox backend on this platform. Commands are disabled.".into())
 }
 #[cfg(not(any(windows, target_os = "linux")))]
-fn run_platform(_: &Plan, _: Duration, _: &AtomicBool, _: &mpsc::SyncSender<Event>, _: u64) -> Result<String, String> {
+fn run_platform(_: &Plan, _: Duration, _: &AtomicBool, _: &mpsc::SyncSender<Event>, _: u64, _: bool) -> Result<String, String> {
     Err("No supported sandbox backend.".into())
 }
 
@@ -551,7 +601,7 @@ mod tests {
         let args = ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'guest ready'"].map(String::from);
         let plan = Plan::new(&root, &root, "powershell", &args, false).unwrap();
         let (tx, _rx) = mpsc::sync_channel(32);
-        let result = plan.run(90, &AtomicBool::new(false), &tx, 1);
+        let result = plan.run(90, &AtomicBool::new(false), &tx, 1, false);
         fs::remove_dir(&root).unwrap();
         let output = result.unwrap();
         assert!(output.starts_with("Exit: exit code: 0\n") && output.contains("guest ready"), "{output}");
@@ -567,7 +617,7 @@ mod tests {
         let args = [ "-NoProfile", "-NonInteractive", "-Command", "exit 7" ].map(String::from);
         let plan = Plan::new(&root, &root, "powershell", &args, false).unwrap();
         let (tx, _rx) = mpsc::sync_channel(32);
-        let result = plan.run(90, &AtomicBool::new(false), &tx, 1);
+        let result = plan.run(90, &AtomicBool::new(false), &tx, 1, false);
         fs::remove_dir(&root).unwrap();
         let output = result.unwrap();
         assert!(output.starts_with("Exit: exit code: 7\n"), "{output}");
