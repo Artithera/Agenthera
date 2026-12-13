@@ -268,6 +268,11 @@ impl HostPlan {
             command.env("GIT_CEILING_DIRECTORIES",agent::display_path(parent));
         }
         for variable in ["GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE"] { command.env_remove(variable); }
+        // Git Bash/MSYS login profiles can otherwise change the current directory.
+        command.env("CHERE_INVOKING","1");
+        if self.program.file_name().is_some_and(|name|matches!(name.to_string_lossy().to_ascii_lowercase().as_str(),"bash.exe"|"sh.exe")) {
+            command.env_remove("BASH_ENV").env_remove("ENV");
+        }
         command.current_dir(agent::display_path(&self.cwd)).args(&self.args).stdin(Stdio::null())
             .stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x08000000);
         let mut child = command.spawn().map_err(|e| format!("Cannot launch host command: {e}"))?;
