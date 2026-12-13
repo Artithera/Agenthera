@@ -3182,6 +3182,75 @@ mod tests {
     }
 
     #[test]
+    fn every_command_review_is_independent_of_file_auto_approval(){
+        use std::io::{BufRead,BufReader,Read,Write};
+        let dir=std::env::temp_dir().join(format!("agenthera-review-gate-{}",crate::history::new_id()));
+        fs::create_dir_all(dir.join("workspace")).unwrap();
+        let root=dir.join("workspace").canonicalize().unwrap();
+        let executable=dir.join(if cfg!(windows){"git.exe"}else{"git"});
+        fs::write(&executable,b"fixture, not executed").unwrap();
+        for decision in ["accept","deny","ask"] {
+            let server=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
+            server.set_nonblocking(true).unwrap();
+            let config=Config{endpoint:format!("http://{}",server.local_addr().unwrap()),..Default::default()};
+            assert!(config.auto_approve_workspace);
+            assert!(!config.review.enabled);
+            let (tx,rx)=mpsc::sync_channel(128);
+            let (done,results)=mpsc::sync_channel(1);
+            let root=root.clone();let executable=executable.clone();
+            let worker=thread::spawn(move||{
+                let cancel=AtomicBool::new(false);
+                let result=review_command(&config,&root,&root,"git",&["--version".to_owned()],"Inspect installed Git",
+                    &executable,true,"Fixture execution plan",&tx,&cancel,1,&Mutex::new(()));
+                let _=done.send(result);
+            });
+            let start=Instant::now();
+            let mut socket=loop{
+                match server.accept(){
+                    Ok((socket,_))=>break socket,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && start.elapsed()<Duration::from_secs(5)=>thread::sleep(Duration::from_millis(5)),
+                    Err(e)=>panic!("Review did not spawn: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader=BufReader::new(&mut socket);
+            let mut length=0;
+            loop{
+                let mut line=String::new();reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty(){break;}
+                if let Some(value)=line.to_ascii_lowercase().strip_prefix("content-length: "){length=value.trim().parse::<usize>().unwrap();}
+            }
+            let mut bytes=vec![0;length];reader.read_exact(&mut bytes).unwrap();
+            let body:Value=serde_json::from_slice(&bytes).unwrap();
+            assert!(body.get("tools").is_none());
+            assert!(body["messages"][0]["content"].as_str().unwrap().contains("independent CLI risk reviewer"));
+            let request:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(request["arguments"],json!(["--version"]));
+            assert_eq!(request["execution_plan"],"Fixture execution plan");
+            let verdict=json!({"risk":"low","decision":decision,"reason":"Fixture verdict"}).to_string();
+            let answer=json!({"choices":[{"message":{"content":verdict},"finish_reason":"stop"}]}).to_string();
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",answer.len()).unwrap();
+            drop(socket);
+            let mut spawned=false;let mut prompted=false;
+            for event in rx{
+                match event{
+                    Event::SubagentStarted{title,..}=>{assert_eq!(title,"CLI Auto Review");spawned=true;}
+                    Event::Approval{reply,..}=>{prompted=true;reply.send(false).unwrap();}
+                    _=>{}
+                }
+            }
+            let result=results.recv_timeout(Duration::from_secs(5)).unwrap();
+            worker.join().unwrap();
+            assert!(spawned);
+            assert_eq!(prompted,decision=="ask");
+            assert_eq!(result.is_ok(),decision=="accept");
+            if decision=="deny"{assert!(result.unwrap_err().starts_with("Independent reviewer denied command."));}
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn workspace_auto_approval_covers_config_files_and_rejects_escapes() {
         let dir = std::env::temp_dir().join(format!("agenthera-autoapprove-{}", crate::history::new_id()));
         fs::create_dir_all(dir.join("workspace")).unwrap();

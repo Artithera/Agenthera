@@ -303,6 +303,23 @@ mod tests {
     }
 
     #[test]
+    fn resolved_policy_requires_verified_identity_and_explicit_build_trust(){
+        let dir=std::env::temp_dir().join(format!("agenthera-policy-{}",crate::history::new_id()));
+        std::fs::create_dir_all(dir.join("workspace")).unwrap();
+        let root=dir.join("workspace").canonicalize().unwrap();
+        let binary=dir.join(if cfg!(windows){"cmake.exe"}else{"cmake"});
+        std::fs::write(&binary,b"fixture").unwrap();
+        let settings=Settings::default();
+        assert!(resolved_command(settings,&root,&root,"cmake",&args(&["--version"]),&binary,true).auto_approved);
+        assert!(!resolved_command(settings,&root,&root,"cmake",&args(&["--version"]),&binary,false).auto_approved);
+        assert!(!resolved_command(settings,&root,&root,"cmake",&args(&["--build","."]),&binary,true).auto_approved);
+        assert!(resolved_command(enabled(),&root,&root,"cmake",&args(&["--build","."]),&binary,true).auto_approved);
+        assert!(!resolved_command(enabled(),&root,&root,"cmake",&args(&["--build","../outside"]),&binary,true).auto_approved);
+        assert!(!resolved_command(enabled(),&root,&root,"bash",&args(&["-c","anything"]),&binary,true).auto_approved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn assesses_command_risk() {
         let root = std::env::current_dir().unwrap().canonicalize().unwrap();
         for (program, argv, risk) in [
