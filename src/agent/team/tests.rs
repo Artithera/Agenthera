@@ -23,7 +23,9 @@ fn fixture(managed: bool, team_mode: bool) -> (TcpListener, Config) {
     server.set_nonblocking(true).unwrap();
     let config = Config {
         endpoint: format!("http://{}", server.local_addr().unwrap()), managed, team_mode,
-        max_rounds: 1, seed: Some(42), ..Default::default()
+        // These integration tests exercise advisor behavior, not context
+        // exhaustion. Tool schemas grow independently of the test fixture.
+        context_capacity: 8192, max_rounds: 1, seed: Some(42), ..Default::default()
     };
     (server, config)
 }
@@ -291,9 +293,6 @@ fn mentions_respect_remaining_turns_even_across_stream_chunks() {
 #[test]
 fn advisors_follow_evidence_answer_peers_and_handle_direct_questions() {
     let (server, mut config) = fixture(true, true);
-    // Exercise the advisory exchange with sufficient room for optional advice.
-    // Small-context recovery has its own context tests.
-    config.context_capacity = 8192;
     config.max_rounds = 4;
     let (rx, _, dir) = launch(config);
     let advisor = |name: &str, expected: &str, answer: &str| {
@@ -353,7 +352,9 @@ fn legacy_settings_stay_solo_and_team_preference_round_trips() {
     assert!(!legacy.team_mode);
     let saved = serde_json::to_string(&Config { team_mode: true, ..legacy }).unwrap();
     assert!(serde_json::from_str::<Config>(&saved).unwrap().team_mode);
-    let (server, config) = fixture(true, false);
+    let (server, mut config) = fixture(true, false);
+    // Preserve a real default-context smoke test with the full tool schema.
+    config.context_capacity = Config::default().context_capacity;
     let (rx, _, dir) = launch(config);
     let (socket, lead) = request(&server);
     assert!(lead["tools"].is_array());
