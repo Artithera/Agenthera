@@ -94,6 +94,13 @@ struct ToolCard {
     #[serde(skip)]
     finished_lines: Option<usize>,
 }
+impl ToolCard {
+    // Preserve the complete review in history/debug exports, but present a
+    // single visible review when its independent reviewer is attached.
+    fn standalone_review(&self) -> Option<&str> {
+        if self.reviewers.is_empty() { self.review.as_deref() } else { None }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct SubagentCard {
     id: u64,
@@ -1371,7 +1378,7 @@ impl Agenthera {
                                                     else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
                                                     else { None };
                                                 activity_body_sized(ui, height, |ui| {
-                                                    if let Some(review) = &tool.review {
+                                                    if let Some(review) = tool.standalone_review() {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
                                                     }
@@ -1582,7 +1589,7 @@ fn review_activity(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &mut
             let decision = result.detail.lines().rev().find_map(|line| line.strip_prefix("Policy outcome: "));
             let (status, color) = match decision {
                 Some("Auto approved") => ("Auto approved", GREEN),
-                Some("Manual approval required") => ("Awaiting confirmation", PURPLE),
+                Some("Manual approval required") => ("Manual approval required", PURPLE),
                 Some("Denied") => ("Denied", RED),
                 _ => ("Completed", GREEN),
             };
@@ -1594,26 +1601,48 @@ fn review_activity(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &mut
         &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()),
         color, None, message.meter.label(false).as_deref());
     if message.expanded {
-        activity_body_sized(ui, Some(REASONING_ACTIVITY_MAX_HEIGHT), |ui| {
-            if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
-            muted(ui, "Assigned task");
-            plain_output(ui, "subagent_task", &message.text);
-            if !agent.reasoning.is_empty() {
-                muted(ui, "Reasoning");
-                activity_text(ui, cache, &agent.reasoning);
+        // The finished verdict is the primary content. Never put it below
+        // diagnostic text in an automatically bottom-scrolled region.
+        if let Some(result) = &agent.result {
+            if !result.detail.is_empty() {
+                plain_output(ui, "subagent_result", &result.detail);
             }
-            if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
-                muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Raw model output" });
-                highlighted_output(ui, "subagent_response", &agent.response, Some("json"));
-            }
-            if let Some(result) = &agent.result {
-                if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
-                if !result.detail.is_empty() {
-                    muted(ui, "Review result");
-                    plain_output(ui, "subagent_result", &result.detail);
-                }
-            }
-        });
+        } else {
+            ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); });
+        }
+        let live = agent.result.is_none();
+        if live && (!agent.reasoning.is_empty() || !agent.response.is_empty()) {
+            egui::ScrollArea::vertical().id_salt("review_live")
+                .max_height(REASONING_ACTIVITY_MAX_HEIGHT).auto_shrink([false, true])
+                .stick_to_bottom(true).show(ui, |ui| {
+                    if !agent.reasoning.is_empty() {
+                        activity_text(ui, cache, &agent.reasoning);
+                    }
+                    if !agent.response.is_empty() {
+                        highlighted_output(ui, "subagent_live_response", &agent.response, Some("json"));
+                    }
+                });
+        }
+        egui::CollapsingHeader::new("Review details").id_salt("review_details")
+            .default_open(false).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("review_diagnostics")
+                    .max_height(REASONING_ACTIVITY_MAX_HEIGHT).auto_shrink([false, true])
+                    .stick_to_bottom(false).show(ui, |ui| {
+                        if let Some(result) = &agent.result {
+                            if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
+                        }
+                        muted(ui, "Assigned task");
+                        plain_output(ui, "subagent_task", &message.text);
+                        if !live && !agent.reasoning.is_empty() {
+                            muted(ui, "Reasoning");
+                            activity_text(ui, cache, &agent.reasoning);
+                        }
+                        if !live && !agent.response.is_empty() {
+                            muted(ui, "Raw model output");
+                            highlighted_output(ui, "subagent_response", &agent.response, Some("json"));
+                        }
+                    });
+            });
     }
 }
 
@@ -2795,6 +2824,11 @@ mod activity_tests {
         chat.attach_subagent(20, "CLI Auto Review".into(), "First command".into(), false, Some(10));
         chat.attach_subagent(21, "CLI Auto Review".into(), "Second command".into(), false, Some(11));
         assert_eq!(chat.messages.len(), 2);
+        chat.active_tool(10).unwrap().review = Some("Duplicate policy diagnostics".into());
+        assert!(chat.active_tool(10).unwrap().standalone_review().is_none());
+        chat.start_tool(12, "Legacy tool".into(), "{}".into());
+        chat.active_tool(12).unwrap().review = Some("Legacy review".into());
+        assert_eq!(chat.active_tool(12).unwrap().standalone_review(), Some("Legacy review"));
         chat.subagent_delta(21, true, "Second reasoning", Instant::now());
         chat.subagent_delta(20, false, "First verdict", Instant::now());
         chat.finish_subagent(20, SubagentResult {
