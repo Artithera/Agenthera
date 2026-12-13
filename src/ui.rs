@@ -1832,16 +1832,27 @@ fn render_edit_preview(ui: &mut egui::Ui, preview: &EditPreview, patch: bool) {
 const MENTION_BLUE: Color32 = Color32::from_rgb(91, 175, 255);
 const MENTION_TARGET: &str = "#agenthera-team-mention";
 
+fn team_markdown_parser(text: &str) -> pulldown_cmark::Parser<'_> {
+    use pulldown_cmark::{Options, Parser};
+    Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS)
+}
+
+fn team_markdown_needs_width(text: &str) -> bool {
+    use pulldown_cmark::{Event, Tag};
+    team_markdown_parser(text).any(|event| matches!(event,
+        Event::Start(Tag::CodeBlock(_) | Tag::Table(_))))
+}
+
 // Use an internal CommonMark link hook to style mentions without opening URLs
 // or changing the original text used for routing, persistence and export.
 fn mention_markdown(text: &str) -> std::borrow::Cow<'_, str> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    use pulldown_cmark::{Event, Tag, TagEnd};
     if !text.contains('@') { return text.into(); }
     let mut output = String::new();
     let mut copied = 0;
     let mut skip = 0;
     let word = |c: char| c.is_alphanumeric() || c == '_';
-    for (event, span) in Parser::new(text).into_offset_iter() {
+    for (event, span) in team_markdown_parser(text).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => skip += 1,
             Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => skip -= 1,
@@ -1877,8 +1888,14 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
         None => ("Agenthera", message.text.as_str(), PURPLE),
     };
     let maximum = (width * 0.76).min((width - avatar - ui.spacing().item_spacing.x).max(1.0));
-    let bubble = message_bubble_width(ui, text, maximum)
-        .max(message_bubble_width(ui, label, maximum).max(112.0).min(maximum));
+    // Code and tables need the available chat width, rather than the width
+    // of individual Markdown source lines. This also applies during streaming.
+    let bubble = if advisor.is_some() && team_markdown_needs_width(text) {
+        maximum
+    } else {
+        message_bubble_width(ui, text, maximum)
+            .max(message_bubble_width(ui, label, maximum).max(112.0).min(maximum))
+    };
     ui.horizontal_top(|ui| {
         if avatar > 0.0 {
             if advisor.is_some() { crate::profile::advisor(ui, label, avatar); }
@@ -1890,14 +1907,19 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
             card().inner_margin(10).show(ui, |ui| {
                 ui.set_max_width((bubble - 22.0).max(1.0));
                 ui.label(RichText::new(label).strong().color(color));
-                if advisor.is_some() && text.contains('@') {
-                    cache.add_link_hook(MENTION_TARGET);
-                    ui.visuals_mut().hyperlink_color = MENTION_BLUE;
-                    ui.visuals_mut().override_text_color = None;
-                    ui.visuals_mut().widgets.noninteractive.fg_stroke.color = TEXT;
-                    render_message(ui, cache, &mention_markdown(text));
-                } else if !text.is_empty() {
-                    render_message(ui, cache, text);
+                if !text.is_empty() {
+                    // Share the assistant's full Markdown viewer for live and
+                    // restored team responses, including syntax-highlighted code.
+                    // The mention pass only decorates prose, never raw code.
+                    let markdown = if advisor.is_some() { mention_markdown(text) }
+                        else { std::borrow::Cow::Borrowed(text) };
+                    if matches!(&markdown, std::borrow::Cow::Owned(_)) {
+                        cache.add_link_hook(MENTION_TARGET);
+                        ui.visuals_mut().hyperlink_color = MENTION_BLUE;
+                        ui.visuals_mut().override_text_color = None;
+                        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = TEXT;
+                    }
+                    render_message(ui, cache, &markdown);
                 }
                 if let Some(agent) = advisor {
                     match &agent.result {
@@ -2409,6 +2431,47 @@ mod activity_tests {
         assert_eq!(mention_markdown(literal), literal);
         let code = "\u{60}@Critic\u{60}\n\n    @Strategist: sample";
         assert_eq!(mention_markdown(code), code);
+    }
+
+    #[test]
+    fn team_markdown_preserves_code_links_and_table_mentions() {
+        let text = "| Owner | Status |\n| --- | --- |\n| @Critic | **Ready** |\n\n```rust\n// @Strategist\n```\n\n[@Practicality](https://example.org)\n";
+        let markdown = mention_markdown(text);
+        assert_eq!(markdown.matches(MENTION_TARGET).count(), 1);
+        assert!(markdown.contains("// @Strategist"));
+        assert!(markdown.contains("[@Practicality](https://example.org)"));
+        assert!(team_markdown_needs_width(text));
+        assert!(team_markdown_needs_width("```rust\nlet n = 1;"));
+        assert!(!team_markdown_needs_width("**Ready**\n\n- Next step"));
+    }
+
+    #[test]
+    fn team_markdown_renders_while_streaming_and_after_history_restore() {
+        let mut chat = session();
+        chat.start_subagent(1, "Critic".into(), "Assignment".into(), true);
+        chat.subagent_delta(1, false, "## Heading sample\n\n**Bold sample**\n\n- List sample\n\n", Instant::now());
+        let ctx = egui::Context::default();
+        let mut cache = CommonMarkCache::default();
+        let mut render = |message: &Message| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                reply_bubble(ui, &mut cache, message, 640.0, 32.0);
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>().join("\n")
+        };
+        let streaming = render(&chat.messages[0]);
+        for expected in ["Heading sample", "Bold sample", "List sample"] {
+            assert!(streaming.contains(expected), "{streaming}");
+        }
+        assert!(!streaming.contains("## Heading") && !streaming.contains("**Bold"));
+        chat.subagent_delta(1, false, "```rust\nlet answer = 42;\n```", Instant::now());
+        let restored: Session = serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap();
+        let saved = render(&restored.messages[0]);
+        assert!(saved.contains("Heading sample") && saved.contains("let answer"), "{saved}");
+        assert!(!saved.contains("```rust"));
     }
 
     #[test]

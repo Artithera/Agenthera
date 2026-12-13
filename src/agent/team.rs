@@ -41,7 +41,7 @@ pub(crate) const MEMBERS: [&Role; 3] = [&PRACTICALITY, &STRATEGIST, &CRITIC];
 impl Role {
     pub fn default_prompt(&self) -> String {
         format!("You are {}, an advisor to Agenthera. {}\n\n\
-            Keep advice relevant to this task and under 60 words. Opening proposals must give a concrete recommendation, not just ask a question. Do not debate routine implementation choices. \
+            Keep advice relevant to this task and under 60 words. Use Markdown for emphasis, lists, headings and short fenced code examples where useful. Opening proposals must give a concrete recommendation, not just ask a question. Do not debate routine implementation choices. \
             Address peers by name when responding. Prioritize the latest tool result over previous opinions; distinguish observed facts from hypotheses. Do not infer missing page content from a failed compound text assertion, or compare rendered character count with source bytes. \
             To request a specific peer reply, end with one line in the format @Name: question. \
             Use only an available peer named in the current turn. Ask only when a reply helps. \
