@@ -309,7 +309,7 @@ impl Team<'_> {
         let detail = if role.custom_prompt(self.config).is_some() { phase.to_owned() }
             else { format!("{phase}\n{}", role.assignment) };
         let _ = self.tx.send(Event::SubagentStarted {
-            id, title: role.name.into(), detail, advisor: true,
+            id, title: role.name.into(), detail, advisor: true, parent_tool: None,
         });
         let mut tokens = None;
         let mut completion_tokens = None;

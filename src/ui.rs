@@ -79,6 +79,8 @@ struct Message {
 struct ToolCard {
     id: u64, title: String, name: String, draft: bool, live_output: String,
     output: Option<String>, success: bool, review: Option<String>, output_meter: StreamMeter,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reviewers: Vec<Message>,
     // Preserve structured streamed arguments when the card replaces them with
     // a short display description. Large source previews already retain content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,7 +177,7 @@ impl Session {
     // old incomplete call after restart; only its display state is restored.
     fn recover(&mut self) -> bool {
         let interrupted = self.run.running || self.messages.iter().any(|m|
-            m.tool.as_ref().is_some_and(|t| t.output.is_none()) ||
+            m.tool.as_ref().is_some_and(|t| t.output.is_none() || t.reviewers.iter().any(|r| r.subagent.as_ref().is_some_and(|a| a.result.is_none()))) ||
             m.subagent.as_ref().is_some_and(|a| a.result.is_none()));
         if interrupted {
             if let Some(index) = self.run.partial_answer.take() {
@@ -217,7 +219,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter,
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
-                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
             });
         }
     }
@@ -247,7 +249,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
-                    output: None, success: false, review: None, output_meter: StreamMeter::default(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
+                    output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
             });
         }
     }
@@ -268,14 +270,39 @@ impl Session {
     }
 
     fn start_subagent(&mut self, id: u64, title: String, detail: String, advisor: bool) {
-        self.push_activity(Message {
+        self.attach_subagent(id, title, detail, advisor, None);
+    }
+
+    fn attach_subagent(&mut self, id: u64, title: String, detail: String, advisor: bool, parent_tool: Option<u64>) {
+        let review = Message {
             role: "subagent".into(), text: detail, tool: None, expanded: true, meter: StreamMeter::default(),
             subagent: Some(SubagentCard { id, title, advisor, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None }),
-        });
+        };
+        if let Some(parent) = parent_tool {
+            if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == parent && t.output.is_none())) {
+                message.expanded = true;
+                message.tool.as_mut().unwrap().reviewers.push(review);
+                return;
+            }
+        }
+        // Standalone advisors and unmatched events retain their own cards.
+        self.push_activity(review);
+    }
+
+    fn active_subagent(&mut self, id: u64) -> Option<&mut Message> {
+        for message in self.messages.iter_mut().rev() {
+            if message.subagent.as_ref().is_some_and(|a| a.id == id && a.result.is_none()) { return Some(message); }
+            if let Some(tool) = &mut message.tool {
+                if let Some(review) = tool.reviewers.iter_mut().rev().find(|r| r.subagent.as_ref().is_some_and(|a| a.id == id && a.result.is_none())) {
+                    return Some(review);
+                }
+            }
+        }
+        None
     }
 
     fn subagent_delta(&mut self, id: u64, reasoning: bool, text: &str, at: Instant) {
-        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.subagent.as_ref().is_some_and(|a| a.id == id && a.result.is_none())) {
+        if let Some(message) = self.active_subagent(id) {
             message.meter.add(text.len(), at);
             let agent = message.subagent.as_mut().unwrap();
             if reasoning { agent.reasoning.push_str(text); }
@@ -284,17 +311,14 @@ impl Session {
     }
 
     fn finish_subagent(&mut self, id: u64, result: SubagentResult) {
-        if let Some(message) = self.messages.iter_mut().find(|m| m.subagent.as_ref().is_some_and(|a| a.id == id && a.result.is_none())) {
+        if let Some(message) = self.active_subagent(id) {
             message.meter.exact = result.completion_tokens;
             message.subagent.as_mut().unwrap().result = Some(result);
         }
     }
 
     fn interrupt_pending_activities(&mut self) {
-        for message in &mut self.messages {
-            if let Some(tool) = &mut message.tool {
-                if tool.output.is_none() { tool.output = Some("Task ended before this tool reported a result.".into()); tool.success = false; }
-            }
+        fn interrupt_review(message: &mut Message) {
             if let Some(agent) = &mut message.subagent {
                 if agent.result.is_none() {
                     agent.result = Some(SubagentResult {
@@ -303,6 +327,13 @@ impl Session {
                     });
                 }
             }
+        }
+        for message in &mut self.messages {
+            if let Some(tool) = &mut message.tool {
+                if tool.output.is_none() { tool.output = Some("Task ended before this tool reported a result.".into()); tool.success = false; }
+                for review in &mut tool.reviewers { interrupt_review(review); }
+            }
+            interrupt_review(message);
         }
     }
 }
@@ -786,8 +817,12 @@ impl Agenthera {
                         tool.live_output.push_str(&text);
                     }
                 }
-                Event::SubagentStarted { id, title, detail, advisor } => {
-                    self.sessions[self.selected].start_subagent(id, title, detail, advisor);
+                Event::SubagentStarted { id, title, detail, advisor, parent_tool } => {
+                    if parent_tool.is_some() {
+                        self.sessions[self.selected].attach_subagent(id, title, detail, advisor, parent_tool);
+                    } else {
+                        self.sessions[self.selected].start_subagent(id, title, detail, advisor);
+                    }
                 }
                 Event::SubagentDelta { id, reasoning, text, at } => {
                     self.sessions[self.selected].subagent_delta(id, reasoning, &text, at);
@@ -1280,39 +1315,12 @@ impl Agenthera {
                                 centered(ui, card_width, |ui| {
                                     card().inner_margin(9).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        if let Some(agent) = &message.subagent {
-                                            let (status, color, elapsed) = match &agent.result {
-                                                None => ("Running", PURPLE, agent.started.elapsed()),
-                                                Some(result) if result.success => ("Completed", GREEN, result.elapsed),
-                                                Some(result) => ("Interrupted / error", RED, result.elapsed),
-                                            };
-                                            activity_header(ui, &mut message.expanded,
-                                                &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()), color, None, message.meter.label(false).as_deref());
-                                            if message.expanded {
-                                                activity_body_sized(ui, None, |ui| {
-                                                if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
-                                                muted(ui, "Assigned task");
-                                                plain_output(ui, "subagent_task", &message.text);
-                                                if !agent.reasoning.is_empty() {
-                                                    muted(ui, "Reasoning");
-                                                    activity_text(ui, &mut self.markdown, &agent.reasoning);
-                                                }
-                                                if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
-                                                    muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Raw model output" });
-                                                    highlighted_output(ui, "subagent_response", &agent.response, Some("json"));
-                                                }
-                                                if let Some(result) = &agent.result {
-                                                    if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
-                                                    if !result.detail.is_empty() {
-                                                        muted(ui, "Review result");
-                                                        plain_output(ui, "subagent_result", &result.detail);
-                                                    }
-                                                }
-                                                });
-                                            }
+                                        if message.subagent.is_some() {
+                                            review_activity(ui, &mut self.markdown, message);
                                         } else if let Some(tool) = &mut message.tool {
                                             let (status, color) = match &tool.output {
                                                 None if tool.draft => ("Generating", PURPLE),
+                                                None if tool.reviewers.iter().any(|r| r.subagent.as_ref().is_some_and(|a| a.result.is_none())) => ("Reviewing", PURPLE),
                                                 None => ("Running", PURPLE),
                                                 Some(output) if tool.success && output.starts_with("Partially ") => ("Partial", PURPLE),
                                                 Some(_) if tool.success => ("Completed", GREEN),
@@ -1346,6 +1354,16 @@ impl Agenthera {
                                                 // Reserve the image in the outer chat layout. Never put it in
                                                 // the nested activity scroll area that follows streamed text.
                                                 if screenshot { screenshot_attachment(ui, tool); }
+                                                // Keep reviewer headers outside the command output scroll area.
+                                                for (index, review) in tool.reviewers.iter_mut().enumerate() {
+                                                    ui.push_id(("tool_review", index), |ui| {
+                                                        card().inner_margin(7).show(ui, |ui| {
+                                                            ui.set_width(ui.available_width());
+                                                            review_activity(ui, &mut self.markdown, review);
+                                                        });
+                                                    });
+                                                    ui.add_space(4.0);
+                                                }
                                                 if cached && writing { preview = write_preview(&message.text); }
                                                 if cached && editing { edit_args = partial_edit_preview(&message.text); }
                                                 let height = if writing || editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
@@ -1554,6 +1572,49 @@ fn activity_header(ui: &mut egui::Ui, expanded: &mut bool, title: &str, color: C
     });
     if toggle { *expanded = !*expanded; }
     if *expanded { ui.separator(); }
+}
+
+fn review_activity(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &mut Message) {
+    let Some(agent) = &message.subagent else { return };
+    let (status, color, elapsed) = match &agent.result {
+        None => ("Running", PURPLE, agent.started.elapsed()),
+        Some(result) if result.success => {
+            let decision = result.detail.lines().rev().find_map(|line| line.strip_prefix("Policy outcome: "));
+            let (status, color) = match decision {
+                Some("Auto approved") => ("Auto approved", GREEN),
+                Some("Manual approval required") => ("Awaiting confirmation", PURPLE),
+                Some("Denied") => ("Denied", RED),
+                _ => ("Completed", GREEN),
+            };
+            (status, color, result.elapsed)
+        }
+        Some(result) => ("Interrupted / error", RED, result.elapsed),
+    };
+    activity_header(ui, &mut message.expanded,
+        &format!("Subagent: {}  ·  {}  ·  {:.1}s", agent.title, status, elapsed.as_secs_f32()),
+        color, None, message.meter.label(false).as_deref());
+    if message.expanded {
+        activity_body_sized(ui, Some(REASONING_ACTIVITY_MAX_HEIGHT), |ui| {
+            if agent.result.is_none() { ui.horizontal(|ui| { ui.spinner(); muted(ui, "Assessing command"); }); }
+            muted(ui, "Assigned task");
+            plain_output(ui, "subagent_task", &message.text);
+            if !agent.reasoning.is_empty() {
+                muted(ui, "Reasoning");
+                activity_text(ui, cache, &agent.reasoning);
+            }
+            if !agent.response.is_empty() && agent.result.as_ref().is_none_or(|r| !r.success) {
+                muted(ui, if agent.result.is_none() { "Generating verdict" } else { "Raw model output" });
+                highlighted_output(ui, "subagent_response", &agent.response, Some("json"));
+            }
+            if let Some(result) = &agent.result {
+                if let Some(tokens) = result.tokens { muted(ui, format!("Tokens: {tokens}")); }
+                if !result.detail.is_empty() {
+                    muted(ui, "Review result");
+                    plain_output(ui, "subagent_result", &result.detail);
+                }
+            }
+        });
+    }
 }
 
 fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
@@ -2724,6 +2785,38 @@ mod activity_tests {
         assert!(!chat.messages[0].expanded);
         assert!(chat.messages[2].expanded);
         assert!(chat.messages[3].expanded);
+    }
+
+    #[test]
+    fn command_review_cards_attach_stream_and_persist_by_parent_id() {
+        let mut chat = session();
+        chat.start_tool(10, "Run first".into(), "{}".into());
+        chat.start_tool(11, "Run second".into(), "{}".into());
+        chat.attach_subagent(20, "CLI Auto Review".into(), "First command".into(), false, Some(10));
+        chat.attach_subagent(21, "CLI Auto Review".into(), "Second command".into(), false, Some(11));
+        assert_eq!(chat.messages.len(), 2);
+        chat.subagent_delta(21, true, "Second reasoning", Instant::now());
+        chat.subagent_delta(20, false, "First verdict", Instant::now());
+        chat.finish_subagent(20, SubagentResult {
+            detail: "Policy outcome: Auto approved".into(), success: true, elapsed: Duration::from_secs(1),
+            tokens: Some(42), completion_tokens: Some(12),
+        });
+        let review = &chat.messages[0].tool.as_ref().unwrap().reviewers[0];
+        assert_eq!(review.subagent.as_ref().unwrap().response, "First verdict");
+        assert!(review.subagent.as_ref().unwrap().result.is_some());
+        assert_eq!(review.meter.exact, Some(12));
+        let second = &chat.messages[1].tool.as_ref().unwrap().reviewers[0];
+        assert_eq!(second.subagent.as_ref().unwrap().reasoning, "Second reasoning");
+        assert!(second.subagent.as_ref().unwrap().result.is_none());
+        let mut restored: Session = serde_json::from_str(&serde_json::to_string(&chat).unwrap()).unwrap();
+        assert!(restored.recover());
+        assert!(!restored.messages[1].tool.as_ref().unwrap().reviewers[0].subagent.as_ref().unwrap().result.as_ref().unwrap().success);
+        restored.start_tool(10, "New command".into(), "{}".into());
+        restored.attach_subagent(20, "CLI Auto Review".into(), "New review".into(), false, Some(10));
+        assert_eq!(restored.messages.last().unwrap().tool.as_ref().unwrap().reviewers.len(), 1);
+        assert_eq!(restored.messages[0].tool.as_ref().unwrap().reviewers[0].subagent.as_ref().unwrap().response, "First verdict");
+        let export: serde_json::Value = serde_json::from_str(&chat.debug_export().unwrap()).unwrap();
+        assert_eq!(export["conversation"]["messages"][0]["tool"]["reviewers"][0]["subagent"]["response"], "First verdict");
     }
 
     #[test]

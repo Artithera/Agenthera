@@ -114,7 +114,7 @@ pub enum Event {
     Screenshot { id: u64, artifact: screenshot::ScreenshotArtifact },
     ScreenshotVision { id: u64, detail: String },
     ToolReview { id: u64, detail: String },
-    SubagentStarted { id: u64, title: String, detail: String, advisor: bool },
+    SubagentStarted { id: u64, title: String, detail: String, advisor: bool, parent_tool: Option<u64> },
     SubagentDelta { id: u64, reasoning: bool, text: String, at: Instant },
     SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64>, completion_tokens: Option<u64> },
     Tokens(u64),
@@ -1566,7 +1566,7 @@ fn review_command(config:&Config,root:&Path,cwd:&Path,program:&str,args:&[String
         assessment.risk.label(),assessment.reason,if assessment.auto_approved{"Eligible for reviewer acceptance"}else{"Manual approval required"},plan_detail);
     let id=NEXT_SUBAGENT.fetch_add(1,Ordering::Relaxed);
     let start=Instant::now();
-    let _=tx.send(Event::SubagentStarted{id,title:"CLI Auto Review".into(),advisor:false,
+    let _=tx.send(Event::SubagentStarted{id,title:"CLI Auto Review".into(),advisor:false,parent_tool:Some(activity_id),
         detail:format!("Review exact command before execution.\n{local_detail}")});
     status(tx,format!("Independent reviewer assessing {program}"));
     let _=tx.send(Event::ToolReview{id:activity_id,detail:format!("{local_detail}\nReview in progress...")});
