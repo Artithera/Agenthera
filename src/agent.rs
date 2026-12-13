@@ -3249,7 +3249,7 @@ mod tests {
             let mut bytes=vec![0;length];reader.read_exact(&mut bytes).unwrap();
             let body:Value=serde_json::from_slice(&bytes).unwrap();
             assert!(body.get("tools").is_none());
-            assert!(body["messages"][0]["content"].as_str().unwrap().contains("independent CLI risk reviewer"));
+            assert!(body["messages"][0]["content"].as_str().unwrap().contains("Independent CLI risk reviewer"));
             let request:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
             assert_eq!(request["arguments"],json!(["--version"]));
             assert_eq!(request["execution_plan"],"Fixture execution plan");
