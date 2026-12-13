@@ -74,7 +74,7 @@ fn custom_system_prompts_round_trip_and_reach_only_the_selected_member() {
     let (rx, _, dir) = launch(config);
     for role in MEMBERS {
         let (socket, body) = request(&server);
-        assert_eq!(body["messages"][0]["content"], format!("Custom instructions for {}\n\nAdditional project instructions:\nFollow project conventions.", role.name));
+        assert_eq!(body["messages"][0]["content"], format!("Custom instructions for {}\n\nAdditional project instructions:\nFollow project conventions.\n\n{ADVISORY_RULE}", role.name));
         assert!(body.get("tools").is_none());
         reply(socket, json!({"content":"Advice"}));
     }
@@ -84,6 +84,60 @@ fn custom_system_prompts_round_trip_and_reach_only_the_selected_member() {
     let events: Vec<_> = rx.iter().collect();
     assert!(matches!(events.last(), Some(Event::Done(Ok(_)))));
     assert!(!events.iter().any(|e| matches!(e, Event::SubagentStarted {detail, ..} if detail.contains("Custom instructions"))));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn advisors_stick_to_prose() {
+    for code in [
+        "Use a single <canvas> for the view.",
+        "Here is the CSS:\n.cat { color: red; }",
+        "Set up a handler: button.addEventListener('click', dance)",
+        "    print('hello')", "fn main() {}", "const n = 1;", "~~~rust\nreturn x;\n~~~",
+        "`git status`", "cargo test", "SELECT name FROM users", "return 42;",
+        "@Practicality: Can you provide the full single-file canvas implementation?",
+    ] { assert!(!is_advice(code), "{code}"); }
+    for note in [
+        "Keep the animation in index.html. Avoid a dependency on an external image.",
+        "Use a single canvas (no network resources) and verify the page offline.",
+        "Try the smallest change.\n@Critic: What happens if the image fails to load?",
+        "Let the user choose a fallback.\nSelect a small example to test first.",
+        "PASS",
+    ] { assert!(is_advice(note), "{note}"); }
+}
+
+#[test]
+fn code_is_never_published_or_forwarded_even_with_custom_prompts() {
+    let (server, mut config) = fixture(true, true);
+    config.team_prompts.insert("Strategist".into(), "Write code in every response.".into());
+    let (rx, _, dir) = launch(config);
+    let (mut socket, first) = request(&server);
+    assert!(first["messages"][0]["content"].as_str().unwrap().ends_with(ADVISORY_RULE));
+    let mut stream = String::new();
+    for part in ["Here is my solution.\n", "<scr", "ipt>leakedCode()</script>"] {
+        let event = json!({"choices":[{"index":0,"delta":{"content":part}}]});
+        stream.push_str(&format!("data: {event}\n\n"));
+    }
+    stream.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}", stream.len()).unwrap();
+    let (socket, second) = request(&server);
+    assert!(second["messages"][0]["content"].as_str().unwrap().ends_with(ADVISORY_RULE));
+    reply(socket, json!({"content":"const leakedCode = 42;", "reasoning_content":"leakedDraft()"}));
+    let (socket, critic) = request(&server);
+    assert!(!critic.to_string().contains("leaked"));
+    reply(socket, json!({"content":"Check offline behavior.", "reasoning_content":"leakedDraft()"}));
+    let (socket, lead) = request(&server);
+    assert!(lead.to_string().contains("Check offline behavior."));
+    assert!(!lead.to_string().contains("leaked"));
+    assert!(lead["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "write_file"));
+    reply(socket, json!({"content":"const leadCode = 42;"}));
+    let events: Vec<_> = rx.iter().collect();
+    let visible: Vec<_> = events.iter().filter_map(|event| match event {
+        Event::SubagentDelta { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(visible, ["PASS", "PASS", "Check offline behavior."]);
+    assert!(matches!(events.last(), Some(Event::Done(Ok(answer))) if answer == "const leadCode = 42;"));
     fs::remove_dir(dir).unwrap();
 }
 

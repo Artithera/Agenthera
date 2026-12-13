@@ -772,7 +772,7 @@ impl Agenthera {
                         muted(ui, "Members also review new tool results and answer questions from Agenthera or each other. Each contribution uses another model request. External servers receive the first two together.");
                     });
                     group(ui, "Team system prompts", |ui| {
-                        muted(ui, "Edit each member’s instructions for future tasks. Shared instructions below still apply. Keep the @Name: question format for peer replies. Select Save settings to keep changes after restart.");
+                        muted(ui, "Team members give advice in plain language. Only Agenthera writes code. Shared instructions below still apply. Keep the @Name: question format for peer replies. Select Save settings to keep changes after restart.");
                         for role in agent::team::MEMBERS {
                             egui::CollapsingHeader::new(role.name).id_salt(("team_prompt", role.name)).show(ui, |ui| {
                                 let prompts = &mut self.config.team_prompts;
