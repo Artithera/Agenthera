@@ -82,7 +82,7 @@ Browser previews run outside the command sandbox. Choose **Approve once** for a 
 
 ## Team mode
 
-Select **Team** beside the model picker before sending a message. **Practicality** proposes a workable solution and **Strategist** weighs alternatives. **Critic** reviews their proposals for risks and missing checks. Each member replies in a separate chat message with their name and avatar. Mentions such as `@Critic` appear in blue. Agenthera combines the advice into one response and handles all tools under your existing approval settings.
+Select **Team** beside the model picker before sending a message. **Strategist** speaks first, chooses a plan and may ask a specialist a consequential question. **Practicality** checks feasibility and **Critic** reviews risks and missing checks. Only Strategist may initiate a peer reply; the named advisor speaks next. A substantive directed answer replaces that advisor's redundant opening contribution. Advisors use direct, streamed responses without a separate reasoning phase; the lead's reasoning setting is unchanged. Each member replies in a separate chat message with their name and avatar. Mentions such as `@Critic` appear in blue. Agenthera combines the advice into one response and handles all tools under your existing approval settings.
 
 Team replies stream directly into chat, including directory paths and code snippets. Agenthera adds “Do not write full code” immediately after each member’s default or custom system prompt. This is guidance for the model. Only Agenthera has access to workspace tools.
 
@@ -100,7 +100,7 @@ Choose how each turn starts in **Settings → Agent → Agent team**.
 
 Successful tools never trigger automatic advice. By default Critic reviews up to two batches with new failures per turn. Denials, repeated failures and routine patch recovery do not trigger a fresh review. Command approval remains independent.
 
-Agenthera can use `consult_team` for up to six fresh consultations per turn. Identical questions reuse the previous answer while the evidence is unchanged. Full team openings and direct consultations allow one peer reply by default. Set the limit from zero to three. Each contribution costs a model request. Members may end a reply with `@Critic: Which edge case is missing?` to request a response. A **Pass** stays visible and consumes a turn. Semantic Engine tasks stay independent.
+Agenthera can use `consult_team` for up to six fresh consultations per turn. Identical questions reuse the previous answer while the evidence is unchanged. Full team openings and direct consultations allow one peer reply by default. Set the limit from zero to three. Each contribution costs a model request. Strategist may use a directed question such as `@Critic: Which edge case is missing?` only when specialist input could materially improve the result. Other advisors cannot schedule peer replies. External models must support disabling thinking for the no-thinking request to affect inference. A **Pass** stays visible and consumes a turn. Semantic Engine tasks stay independent.
 
 ## Customize Agenthera
 
