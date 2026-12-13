@@ -20,6 +20,7 @@ pub(crate) mod team;
 const OUTPUT_LIMIT: usize = 32_768;
 #[cfg(any(windows, target_os = "linux"))]
 const CAPTURE_LIMIT: usize = 512 * 1024;
+const CAPTURE_LIMIT_MARKER: &str = "[Output truncated at 512 KiB per stream]";
 const WRITE_LIMIT: usize = 512 * 1024;
 static NEXT_SUBAGENT: AtomicU64 = AtomicU64::new(1);
 static NEXT_TOOL: AtomicU64 = AtomicU64::new(1);
@@ -813,7 +814,9 @@ impl TurnWork {
         }
         if count == 0 { out.push_str("No matching captured lines.\n"); }
         if let Some(n) = next { out.push_str(&format!("[Next line: {n}; keep the same query if searching.]")); }
-        else { out.push_str("[End of captured output; any capture truncation marker still applies.]"); }
+        else if log.contains(CAPTURE_LIMIT_MARKER) {
+            out.push_str("[Capture truncated. A missing match does not establish absence. Narrow the original command's output or inspect the actual files.]");
+        } else { out.push_str("[End of captured output.]"); }
         Ok(out)
     }
 
@@ -1010,6 +1013,10 @@ impl TurnWork {
             let invalid_shell = job.name == "run_command" && !result.success && output.starts_with("Error: Invalid Bash arguments:");
             // A script missing now may be created later. Only cache syntax errors.
             let missing_script = job.name == "run_command" && !result.success && output.starts_with("Error: Missing Bash script:");
+            let archive_shell = job.name == "run_command" && !result.success && output.starts_with("Error: Archive arguments passed to PowerShell");
+            if archive_shell {
+                recovery = Some("Use program=7z for archive commands. Use list_files on extracted directories. Keep each filename in one argument, including spaces.".into());
+            }
             if invalid_shell || missing_script {
                 recovery = Some("The shell did not run. For file inspection use list_files or read_file with the exact workspace path and binary=true for size and header. For installed programs use discover_tools. Prefer calling the executable directly with one argument per string.".into());
             }
@@ -1017,7 +1024,7 @@ impl TurnWork {
                 recovery = Some("Extraction is not the next milestone. The original boot ELF already exists. Do not issue another archive command for it. Verify any missing asset with list_files, then resolve Git and build tools using discover_tools (git, cmake, cargo, clang, gcc, winget). Use search_repositories to find an actual static recompilation framework if its URL is not already known. Clone the verified dependency into its own directory using an approved host command, read its README and build instructions, and proceed from the existing ELF. If a dependency is missing, obtain it with approval or report that dependency as the blocker.".to_owned());
             }
             if job.name == "run_command" && !result.success &&
-                (redundant_extraction || invalid_option || invalid_shell || output.contains("Command Line Error:") || output.starts_with("Error: Invalid 7-Zip command")) {
+                (redundant_extraction || invalid_option || invalid_shell || archive_shell || output.contains("Command Line Error:") || output.starts_with("Error: Invalid 7-Zip command")) {
                 self.invalid_commands.insert(key.clone(), crate::context::excerpt(output, 420));
             }
             if let Some(path) = job.args.as_ref().ok().and_then(|args| args["path"].as_str()) {
@@ -1331,12 +1338,13 @@ fn execute_job(
                 let at=s.find('\n').unwrap_or(s.len());
                 s.insert_str(at,"\n[Transfer failed: curl reported an error even if the final process exit was zero. Do not treat downloaded files as valid. Check the URL and output.]");
             }
-            if name=="run_command" && effective_args.as_ref().ok().is_some_and(|a|{
-                let name=a["program"].as_str().unwrap_or("").rsplit(['/','\\']).next().unwrap_or("").to_ascii_lowercase();
-                matches!(name.trim_end_matches(".exe"),"7z"|"7za") && a["args"][0]=="l"
-            }) {
-                let at=s.find('\n').unwrap_or(s.len());
-                s.insert_str(at,"\n[Archive listing only: listed paths are inside the archive, not extracted workspace files.]");
+            if name == "run_command" {
+                if let Ok(args) = effective_args {
+                    if let Some(note) = archive_result_note(root, args, success) {
+                        let at = s.find('\n').unwrap_or(s.len());
+                        s.insert_str(at, &format!("\n{note}"));
+                    }
+                }
             }
             status(tx, if success { format!("Finished {name}") } else { format!("{name} failed or did not satisfy its operation") });
             (s, success)
@@ -2315,6 +2323,11 @@ fn cargo_manifest(root:&Path,cwd:&Path,argv:&[String])->Result<Option<PathBuf>,S
 }
 
 fn command_argv_check(name:&str,argv:&[String])->Result<(),String>{
+    if matches!(name, "powershell" | "pwsh")
+        && argv.first().is_some_and(|v| matches!(v.as_str(), "l" | "x" | "e"))
+        && argv.iter().skip(1).any(|arg| arg.to_ascii_lowercase().ends_with(".iso")) {
+        return Err("Archive arguments passed to PowerShell. Use program=7z with raw arguments to inspect an ISO. Use list_files for extracted directories.".into());
+    }
     if name=="cmd" && !argv.iter().any(|a|matches!(a.to_ascii_lowercase().as_str(),"/?"|"/help")) {
         let switch=argv.iter().position(|a|a.eq_ignore_ascii_case("/c"));
         if switch.is_none() || argv.iter().any(|a|a.eq_ignore_ascii_case("/k")||a.eq_ignore_ascii_case("-c")) ||
@@ -2334,6 +2347,39 @@ fn command_argv_check(name:&str,argv:&[String])->Result<(),String>{
         return Err("7-Zip output switch requires one argument: -oDIRECTORY, not separate -o and directory strings.".into());
     }
     Ok(())
+}
+
+fn directory_listing_hint(root: &Path, dir: &Path) -> String {
+    let path = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().replace('\\', "/");
+    let path = if path.is_empty() { "." } else { &path };
+    format!("Use list_files {} to inspect this directory.", json!({"path":path}))
+}
+
+fn archive_result_note(root: &Path, args: &Value, success: bool) -> Option<String> {
+    let name = args["program"].as_str()?.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    if !matches!(name.trim_end_matches(".exe"), "7z" | "7za") { return None; }
+    let argv = args["args"].as_array()?;
+    let iso = argv.iter().filter_map(Value::as_str).any(|v| v.to_ascii_lowercase().ends_with(".iso"));
+    match argv.first()?.as_str()? {
+        "l" => {
+            let hint = if iso { " For PS2 discs locate SYSTEM.CNF and verify BOOT2 before selecting an executable." } else { "" };
+            Some(format!("[Archive listing only: listed paths are inside the archive, not extracted workspace files.{hint}]"))
+        }
+        "x" | "e" if success => {
+            let output = argv.iter().filter_map(Value::as_str).find_map(|a| a.strip_prefix("-o"))?;
+            let dir = relative(args["cwd"].as_str().unwrap_or(".")).ok()?.join(relative(output).ok()?);
+            let dir = existing(root, dir.to_str()?).ok().filter(|p| p.is_dir())?;
+            let mut note = format!("[Extraction directory exists. {}]", directory_listing_hint(root, &dir));
+            if iso {
+                if let Some(evidence) = boot_evidence(root, &dir) {
+                    note.push('\n');
+                    note.push_str(&evidence);
+                }
+            }
+            Some(note)
+        }
+        _ => None,
+    }
 }
 
 fn check_bash_args(root: &Path, cwd: &str, argv: &[String]) -> Result<(), String> {
@@ -2457,6 +2503,13 @@ fn prepare_command(root: &Path, args: &Value, interactive: bool) -> Result<(Valu
             if !original.exists() && repaired.canonicalize().is_ok_and(|p| p.starts_with(root) && p.is_file()) {
                 *arg = candidate;
                 notes.push("Removed shell escaping from verified ISO filename.".into());
+            }
+        }
+        if argv.first().is_some_and(|v| v == "l") {
+            let input = argv.iter().skip(1).find(|v| !v.starts_with('-'));
+            if let Some(dir) = input.and_then(|v| relative(v).ok())
+                .and_then(|v| existing(root, &cwd.join(v).to_string_lossy()).ok()).filter(|p| p.is_dir()) {
+                return Err(format!("7-Zip l expects an archive. {}", directory_listing_hint(root, &dir)));
             }
         }
         if argv.first().is_some_and(|a| matches!(a.as_str(), "x"|"e")) && matches!(args["purpose"].as_str(),Some("inspect"|"smoke")) {
@@ -2624,7 +2677,8 @@ pub(crate) fn capture<R: Read + Send + 'static>(mut pipe: R, events: mpsc::SyncS
         if !pending.is_empty() { publish(String::from_utf8_lossy(&pending).into_owned()); }
         let mut output = String::from_utf8_lossy(&result).into_owned();
         if truncated {
-            output.push_str("\n[Output truncated at 512 KiB per stream]");
+            output.push('\n');
+            output.push_str(CAPTURE_LIMIT_MARKER);
             publish("\n[Capture truncated at 512 KiB per stream]\n".into());
         }
         let _ = tx.send(output);
@@ -2793,6 +2847,11 @@ mod tests {
         let page = work.read_command_output(&json!({"id":7,"start_line":4}),4096).unwrap();
         assert!(page.contains("Next line:") && page.len() <= 768);
         assert!(work.read_command_output(&json!({"id":999}),4096).is_err());
+        let query = json!({"id":7,"query":"missing.file"});
+        assert!(!work.read_command_output(&query,4096).unwrap().contains("Capture truncated"));
+        work.command_outputs.back_mut().unwrap().1.push_str(CAPTURE_LIMIT_MARKER);
+        let missing = work.read_command_output(&query,4096).unwrap();
+        assert!(missing.contains("Capture truncated") && missing.contains("does not establish absence"));
     }
 
     #[test]
@@ -3264,6 +3323,45 @@ mod tests {
     }
 
     #[test]
+    fn archive_mistakes_are_rejected_before_command_review() {
+        let dir = std::env::temp_dir().join(format!("agenthera-list-{}", crate::history::new_id()));
+        fs::create_dir_all(dir.join("files/d7x")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        fs::write(root.join("files/Sample (USA).iso"), b"fixture").unwrap();
+        let (tx, rx) = mpsc::sync_channel(64);
+        let mut work = TurnWork::default();
+        for (i, (program, args)) in [
+            ("powershell", json!(["l", "Sample (USA).iso"])),
+            ("powershell", json!(["l", "Sample (USA).iso"])),
+            ("pwsh.exe", json!(["l", "-slt", "Sample (USA).iso"])),
+            ("7z", json!(["l", "d7x"])),
+            ("7za", json!(["l", "-slt", "d7x"])),
+        ].into_iter().enumerate() {
+            let job = ToolJob { id:"call".into(), name:"run_command".into(), activity_id:i as u64,
+                args:Ok(json!({"program":program,"args":args,"cwd":"files","purpose":"inspect"})) };
+            let results = work.execute(&root, std::slice::from_ref(&job), &Config::default(), "", &tx, &AtomicBool::new(false), &[]).unwrap();
+            let output = results[0].message["content"].as_str().unwrap();
+            assert!(!results[0].success);
+            assert!(output.contains(match i {
+                0 | 2 => "program=7z",
+                1 => "Repeated invalid command",
+                _ => r#"list_files {"path":"files/d7x"}"#,
+            }), "{output}");
+            work.observe(&[job], &results);
+        }
+        assert!(!rx.try_iter().any(|e| matches!(e, Event::SubagentStarted { .. } | Event::Approval { .. })));
+        let list = json!({"program":"7z","args":["l","-slt","Sample (USA).iso"],"cwd":"files"});
+        assert!(prepare_command(&root, &list, true).is_ok());
+        assert!(archive_result_note(&root, &list, true).unwrap().contains("SYSTEM.CNF"));
+        let extract = json!({"program":"7z","args":["x","-aoa","-y","Sample (USA).iso","-od7x"],"cwd":"files"});
+        assert!(archive_result_note(&root, &extract, true).unwrap().contains(r#"list_files {"path":"files/d7x"}"#));
+        assert!(archive_result_note(&root, &extract, false).is_none());
+        let shell = json!({"program":"powershell","args":["-Command","Get-Item -LiteralPath 'Sample (USA).iso'"],"cwd":"files"});
+        assert!(prepare_command(&root, &shell, true).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn disc_boot_evidence_resolves_exact_path_and_rejects_duplicate_extraction() {
         let dir = std::env::temp_dir().join(format!("agenthera-disc-{}",crate::history::new_id()));
         fs::create_dir(&dir).unwrap();
@@ -3277,6 +3375,8 @@ mod tests {
         let evidence = boot_evidence(&root,&root).unwrap();
         assert!(evidence.contains("BOOT2 executable: SCUS_974.01") && evidence.contains("ELF32"));
         let mut args = json!({"program":"7z","args":["x","game.iso","-o."],"purpose":"change"});
+        let note = archive_result_note(&root,&args,true).unwrap();
+        assert!(note.contains(r#"list_files {"path":"."}"#) && note.contains(&evidence));
         assert!(prepare_command(&root,&args,true).unwrap_err().contains("Existing extracted boot files"));
         args["allow_reextract"]=json!(true);
         assert!(prepare_command(&root,&args,true).is_ok());
