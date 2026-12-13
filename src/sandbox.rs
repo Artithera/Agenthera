@@ -281,7 +281,7 @@ impl HostPlan {
     }
     pub fn executable_path(&self) -> String { agent::display_path(&self.identity) }
     pub fn description(&self) -> String {
-        format!("UNSANDBOXED HOST COMMAND. Runs as your Windows user; may access files outside the workspace, credentials and the network. Approve only if you trust this exact command.\nExecutable: {}\nResolved: {}\nWorking directory: {}\nArguments: {:?}\nAdditional PATH directories: {:?}",
+        format!("UNSANDBOXED HOST COMMAND. Runs as your Windows user; may access files outside the workspace, credentials and the network. Approve only if you trust this exact command.\nExecutable: {}\nResolved: {}\nWorking directory: {}\nArguments: {:?}\nAdditional PATH directories: {:?}\nChild Git configuration: core.longpaths=true (process scope only, when environment permits).",
             agent::display_path(&self.program), agent::display_path(&self.identity), agent::display_path(&self.cwd), self.args,self.tool_dirs)
     }
     pub fn run(&self, timeout: u64, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
@@ -296,6 +296,16 @@ impl HostPlan {
             command.env("GIT_CEILING_DIRECTORIES",agent::display_path(parent));
         }
         for variable in ["GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE"] { command.env_remove(variable); }
+        // Windows nested builds can exceed MAX_PATH in Git checkout. Apply
+        // Git's supported long-path setting only to this child process tree,
+        // preserving existing environment configuration and user Git files.
+        if let Ok(count)=std::env::var("GIT_CONFIG_COUNT").unwrap_or_else(|_|"0".into()).parse::<usize>() {
+            if count<1024 {
+                command.env("GIT_CONFIG_COUNT",(count+1).to_string())
+                    .env(format!("GIT_CONFIG_KEY_{count}"),"core.longpaths")
+                    .env(format!("GIT_CONFIG_VALUE_{count}"),"true");
+            }
+        }
         // Git Bash/MSYS login profiles can otherwise change the current directory.
         command.env("CHERE_INVOKING","1");
         let mut paths=std::env::var_os("PATH").map(|p|std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();

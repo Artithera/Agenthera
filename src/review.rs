@@ -159,7 +159,8 @@ fn classify(root: &Path, cwd: &Path, program: &str, args: &[String]) -> (Risk, &
         return (Risk::High, "Shell, interpreter or script can execute arbitrary code; side effects cannot be bounded by argument review", false);
     }
     if matches!(name.as_str(), "curl" | "wget" | "ssh" | "scp" | "sftp" | "ftp" | "rsync" | "nc" | "netcat" | "certutil" | "bitsadmin") ||
-        (name == "git" && has(&["clone", "fetch", "pull", "submodule", "ls-remote"])) ||
+        (name == "git" && (matches!(first,"clone"|"fetch"|"pull"|"ls-remote") ||
+            (first=="submodule" && !matches!(argv.as_slice(), ["submodule","status"] | ["submodule","status","--recursive"])))) ||
         lower.iter().any(|a| a.contains("://")) {
         return (Risk::High, "Network access, download, upload or remote execution may disclose data or change external state", false);
     }
@@ -205,7 +206,7 @@ fn classify(root: &Path, cwd: &Path, program: &str, args: &[String]) -> (Risk, &
         return (Risk::Moderate, "Cargo command may modify files, execute project code or resolve dependencies", false);
     }
     if name == "git" {
-        if matches!(argv.as_slice(), ["status"] | ["status", "--short"] | ["status", "--porcelain"] | ["branch"] | ["branch", "--list"] | ["rev-parse", "--show-toplevel"] | ["rev-parse", "HEAD"]) {
+        if matches!(argv.as_slice(), ["status"] | ["status", "--short"] | ["status", "--porcelain"] | ["branch"] | ["branch", "--list"] | ["rev-parse", "--show-toplevel"] | ["rev-parse", "HEAD"] | ["submodule", "status"] | ["submodule", "status", "--recursive"]) {
             return (Risk::Low, "Repository inspection; no intentional history or remote changes (repository configuration may influence behavior)", false);
         }
         if has(&["add", "commit", "checkout", "switch", "restore", "stash", "merge", "tag", "config", "apply"]) {
@@ -324,6 +325,9 @@ mod tests {
         let root = std::env::current_dir().unwrap().canonicalize().unwrap();
         for (program, argv, risk) in [
             ("git", vec!["status", "--short"], Risk::Low),
+            ("git", vec!["submodule", "status"], Risk::Low),
+            ("git", vec!["submodule", "status", "--recursive"], Risk::Low),
+            ("git", vec!["submodule", "update", "--init"], Risk::High),
             ("cargo", vec!["test", "--release"], Risk::Moderate),
             ("cargo", vec!["test", "--manifest-path", "../Cargo.toml"], Risk::High),
             ("powershell.exe", vec!["-Command", "cargo test"], Risk::High),

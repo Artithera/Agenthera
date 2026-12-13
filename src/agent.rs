@@ -1057,11 +1057,36 @@ fn command_preview(output: &str, limit: usize) -> String {
         if let Some((stdout, stderr)) = rest.split_once("\nstderr:\n") {
             let header = crate::context::excerpt(header, (limit / 4).min(512));
             let remaining = limit.saturating_sub(header.len()+20);
-            let stderr_budget = stderr.len().min(remaining / 2).max(remaining / 4);
-            return format!("{header}\nstdout:\n{}\nstderr:\n{}", ends(stdout, remaining.saturating_sub(stderr_budget)), ends(stderr, stderr_budget));
+            // Preserve the earliest actionable error, not only the final
+            // cascading build-system failure. Keep the full log available by ID.
+            let diagnostics=if output.starts_with("Exit: exit code: 0") || output.starts_with("Exit: exit status: 0") {String::new()} else {
+                let mut selected=Vec::new();
+                for line in stderr.lines().chain(stdout.lines()){
+                    let lower=line.to_ascii_lowercase();
+                    if lower.contains("error:") || lower.contains("error ") || lower.contains("fatal:") || lower.contains("filename too long") || lower.contains("file name too long"){
+                        let entry=crate::context::excerpt(line.trim(), 320);
+                        if !selected.contains(&entry){selected.push(entry);}
+                        if selected.len()>=3{break;}
+                    }
+                }
+                if selected.is_empty(){String::new()}else{format!("\nFirst diagnostic lines:\n{}\n",crate::context::excerpt(&selected.join("\n"),remaining/3))}
+            };
+            let available=remaining.saturating_sub(diagnostics.len());
+            let stderr_budget = stderr.len().min(available / 2).max(available / 4);
+            return format!("{header}{diagnostics}\nstdout:\n{}\nstderr:\n{}", ends(stdout, available.saturating_sub(stderr_budget)), ends(stderr, stderr_budget));
         }
     }
     ends(output, limit)
+}
+
+#[cfg(test)]
+#[test]
+fn command_preview_keeps_first_actionable_failure() {
+    let log=format!("Exit: exit code: 1\nstdout:\n{}\nstderr:\n{}\nCUSTOMBUILD : error : Filename too long\n{}\nCMake Error: build failed", "progress\n".repeat(300), "fetch progress\n".repeat(300), "more diagnostics\n".repeat(300));
+    let preview=command_preview(&log,2048);
+    assert!(preview.contains("Filename too long"));
+    assert!(preview.contains("CMake Error: build failed"));
+    assert!(preview.len()<=2048);
 }
 
 fn patch_needs_refresh(output: &str) -> bool {
@@ -2080,7 +2105,7 @@ fn prepare_git_arguments(root: &Path,cwd: &Path,argv: &mut Vec<String>) -> Resul
         return Err("Put Git subcommand first. Use run_command.cwd instead of Git global options such as -C, --git-dir or --work-tree.".into());
     }
     if command!="clone" {
-        if matches!(command,"status"|"fetch"|"pull"|"push"|"remote"|"add"|"commit"|"ls-tree"|"rev-parse"|"log"|"branch"|"diff"|"checkout"|"switch"|"reset") &&
+        if matches!(command,"status"|"fetch"|"pull"|"push"|"remote"|"add"|"commit"|"ls-tree"|"rev-parse"|"log"|"branch"|"diff"|"checkout"|"switch"|"reset"|"submodule") &&
             !workspace_git_marker(root,cwd) {
             return Err("No Git repository exists within this command's workspace ancestry. Git would otherwise discover a parent project. For a dependency, use git clone <verified URL> <directory>; do not attach an invented remote.".into());
         }
@@ -3228,6 +3253,9 @@ mod tests {
             let request:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
             assert_eq!(request["arguments"],json!(["--version"]));
             assert_eq!(request["execution_plan"],"Fixture execution plan");
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"],false);
+            assert_eq!(body["response_format"]["type"],"json_object");
+            assert_eq!(body["max_tokens"],256);
             let verdict=json!({"risk":"low","decision":decision,"reason":"Fixture verdict"}).to_string();
             let answer=json!({"choices":[{"message":{"content":verdict},"finish_reason":"stop"}]}).to_string();
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",answer.len()).unwrap();
