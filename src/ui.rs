@@ -1466,10 +1466,17 @@ impl Agenthera {
     fn approval(&mut self, ctx: &egui::Context) {
         let mut decision = None;
         if let Some(a) = &mut self.approval {
-            egui::Window::new("Tool approval required").collapsible(false)
-                .default_width(580.0).show(ctx, |ui| {
+            let viewport = ctx.content_rect();
+            let width = (viewport.width() - 48.0).clamp(1.0, 580.0);
+            let detail_height = (viewport.height() * 0.5).clamp(1.0, 340.0);
+            egui::Window::new("Tool approval required")
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .movable(false).collapsible(false).resizable(false)
+                .default_width(width).show(ctx, |ui| {
+                    ui.set_width(width);
                     ui.label(RichText::new(&a.title).strong().color(PURPLE));
-                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(detail_height).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&a.detail).monospace().size(12.0)).wrap());
                     });
                     ui.separator();
@@ -2490,9 +2497,10 @@ impl eframe::App for Agenthera {
         self.inspector(ui);
         self.conversation(ui);
         if self.settings && self.approval.is_none() { self.settings(&ctx, frame); }
-        self.approval(&ctx);
         self.conversation_dialogs(&ctx);
         self.semantic.editor(&ctx);
+        // Keep the active permission request above other application windows.
+        self.approval(&ctx);
     }
 }
 
