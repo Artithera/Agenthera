@@ -928,7 +928,7 @@ impl Agenthera {
                         muted(ui, "Each reply uses one model request. Mentions immediately prioritize the named advisor within the reply budget. Set peer replies to zero to skip followups. Only Agenthera can use tools.");
                     });
                     group(ui, "Team system prompts", |ui| {
-                        muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and follow a useful finding. Reasoning and replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
+                        muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and should be reserved for important decisions or uncertainties. Reasoning and replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
                         for role in agent::team::MEMBERS {
                             egui::CollapsingHeader::new(role.name).id_salt(("team_prompt", role.name)).show(ui, |ui| {
                                 let prompts = &mut self.config.team_prompts;

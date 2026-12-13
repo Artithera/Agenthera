@@ -317,6 +317,9 @@ fn bounded_reports_retain_directed_questions() {
     assert!(addressed("@SomeoneElse: Please reply").is_none());
     assert_eq!(addressed("@Critic: An earlier question\nFinal conclusion").map(|r| r.name), Some("Critic"));
     assert_eq!(addressed("@Strategist, check the plan").map(|r| r.name), Some("Strategist"));
+    assert!(addressed("@Critic").is_none());
+    assert!(addressed("Use a verified parser and test malformed input.").is_none());
+    assert!(RESPONSE_CONTRACT.contains("Default to no mention"));
     assert!(addressed("```\n@Critic: example\n```").is_none());
 }
 

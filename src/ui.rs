@@ -2882,11 +2882,24 @@ mod activity_tests {
     }
 
     #[test]
+    fn active_advisor_reasoning_is_visible_before_answer() {
+        let mut chat = session();
+        chat.start_subagent(1, "Critic".into(), "Opening proposal".into(), true);
+        chat.subagent_delta(1, true, "Live reasoning", Instant::now());
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            reply_bubble(ui, &mut CommonMarkCache::default(), &chat.messages[0], 600.0, 32.0);
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Live reasoning")));
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn saved_advisor_replies_render_in_full_without_activity_controls() {
         let mut chat = session();
         chat.start_subagent(1, "Critic".into(), "Internal assignment".into(), true);
         chat.subagent_delta(1, true, "Private reasoning", Instant::now());
         chat.subagent_delta(1, false, &format!("{}Last line", "Reply text\n\n".repeat(30)), Instant::now());
+        chat.finish_subagent(1, SubagentResult { detail: String::new(), success: true, elapsed: Duration::from_secs(1), tokens: None, completion_tokens: None });
         chat.messages[0].expanded = false;
         let restored: Session = serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap();
         let ctx = egui::Context::default();
