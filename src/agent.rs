@@ -113,7 +113,6 @@ pub enum Event {
     ToolReview { id: u64, detail: String },
     SubagentStarted { id: u64, title: String, detail: String, advisor: bool },
     SubagentDelta { id: u64, reasoning: bool, text: String, at: Instant },
-    AdvisorReset { id: u64 },
     SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64>, completion_tokens: Option<u64> },
     Tokens(u64),
     CompletionTokens(u64),

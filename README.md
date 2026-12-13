@@ -61,7 +61,7 @@ Browser previews run outside the command sandbox. Choose **Approve once** for a 
 
 Select **Team** beside the model picker before sending a message. **Practicality** proposes a workable solution and **Strategist** weighs alternatives. **Critic** reviews their proposals for risks and missing checks. Each member replies in a separate chat message with their name and avatar. Mentions such as `@Critic` appear in blue. Agenthera combines the advice into one response and handles all tools under your existing approval settings.
 
-Team members give advice in plain language. Only Agenthera writes code and uses workspace tools. Team replies stream into chat as words are checked. Only complete, accepted replies reach the other agents. If a reply switches to code, **Pass** replaces the preview. This applies to custom prompts too.
+Team replies stream directly into chat, including directory paths and code snippets. Agenthera adds “Do not write full code” immediately after each member’s default or custom system prompt. This is guidance for the model. Only Agenthera has access to workspace tools.
 
 Open **Settings → Agent → Team system prompts** and expand a member’s name to edit their prompt. **Reset to default** restores that member’s instructions. A blank prompt also uses the default. Shared project instructions still apply. Select **Save settings** to keep edits after restarting.
 

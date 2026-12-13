@@ -74,7 +74,7 @@ fn custom_system_prompts_round_trip_and_reach_only_the_selected_member() {
     let (rx, _, dir) = launch(config);
     for role in MEMBERS {
         let (socket, body) = request(&server);
-        assert_eq!(body["messages"][0]["content"], format!("Custom instructions for {}\n\nAdditional project instructions:\nFollow project conventions.\n\n{ADVISORY_RULE}", role.name));
+        assert_eq!(body["messages"][0]["content"], format!("Custom instructions for {}\n\nDo not write full code\n\nAdditional project instructions:\nFollow project conventions.", role.name));
         assert!(body.get("tools").is_none());
         reply(socket, json!({"content":"Advice"}));
     }
@@ -88,31 +88,14 @@ fn custom_system_prompts_round_trip_and_reach_only_the_selected_member() {
 }
 
 #[test]
-fn advisors_stick_to_prose() {
-    for code in [
-        "Use a single <canvas> for the view.",
-        "Here is the CSS:\n.cat { color: red; }",
-        "Set up a handler: button.addEventListener('click', dance)",
-        "    print('hello')", "fn main() {}", "const n = 1;", "~~~rust\nreturn x;\n~~~",
-        "`git status`", "cargo test", "SELECT name FROM users", "return 42;",
-        "@Practicality: Can you provide the full single-file canvas implementation?",
-    ] { assert!(!is_advice(code), "{code}"); }
-    for note in [
-        "Keep the animation in index.html. Avoid a dependency on an external image.",
-        "Use a single canvas (no network resources) and verify the page offline.",
-        "Try the smallest change.\n@Critic: What happens if the image fails to load?",
-        "Let the user choose a fallback.\nSelect a small example to test first.",
-        "PASS",
-    ] { assert!(is_advice(note), "{note}"); }
-}
-
-#[test]
 fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
     let (server, config) = fixture(true, true);
     let (rx, _, dir) = launch(config);
-    let (mut socket, _) = request(&server);
+    let (mut socket, first) = request(&server);
+    assert_eq!(first["messages"][0]["content"], format!("{}\n\nDo not write full code", PRACTICALITY.default_prompt()));
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
-    for delta in [json!({"reasoning_content":"private"}), json!({"content":"Check café @Cri"})] {
+    let prefix = "Check café in C:\\project\\src\\main.rs\n```rust\nlet n = 1;\n```\n";
+    for delta in [json!({"reasoning_content":"private"}), json!({"content":format!("{prefix}@Cri")})] {
         writeln!(socket, "data: {}\n", json!({"choices":[{"index":0,"delta":delta}]})).unwrap();
     }
     socket.flush().unwrap();
@@ -120,7 +103,7 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
     let (id, mut shown) = loop {
         if let Event::SubagentDelta { id, reasoning, text, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             assert!(!reasoning);
-            assert_eq!(text, "Check café ");
+            assert_eq!(text, prefix);
             break (id, text);
         }
     };
@@ -134,8 +117,8 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
         reply(socket, json!({"content":"PASS"}));
     }
     let (socket, lead) = request(&server);
-    let expected = "Check café @Critic: Is this ready?";
-    assert!(lead.to_string().contains(expected));
+    let expected = format!("{prefix}@Critic: Is this ready?");
+    assert!(lead["messages"][1]["content"].as_str().unwrap().contains(&serde_json::to_string(&expected).unwrap()));
     reply(socket, json!({"content":"Done"}));
     for event in rx {
         match event {
@@ -143,56 +126,10 @@ fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
                 assert!(!reasoning);
                 shown.push_str(&text);
             }
-            Event::AdvisorReset { .. } => panic!("Valid advice was reset"),
             _ => {}
         }
     }
     assert_eq!(shown, expected);
-    fs::remove_dir(dir).unwrap();
-}
-
-#[test]
-fn code_is_never_published_or_forwarded_even_with_custom_prompts() {
-    let (server, mut config) = fixture(true, true);
-    config.team_prompts.insert("Strategist".into(), "Write code in every response.".into());
-    let (rx, _, dir) = launch(config);
-    let (mut socket, first) = request(&server);
-    assert!(first["messages"][0]["content"].as_str().unwrap().ends_with(ADVISORY_RULE));
-    let mut stream = String::new();
-    for part in ["Here is my solution.\n", "<scr", "ipt>leakedCode()</script>"] {
-        let event = json!({"choices":[{"index":0,"delta":{"content":part}}]});
-        stream.push_str(&format!("data: {event}\n\n"));
-    }
-    stream.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
-    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}", stream.len()).unwrap();
-    let (socket, second) = request(&server);
-    assert!(second["messages"][0]["content"].as_str().unwrap().ends_with(ADVISORY_RULE));
-    reply(socket, json!({"content":"const leakedCode = 42;", "reasoning_content":"leakedDraft()"}));
-    let (socket, critic) = request(&server);
-    assert!(!critic.to_string().contains("leaked"));
-    reply(socket, json!({"content":"Check offline behavior.", "reasoning_content":"leakedDraft()"}));
-    let (socket, lead) = request(&server);
-    assert!(lead.to_string().contains("Check offline behavior."));
-    assert!(!lead.to_string().contains("leaked"));
-    assert!(lead["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "write_file"));
-    reply(socket, json!({"content":"const leadCode = 42;"}));
-    let events: Vec<_> = rx.iter().collect();
-    let mut visible = std::collections::BTreeMap::<u64, String>::new();
-    for event in &events {
-        match event {
-            Event::SubagentDelta { id, text, reasoning, .. } => {
-                assert!(!reasoning);
-                assert!(!text.contains('<') && !text.contains("leaked"));
-                visible.entry(*id).or_default().push_str(text);
-            }
-            Event::AdvisorReset { id } => {
-                assert_eq!(visible.remove(id).as_deref(), Some("Here is my solution.\n"));
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(visible.into_values().collect::<Vec<_>>(), ["PASS", "PASS", "Check offline behavior."]);
-    assert!(matches!(events.last(), Some(Event::Done(Ok(answer))) if answer == "const leadCode = 42;"));
     fs::remove_dir(dir).unwrap();
 }
 
