@@ -205,7 +205,7 @@ fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::
 #[cfg(windows)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HostPlan {
-    cwd: PathBuf, program: PathBuf, identity: PathBuf, args: Vec<String>,
+    root: PathBuf, cwd: PathBuf, program: PathBuf, identity: PathBuf, args: Vec<String>,
 }
 
 #[cfg(windows)]
@@ -237,9 +237,9 @@ impl HostPlan {
                 }
             }
         }
-        if name == "tar" {
+        if matches!(name,"tar"|"curl") {
             if let Some(system) = std::env::var_os("SystemRoot") {
-                candidates.push(PathBuf::from(system).join("System32/tar.exe"));
+                candidates.push(PathBuf::from(system).join("System32").join(format!("{name}.exe")));
             }
         }
         let executable = candidates.into_iter().find(|p| p.is_file())
@@ -249,7 +249,7 @@ impl HostPlan {
         if !identity.is_file() || !identity.extension().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("exe")) {
             return Err("Host execution requires a native Windows .exe; invoke scripts using Bash or PowerShell.".into());
         }
-        Ok(Self { cwd: cwd.to_owned(), program: executable, identity, args: args.to_vec() })
+        Ok(Self { root:root.to_owned(), cwd: cwd.to_owned(), program: executable, identity, args: args.to_vec() })
     }
     pub fn executable_path(&self) -> String { agent::display_path(&self.identity) }
     pub fn description(&self) -> String {
@@ -261,6 +261,13 @@ impl HostPlan {
         if cancel.load(Ordering::Relaxed) { return Err("Host command cancelled.".into()); }
         let _ = tx.send(Event::Activity(format!("Running approved host executable {}", agent::display_path(&self.program))));
         let mut command = Command::new(&self.program);
+        // Prevent accidental discovery of the application repository when
+        // commands run in a nested workspace. This is a default, not a host
+        // security boundary: explicitly approved scripts can override it.
+        if let Some(parent)=self.root.parent() {
+            command.env("GIT_CEILING_DIRECTORIES",agent::display_path(parent));
+        }
+        for variable in ["GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE"] { command.env_remove(variable); }
         command.current_dir(agent::display_path(&self.cwd)).args(&self.args).stdin(Stdio::null())
             .stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x08000000);
         let mut child = command.spawn().map_err(|e| format!("Cannot launch host command: {e}"))?;
