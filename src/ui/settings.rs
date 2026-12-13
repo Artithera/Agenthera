@@ -925,6 +925,13 @@ impl Agenthera {
                                 ui.add(egui::DragValue::new(&mut team.failure_reviews).range(0..=4));
                             }
                         });
+                        if team.opening == Opening::Full {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Interjection checks per turn");
+                                ui.add(egui::DragValue::new(&mut team.interjections).range(0..=6));
+                            });
+                            muted(ui, "Any advisor can interject Agenthera after meaningful new tool evidence. Specialists rotate; they only speak up for material issues. Zero disables successful checkpoint reviews.");
+                        }
                         muted(ui, "Only Strategist can mention another advisor, and only for consequential questions. The recipient speaks next within the reply budget. Set peer replies to zero to disable mentions. Only Agenthera can use tools.");
                     });
                     group(ui, "Team system prompts", |ui| {

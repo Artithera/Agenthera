@@ -476,6 +476,52 @@ fn long_history_keeps_the_current_task_and_drops_old_payloads() {
 }
 
 #[test]
+fn all_specialists_can_interject_on_new_checkpoint_evidence() {
+    let (server, mut config) = fixture(true, true);
+    config.max_rounds = 5;
+    config.team_settings.interjections = 3;
+    let (rx, _, dir) = launch(config);
+    for (name, content) in [("a.rs","fn a() {}"),("b.rs","fn b() {}"),("c.rs","fn c() {}")] {
+        fs::write(dir.join(name), content).unwrap();
+    }
+    for role in MEMBERS {
+        let (socket, body) = request(&server);
+        assert!(body["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {},",role.name)));
+        reply(socket,json!({"content":"Review the parser contract."}));
+    }
+    let mut previous = None;
+    for (role, path, finding) in [
+        (&STRATEGIST,"a.rs","Check the original grammar before selecting an approach."),
+        (&PRACTICALITY,"b.rs","PASS"),
+        (&CRITIC,"c.rs","Add a malformed-input regression test."),
+    ] {
+        let (socket, lead) = request(&server);
+        assert!(lead["tools"].is_array());
+        if let Some(note) = previous { assert!(lead.to_string().contains(note)); }
+        reply(socket,json!({"tool_calls":[{"type":"function","id":path,"function":{"name":"read_file","arguments":json!({"path":path}).to_string()}}]}));
+        let (socket, advisor) = request(&server);
+        assert!(advisor["messages"][0]["content"].as_str().unwrap().starts_with(&format!("You are {},",role.name)));
+        assert!(advisor.to_string().contains(path) && advisor.to_string().contains("Interjection review"));
+        assert!(advisor.get("tools").is_none());
+        assert_eq!(advisor["chat_template_kwargs"]["enable_thinking"],false);
+        reply(socket,json!({"content":finding}));
+        previous = (finding != "PASS").then_some(finding);
+    }
+    let (socket, lead) = request(&server);
+    assert!(lead.to_string().contains("Add a malformed-input regression test."));
+    assert!(lead["tools"].is_array());
+    // Same evidence cannot schedule a new review.
+    reply(socket,json!({"tool_calls":[{"type":"function","id":"repeat","function":{"name":"read_file","arguments":json!({"path":"c.rs"}).to_string()}}]}));
+    let (socket, lead) = request(&server);
+    assert!(lead["tools"].is_array());
+    reply(socket,json!({"content":"Done"}));
+    let events: Vec<_> = rx.iter().collect();
+    assert!(matches!(events.last(),Some(Event::Done(Ok(_)))));
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::SubagentStarted {detail,..} if detail.starts_with("Interjection review"))).count(),3);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn only_new_actionable_failures_spend_a_review() {
     let (server, mut config) = fixture(true, true);
     config.team_settings.opening = Opening::Critic;

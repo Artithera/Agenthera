@@ -2238,6 +2238,7 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
                     let phase = message.text.lines().next().unwrap_or("");
                     let phase = if phase == "Consultation" || phase.starts_with("Question from Agenthera:") { "Consultation" }
                         else if phase.starts_with("Diagnose this new failed") { "Failure review" }
+                        else if phase == "Interjection review" { "Interjection" }
                         else if matches!(phase, "Opening proposal" | "Independent review" | "Review opening proposals") || phase.starts_with("Reply to ") { phase }
                         else { "" };
                     let summary = match &agent.result {
