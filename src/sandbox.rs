@@ -204,6 +204,7 @@ fn run_platform(plan: &Plan, timeout: Duration, cancel: &AtomicBool, tx: &mpsc::
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HostPlan {
     root: PathBuf, cwd: PathBuf, program: PathBuf, identity: PathBuf, args: Vec<String>,
+    tool_dirs: Vec<PathBuf>, cache_root: Option<PathBuf>,
 }
 
 #[cfg(windows)]
@@ -219,6 +220,8 @@ impl HostPlan {
             let paths: &[&str] = match name {
                 "bash" | "sh" => &["Git/bin/bash.exe", "Programs/Git/bin/bash.exe"],
                 "git" => &["Git/cmd/git.exe", "Programs/Git/cmd/git.exe"],
+                "wget" => &["Git/usr/bin/wget.exe", "Programs/Git/usr/bin/wget.exe"],
+                "gh" => &["GitHub CLI/gh.exe"],
                 "7z" => &["7-Zip/7z.exe"],
                 "cmake" => &["CMake/bin/cmake.exe"],
                 _ => &[],
@@ -229,7 +232,7 @@ impl HostPlan {
             let msys = PathBuf::from(format!(r"{}\msys64", drive.to_string_lossy()));
             if matches!(name, "bash" | "sh") {
                 candidates.push(msys.join("usr/bin/bash.exe"));
-            } else if matches!(name, "objdump" | "readelf" | "llvm-objdump" | "llvm-readelf" | "nm" | "strings" | "ar" | "ld" | "gcc" | "g++" | "clang" | "cmake" | "ninja" | "make" | "file" | "xxd" | "hexdump" | "pacman") {
+            } else if matches!(name, "objdump" | "readelf" | "llvm-objdump" | "llvm-readelf" | "nm" | "strings" | "ar" | "ld" | "gcc" | "g++" | "clang" | "cmake" | "ninja" | "make" | "file" | "xxd" | "hexdump" | "pacman" | "wget" | "curl" | "tar") {
                 for dir in ["ucrt64/bin", "mingw64/bin", "clang64/bin", "usr/bin"] {
                     candidates.push(msys.join(dir).join(format!("{name}.exe")));
                 }
@@ -273,12 +276,13 @@ impl HostPlan {
         if !identity.is_file() || !identity.extension().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("exe")) {
             return Err("Host execution requires a native Windows .exe; invoke scripts using Bash or PowerShell.".into());
         }
-        Ok(Self { root:root.to_owned(), cwd: cwd.to_owned(), program: executable, identity, args: args.to_vec() })
+        Ok(Self { root:root.to_owned(), cwd: cwd.to_owned(), program: executable, identity, args: args.to_vec(),
+            tool_dirs:crate::dependencies::cached_dirs(), cache_root:crate::dependencies::cache_root().ok() })
     }
     pub fn executable_path(&self) -> String { agent::display_path(&self.identity) }
     pub fn description(&self) -> String {
-        format!("UNSANDBOXED HOST COMMAND. Runs as your Windows user; may access files outside the workspace, credentials and the network. Approve only if you trust this exact command.\nExecutable: {}\nResolved: {}\nWorking directory: {}\nArguments: {:?}",
-            agent::display_path(&self.program), agent::display_path(&self.identity), agent::display_path(&self.cwd), self.args)
+        format!("UNSANDBOXED HOST COMMAND. Runs as your Windows user; may access files outside the workspace, credentials and the network. Approve only if you trust this exact command.\nExecutable: {}\nResolved: {}\nWorking directory: {}\nArguments: {:?}\nAdditional PATH directories: {:?}",
+            agent::display_path(&self.program), agent::display_path(&self.identity), agent::display_path(&self.cwd), self.args,self.tool_dirs)
     }
     pub fn run(&self, timeout: u64, cancel: &AtomicBool, tx: &mpsc::SyncSender<Event>, id: u64) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
@@ -295,9 +299,11 @@ impl HostPlan {
         // Git Bash/MSYS login profiles can otherwise change the current directory.
         command.env("CHERE_INVOKING","1");
         let mut paths=std::env::var_os("PATH").map(|p|std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
-        for dir in crate::dependencies::cached_dirs() {
+        for dir in &self.tool_dirs {
+            let dir=PathBuf::from(agent::display_path(dir));
             if !paths.contains(&dir) {paths.push(dir);}
         }
+        if let Some(root)=&self.cache_root {command.env("AGENTHERA_TOOL_CACHE",agent::display_path(root));}
         if let Ok(path)=std::env::join_paths(paths) {command.env("PATH",path);}
         if self.program.file_name().is_some_and(|name|matches!(name.to_string_lossy().to_ascii_lowercase().as_str(),"bash.exe"|"sh.exe")) {
             command.env_remove("BASH_ENV").env_remove("ENV");

@@ -181,9 +181,8 @@ fn tools() -> Vec<Value> {
     if cfg!(windows) {
         definitions.extend([
             tool("environment_info","List host tools, package managers and persistent cache.",json!({}),&[]),
-            tool("resolve_dependency","Resolve an executable in the host environment or tool cache.",json!({"name":{"type":"string"}}),&["name"]),
             tool("discover_releases","List public GitHub release assets.",json!({"repository":{"type":"string","description":"owner/repository"},"tag":{"type":"string","description":"Optional release tag; defaults to latest."}}),&["repository"]),
-            tool("install_tool","Cache a selected portable ZIP/EXE release asset with approval and SHA-256 verification. Does not run it.",json!({"name":{"type":"string","description":"Executable alias"},"repository":{"type":"string"},"tag":{"type":"string"},"asset":{"type":"string","description":"Exact release asset name"},"executable":{"type":"string","description":"Optional relative executable path in asset; otherwise find unique matching name."}}),&["name","repository","tag","asset"]),
+            tool("register_tool_path","Append an existing tool-cache directory to future native command PATH after approval.",json!({"path":{"type":"string","description":"Directory relative to AGENTHERA_TOOL_CACHE."}}),&["path"]),
         ]);
     }
     definitions
@@ -318,7 +317,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         Inspect source before edits. Use one exact replacement per call, latest revision and known line shifts; reuse unchanged source. Refresh only affected ranges after patch rejection. Preserve unrelated work. \
         Use workspace-relative paths and raw argv. {} Executables resolve relative to cwd. ISO is not ZIP; read boot manifests and use existing ELF. \
         Discover tools before use. Prefer installed tools and compatible binary distributions before source builds. Use direct git clone with workspace-relative destination. Read documentation and verify dependencies. Never invent paths, APIs or remotes, or assign a dependency as project origin. Reuse evidence; retry only when something changes. Report verified outcomes and blockers.",
-        std::env::consts::OS, std::env::consts::ARCH, display_path(&root), if cfg!(windows) { "Windows commands run natively with approval. Discover releases and cache portable tools using the environment tools." } else { "Commands run in the offline workspace sandbox." })})];
+        std::env::consts::OS, std::env::consts::ARCH, display_path(&root), if cfg!(windows) { "Windows commands run natively with approval. Downloads and installations use run_command. AGENTHERA_TOOL_CACHE persists across projects." } else { "Commands run in the offline workspace sandbox." })})];
     if !config.instructions.trim().is_empty() {
         messages[0]["content"] = json!(format!("{}\n\nAdditional instructions:\n{}", messages[0]["content"].as_str().unwrap_or(""), config.instructions));
     }
@@ -1554,15 +1553,13 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
         #[cfg(windows)]
         "environment_info" => Ok(crate::dependencies::environment(root)),
         #[cfg(windows)]
-        "resolve_dependency" => crate::dependencies::resolve(root,argument(args,"name")?),
-        #[cfg(windows)]
-        "discover_releases" | "install_tool" => {
-            if !config.sandbox_workspace_writes {return Err("Native network and installation tools are disabled.".into());}
+        "discover_releases" | "register_tool_path" => {
+            if !config.sandbox_workspace_writes {return Err("Native network and environment changes are disabled.".into());}
             let _guard=approval_gate.lock().map_err(|_|"Approval gate poisoned.")?;
             if name=="discover_releases" {
                 crate::dependencies::discover(root,argument(args,"repository")?,args["tag"].as_str(),cancel,tx,activity_id)
             } else {
-                crate::dependencies::install(root,args,cancel,tx,activity_id)
+                crate::dependencies::register(argument(args,"path")?,cancel,tx)
             }
         }
         "search_repositories" => {
@@ -3199,6 +3196,8 @@ mod tests {
     fn normal_tools_include_browser_without_discovery() {
         let base = tools();
         assert!(base.iter().any(|t| t["function"]["name"] == "screenshot"));
+        assert!(!base.iter().any(|t| t["function"]["name"] == "install_tool"));
+        if cfg!(windows) {assert!(base.iter().any(|t| t["function"]["name"] == "register_tool_path"));}
         assert!(!base.iter().any(|t| t["function"]["name"] == "enable_screenshot"));
     }
 
