@@ -1890,7 +1890,7 @@ fn boot_evidence(root: &Path, dir: &Path) -> Option<String> {
     if !report.contains("\nFormat: ELF") { return None; }
     let header = report.lines().take_while(|line| !line.starts_with("MIPS header alone") && !line.starts_with("00000000:")).take(9).collect::<Vec<_>>().join("\n");
     let exact_path = rel_target.to_string_lossy().replace('\\',"/");
-    format!("[Verified existing PS2 boot file]\nManifest: {}\nBOOT2 executable: {exact_path}\n{header}\nThe boot ELF already exists. Use the exact file directly with the chosen recompiler; do not unpack it as an archive or assume another ELF/BIN is the boot target. Additional overlays may exist and need separate evidence. This does not verify all disc assets.",rel.to_string_lossy().replace('\\',"/"))
+    Some(format!("[Verified existing PS2 boot file]\nManifest: {}\nBOOT2 executable: {exact_path}\n{header}\nThe boot ELF already exists. Use the exact file directly with the chosen recompiler; do not unpack it as an archive or assume another ELF/BIN is the boot target. Additional overlays may exist and need separate evidence. This does not verify all disc assets.",rel.to_string_lossy().replace('\\',"/")))
 }
 
 fn windows_host_tool(program: &str) -> bool {
