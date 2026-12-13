@@ -290,6 +290,14 @@ impl Session {
         }
     }
 
+    fn reset_advisor(&mut self, id: u64) {
+        if let Some(message) = self.messages.iter_mut().rev().find(|m| m.subagent.as_ref()
+            .is_some_and(|a| a.advisor && a.id == id && a.result.is_none())) {
+            message.subagent.as_mut().unwrap().response.clear();
+            message.meter = StreamMeter::default();
+        }
+    }
+
     fn interrupt_pending_activities(&mut self) {
         for message in &mut self.messages {
             if let Some(tool) = &mut message.tool {
@@ -792,6 +800,7 @@ impl Agenthera {
                 Event::SubagentDelta { id, reasoning, text, at } => {
                     self.sessions[self.selected].subagent_delta(id, reasoning, &text, at);
                 }
+                Event::AdvisorReset { id } => self.sessions[self.selected].reset_advisor(id),
                 Event::SubagentFinished { id, detail, success, elapsed, tokens, completion_tokens } => {
                     self.sessions[self.selected].finish_subagent(id, SubagentResult { detail, success, elapsed, tokens, completion_tokens });
                 }
@@ -2452,6 +2461,8 @@ mod activity_tests {
     fn critic_pass_remains_a_message_when_lead_resumes() {
         let mut chat = session();
         chat.start_subagent(1, "Critic".into(), "Update".into(), true);
+        chat.subagent_delta(1, false, "Tentative reply ", Instant::now());
+        chat.reset_advisor(1);
         chat.subagent_delta(1, false, "PASS", Instant::now());
         chat.finish_subagent(1, SubagentResult {
             detail: String::new(), success: true, elapsed: Duration::ZERO, tokens: None, completion_tokens: None,

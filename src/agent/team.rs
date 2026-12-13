@@ -328,7 +328,23 @@ impl Team<'_> {
         });
         let mut tokens = None;
         let mut completion_tokens = None;
-        let result = self.infer(speaker, messages, fallback, proposals).and_then(|c| {
+        let mut published = 0;
+        let emit = |text: &str| {
+            if !text.is_empty() {
+                let _ = self.tx.send(Event::SubagentDelta { id, reasoning: false, text: text.to_owned(), at: Instant::now() });
+            }
+        };
+        let result = self.infer(speaker, messages, fallback, proposals, |answer| {
+            // Hold the unfinished word so split code tokens never flash in chat.
+            // Bound preview work even if a server ignores the output budget.
+            if answer.len() > 16_384 { return; }
+            let Some((i, space)) = answer[published..].rmatch_indices(char::is_whitespace).next() else { return };
+            let end = published + i + space.len();
+            if is_advice(answer) {
+                emit(&answer[published..end]);
+                published = end;
+            }
+        }).and_then(|c| {
             tokens = c.usage;
             completion_tokens = c.completion_tokens;
             if let Some(n) = tokens { let _ = self.tx.send(Event::Tokens(n)); }
@@ -336,17 +352,18 @@ impl Team<'_> {
             check_cancel(self.cancel)?;
             if !is_advice(&c.answer) {
                 status(self.tx, format!("{} · Omitted a reply outside the advisory role", role.name));
+                if published != 0 { let _ = self.tx.send(Event::AdvisorReset { id }); }
+                emit("PASS");
                 return Ok("PASS".to_owned());
             }
             if !c.calls.is_empty() || c.interrupted.is_some() || c.length_limited || c.answer.trim().is_empty() {
                 return Err("No complete text recommendation received. Contribution omitted.".into());
             }
+            emit(&c.answer[published..]);
             Ok(c.answer)
         });
-        // Publish only after checking the complete response, including its
-        // finish reason. Neither raw stream chunks nor reasoning enter history.
-        if let Ok(note) = &result {
-            let _ = self.tx.send(Event::SubagentDelta { id, reasoning: false, text: note.clone(), at: Instant::now() });
+        if result.is_err() && published != 0 {
+            let _ = self.tx.send(Event::AdvisorReset { id });
         }
         let result = result.map(|note| note.trim().to_owned());
         let _ = self.tx.send(Event::SubagentFinished {
@@ -356,7 +373,7 @@ impl Team<'_> {
         result.ok().filter(|s| !s.eq_ignore_ascii_case("PASS"))
     }
 
-    fn infer(&self, speaker: &Speaker, history: &[Value], fallback: Option<&str>, proposals: &str)
+    fn infer(&self, speaker: &Speaker, history: &[Value], fallback: Option<&str>, proposals: &str, mut preview: impl FnMut(&str))
         -> Result<stream::Completion, String>
     {
         let mut messages = history.to_vec();
@@ -379,7 +396,10 @@ impl Team<'_> {
         let mut answer = String::new();
         let mut completion = stream::read(response.into_reader(), sse, self.cancel, |reasoning, text| {
             if !text.is_empty() && first.is_none() { first = Some(started.elapsed()); }
-            if !reasoning { answer.push_str(&speaker.filter(&mut pending, text, answer.chars().next_back(), false)); }
+            if !reasoning {
+                answer.push_str(&speaker.filter(&mut pending, text, answer.chars().next_back(), false));
+                if sse { preview(&answer); }
+            }
         })?;
         answer.push_str(&speaker.filter(&mut pending, "", answer.chars().next_back(), true));
         completion.answer = answer;

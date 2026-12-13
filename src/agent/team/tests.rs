@@ -107,6 +107,51 @@ fn advisors_stick_to_prose() {
 }
 
 #[test]
+fn advisor_streams_before_server_finishes_and_flushes_the_tail_once() {
+    let (server, config) = fixture(true, true);
+    let (rx, _, dir) = launch(config);
+    let (mut socket, _) = request(&server);
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+    for delta in [json!({"reasoning_content":"private"}), json!({"content":"Check café @Cri"})] {
+        writeln!(socket, "data: {}\n", json!({"choices":[{"index":0,"delta":delta}]})).unwrap();
+    }
+    socket.flush().unwrap();
+    // Withhold the rest of the response until the UI has received actual prose.
+    let (id, mut shown) = loop {
+        if let Event::SubagentDelta { id, reasoning, text, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            assert!(!reasoning);
+            assert_eq!(text, "Check café ");
+            break (id, text);
+        }
+    };
+    for part in ["tic: Is this ", "ready?"] {
+        writeln!(socket, "data: {}\n", json!({"choices":[{"index":0,"delta":{"content":part}}]})).unwrap();
+    }
+    write!(socket, "data: [DONE]\n\n").unwrap();
+    drop(socket);
+    for _ in 0..2 {
+        let (socket, _) = request(&server);
+        reply(socket, json!({"content":"PASS"}));
+    }
+    let (socket, lead) = request(&server);
+    let expected = "Check café @Critic: Is this ready?";
+    assert!(lead.to_string().contains(expected));
+    reply(socket, json!({"content":"Done"}));
+    for event in rx {
+        match event {
+            Event::SubagentDelta { id: source, text, reasoning, .. } if source == id => {
+                assert!(!reasoning);
+                shown.push_str(&text);
+            }
+            Event::AdvisorReset { .. } => panic!("Valid advice was reset"),
+            _ => {}
+        }
+    }
+    assert_eq!(shown, expected);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn code_is_never_published_or_forwarded_even_with_custom_prompts() {
     let (server, mut config) = fixture(true, true);
     config.team_prompts.insert("Strategist".into(), "Write code in every response.".into());
@@ -132,11 +177,21 @@ fn code_is_never_published_or_forwarded_even_with_custom_prompts() {
     assert!(lead["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "write_file"));
     reply(socket, json!({"content":"const leadCode = 42;"}));
     let events: Vec<_> = rx.iter().collect();
-    let visible: Vec<_> = events.iter().filter_map(|event| match event {
-        Event::SubagentDelta { text, .. } => Some(text.as_str()),
-        _ => None,
-    }).collect();
-    assert_eq!(visible, ["PASS", "PASS", "Check offline behavior."]);
+    let mut visible = std::collections::BTreeMap::<u64, String>::new();
+    for event in &events {
+        match event {
+            Event::SubagentDelta { id, text, reasoning, .. } => {
+                assert!(!reasoning);
+                assert!(!text.contains('<') && !text.contains("leaked"));
+                visible.entry(*id).or_default().push_str(text);
+            }
+            Event::AdvisorReset { id } => {
+                assert_eq!(visible.remove(id).as_deref(), Some("Here is my solution.\n"));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(visible.into_values().collect::<Vec<_>>(), ["PASS", "PASS", "Check offline behavior."]);
     assert!(matches!(events.last(), Some(Event::Done(Ok(answer))) if answer == "const leadCode = 42;"));
     fs::remove_dir(dir).unwrap();
 }
