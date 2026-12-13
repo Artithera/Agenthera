@@ -163,11 +163,13 @@ pub(crate) struct Session {
     pub(crate) id: String,
     title: String, messages: Vec<Message>, pinned: bool, custom_title: bool,
     created: u64, updated: u64, draft: String, run: RunHistory,
+    #[serde(default)]
+    pub(crate) archived: bool,
 }
 impl Session {
     pub(crate) fn history_summary(&self) -> serde_json::Value {
         json!({"chat_id":self.id,"title":crate::context::excerpt(&self.title,160),"updated":self.updated,
-            "messages":self.messages.iter().filter(|m| matches!(m.role.as_str(),"user"|"assistant")).count()})
+            "messages":self.messages.iter().filter(|m| matches!(m.role.as_str(),"user"|"assistant")).count(),"archived":self.archived})
     }
     pub(crate) fn history_page(&self, offset: usize, limit: usize, budget: usize) -> serde_json::Value {
         let total = self.messages.iter().filter(|m| matches!(m.role.as_str(),"user"|"assistant")).count();
@@ -406,7 +408,12 @@ impl Session {
         }
     }
 }
-enum ConversationAction { Select(usize), Rename(usize), Pin(usize), Duplicate(usize), Delete(usize) }
+enum ConversationAction { Select(usize), Rename(usize), Pin(usize), Duplicate(usize), Delete(usize, egui::Pos2) }
+struct DeleteConversation {
+    index: usize,
+    anchor: egui::Pos2,
+    remove_history: bool,
+}
 struct Approval {
     title: String, detail: String, reply: mpsc::Sender<bool>,
     screenshot_root: Option<std::path::PathBuf>, save_error: Option<String>,
@@ -434,6 +441,7 @@ pub struct Agenthera {
     profile: crate::profile::Profile,
     profile_path: String,
     sessions: Vec<Session>,
+    archived_sessions: Vec<Session>,
     selected: usize,
     history: Option<History>,
     history_dirty: HashSet<String>,
@@ -444,7 +452,7 @@ pub struct Agenthera {
     projects: Vec<(String, String)>,
     workspace_input: String,
     rename: Option<(usize, String)>,
-    delete: Option<usize>,
+    delete: Option<DeleteConversation>,
     draft: String,
     markdown: CommonMarkCache,
     composer: crate::composer::Composer,
@@ -475,7 +483,7 @@ enum PendingSend { WaitingForUnload, Loading }
 pub(crate) fn session() -> Session {
     let now = history::timestamp();
     Session { id: history::new_id(), title: "New conversation".into(), messages: Vec::new(),
-        pinned: false, custom_title: false, created: now, updated: now, draft: String::new(), run: RunHistory::default() }
+        pinned: false, custom_title: false, created: now, updated: now, draft: String::new(), run: RunHistory::default(), archived: false }
 }
 fn panel(color: Color32) -> Frame { Frame::default().fill(color).inner_margin(14) }
 fn card() -> Frame {
@@ -562,6 +570,8 @@ impl Agenthera {
             Ok((store, sessions, selected)) => (Some(store), sessions, selected, String::new()),
             Err(error) => (None, Vec::new(), None, format!("Chat saving unavailable: {error}. Existing history was not overwritten.")),
         };
+        let (visible, archived_sessions): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|chat| !chat.archived);
+        sessions = visible;
         let mut history_dirty = HashSet::new();
         for chat in &mut sessions {
             if chat.recover() { history_dirty.insert(chat.id.clone()); }
@@ -582,7 +592,7 @@ impl Agenthera {
             models: Vec::new(), settings_tab: 0, settings_notice: notice,
             settings_search: String::new(), log_filter: String::new(), chat_settings: prefs.chat,
             profile: crate::profile::Profile::load(&cc.egui_ctx), profile_path: String::new(),
-            sessions, selected, history, history_dirty, history_index_dirty, history_due: Instant::now(), history_notice, history_search: String::new(), projects, workspace_input,
+            sessions, archived_sessions, selected, history, history_dirty, history_index_dirty, history_due: Instant::now(), history_notice, history_search: String::new(), projects, workspace_input,
             rename: None, delete: None, draft: String::new(),
             markdown: CommonMarkCache::default(), composer: crate::composer::Composer::default(),
             settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None, pending_send: None,
@@ -655,9 +665,9 @@ impl Agenthera {
     fn history_batch(&mut self, all: bool) -> history::Batch {
         self.capture_current();
         history::Batch {
-            ids: self.sessions.iter().map(|s| s.id.clone()).collect(),
+            ids: self.sessions.iter().chain(&self.archived_sessions).map(|s| s.id.clone()).collect(),
             selected: self.sessions[self.selected].id.clone(),
-            chats: self.sessions.iter().filter(|s| all || self.history_dirty.contains(&s.id)).cloned().collect(),
+            chats: self.sessions.iter().chain(&self.archived_sessions).filter(|s| all || self.history_dirty.contains(&s.id)).cloned().collect(),
         }
     }
 
@@ -668,7 +678,7 @@ impl Agenthera {
                 Ok(()) => self.history_notice.clear(),
                 Err(error) => {
                     self.history_notice = format!("Chat save failed: {error}. Retrying.");
-                    self.history_dirty.extend(self.sessions.iter().map(|s| s.id.clone()));
+                    self.history_dirty.extend(self.sessions.iter().chain(&self.archived_sessions).map(|s| s.id.clone()));
                     self.history_index_dirty = true;
                     self.history_due = Instant::now() + Duration::from_secs(5);
                 }
@@ -712,11 +722,13 @@ impl Agenthera {
             let batch = self.history_batch(true);
             if let Err(error) = store.close(batch) {
                 self.history = History::open(&self.config.workspace).ok().map(|(store, _, _)| store);
-                self.history_dirty.extend(self.sessions.iter().map(|s| s.id.clone()));
+                self.history_dirty.extend(self.sessions.iter().chain(&self.archived_sessions).map(|s| s.id.clone()));
                 self.history_index_dirty = true;
                 return Err(format!("Could not save current project: {error}"));
             }
         }
+        let (visible, archived_sessions): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|chat| !chat.archived);
+        sessions = visible;
         let mut dirty = HashSet::new();
         for chat in &mut sessions {
             if chat.recover() { dirty.insert(chat.id.clone()); }
@@ -728,6 +740,7 @@ impl Agenthera {
         }
         self.selected = selected_id.as_ref().and_then(|id| sessions.iter().position(|s| &s.id == id)).unwrap_or(0);
         self.sessions = sessions;
+        self.archived_sessions = archived_sessions;
         self.history = Some(next_store);
         self.history_dirty = dirty;
         self.history_index_dirty = true;
@@ -1124,7 +1137,7 @@ impl Agenthera {
                                     }
                                     ui.separator();
                                     if ui.button(RichText::new("Delete conversation").color(RED)).clicked() {
-                                        action = Some(ConversationAction::Delete(i)); ui.close();
+                                        action = Some(ConversationAction::Delete(i, response.rect.right_top() + egui::vec2(8.0, 0.0))); ui.close();
                                     }
                                 });
                             });
@@ -1183,7 +1196,9 @@ impl Agenthera {
                 self.history_index_dirty = true;
                 self.mark_history(self.selected, true);
             }
-            ConversationAction::Delete(i) => self.delete = Some(i),
+            ConversationAction::Delete(i, anchor) => self.delete = Some(DeleteConversation {
+                index: i, anchor, remove_history: self.history.is_none(),
+            }),
         }
     }
 
@@ -1213,25 +1228,43 @@ impl Agenthera {
                 }
             }
         }
-        if let Some(i) = self.delete {
+        if let Some(dialog) = self.delete.as_mut() {
+            let i = dialog.index;
             let mut confirm = false;
-            let mut cancel = false;
+            let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            let has_history = self.history.is_some();
             egui::Window::new("Delete conversation?").collapsible(false).resizable(false)
+                .fixed_pos(dialog.anchor).default_width(310.0).constrain(true)
                 .show(ctx, |ui| {
                     if let Some(session) = self.sessions.get(i) {
-                        ui.label(format!("Delete \"{}\" and its messages?", session.title));
+                        ui.label(format!("Remove \"{}\" from the conversation list?", session.title));
                     }
-                    muted(ui, "This cannot be undone.");
+                    ui.add_enabled(has_history, egui::Checkbox::new(&mut dialog.remove_history, "Also remove from workspace chat history"));
+                    if !has_history {
+                        muted(ui, "History storage is unavailable. A retained copy cannot be saved.");
+                    } else if dialog.remove_history {
+                        muted(ui, "Permanently deletes this conversation and its stored messages. This cannot be undone.");
+                    } else {
+                        muted(ui, "The chat is hidden from the sidebar but remains available to the workspace chat history tool.");
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { cancel = true; }
                         if ui.button(RichText::new("Delete").color(RED)).clicked() { confirm = true; }
                     });
                 });
+            let remove_history = dialog.remove_history;
             if cancel || confirm { self.delete = None; }
-            if confirm && !self.busy() && i < self.sessions.len() {
+            if confirm && !cancel && !self.busy() && i < self.sessions.len() {
                 self.capture_current();
-                let removed = self.sessions.remove(i);
-                self.history_dirty.remove(&removed.id);
+                self.history_dirty.insert(self.sessions[self.selected].id.clone());
+                let mut removed = self.sessions.remove(i);
+                if remove_history {
+                    self.history_dirty.remove(&removed.id);
+                } else {
+                    removed.archived = true;
+                    self.history_dirty.insert(removed.id.clone());
+                    self.archived_sessions.push(removed);
+                }
                 if self.sessions.is_empty() {
                     self.sessions.push(session());
                     self.history_dirty.insert(self.sessions[0].id.clone());
@@ -1242,6 +1275,7 @@ impl Agenthera {
                 } else if i < self.selected { self.selected -= 1; }
                 self.history_index_dirty = true;
                 self.history_due = Instant::now();
+                self.checkpoint_history();
             }
         }
     }

@@ -80,6 +80,10 @@ By default, local rules must also allow automatic approval. To follow every vali
 
 Browser previews run outside the command sandbox. Choose **Approve once** for a single preview or **Always allow screenshots** for all HTML previews in the displayed workspace, including future chats. Only trust workspaces whose scripts you trust. Vision settings still control whether images go to the model. To remove a grant, open **Settings → Agent → Screenshot permissions**, select **Revoke** and save settings.
 
+## Conversation history
+
+Right-click a conversation and select **Delete conversation**. The confirmation appears beside the selected conversation. By default, deletion hides the conversation from the sidebar but retains its saved messages for the current workspace's `chat_history` tool, including after restarting. Check **Also remove from workspace chat history** to permanently remove its stored snapshot.
+
 ## Team mode
 
 Select **Team** beside the model picker before sending a message. **Strategist** speaks first, chooses a plan and may ask a specialist a consequential question. **Practicality** checks feasibility and **Critic** reviews risks and missing checks. Only Strategist may initiate a peer reply; the named advisor speaks next. A substantive directed answer replaces that advisor's redundant opening contribution. Advisors use direct, streamed responses without a separate reasoning phase; the lead's reasoning setting is unchanged. Each member replies in a separate chat message with their name and avatar. Mentions such as `@Critic` appear in blue. Agenthera combines the advice into one response and handles all tools under your existing approval settings.

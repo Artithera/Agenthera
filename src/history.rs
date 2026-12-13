@@ -320,6 +320,29 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn retained_conversations_survive_sidebar_removal_and_restart() {
+        let dir = std::env::temp_dir().join(format!("agenthera-archive-{}", new_id()));
+        let (store, _, _) = History::open_at(&dir).unwrap();
+        let mut archived = crate::ui::session();
+        let visible = crate::ui::session();
+        let archived_id = archived.id.clone();
+        let visible_id = visible.id.clone();
+        archived.archived = true;
+        store.close(Batch { ids: vec![visible_id.clone(), archived_id.clone()], selected: visible_id.clone(), chats: vec![visible, archived] }).unwrap();
+        let (store, chats, selected) = History::open_at(&dir).unwrap();
+        let (visible, archived): (Vec<_>,Vec<_>) = chats.into_iter().partition(|chat| !chat.archived);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, archived_id);
+        assert_eq!(archived[0].history_summary()["archived"], true);
+        assert_eq!(selected.as_deref(), Some(visible_id.as_str()));
+        assert!(dir.join(format!("{archived_id}.json")).exists());
+        store.close(Batch { ids: vec![visible_id.clone()], selected: visible_id, chats: Vec::new() }).unwrap();
+        assert!(!dir.join(format!("{archived_id}.json")).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn project_identity_and_independent_stores() {
         let root = std::env::temp_dir().join(format!("agenthera-projects-{}", new_id()));
         fs::create_dir_all(root.join("a")).unwrap();
