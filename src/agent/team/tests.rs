@@ -743,8 +743,24 @@ fn legacy_settings_stay_solo_and_team_preference_round_trips() {
     // Preserve a real default-context smoke test with the full tool schema.
     config.context_capacity = Config::default().context_capacity;
     let (rx, _, dir) = launch(config);
-    let (socket, lead) = request(&server);
+    // Report the actual agent failure if context preparation rejects the
+    // request before it reaches the mock server.
+    let (socket, lead) = match std::panic::catch_unwind(|| request(&server)) {
+        Ok(request) => request,
+        Err(error) => {
+            if let Some(Event::Done(Err(reason))) = rx.try_iter().find(|e| matches!(e, Event::Done(_))) {
+                panic!("Default-context agent failed before inference: {reason}");
+            }
+            std::panic::resume_unwind(error)
+        }
+    };
     assert!(lead["tools"].is_array());
+    let names = lead["tools"].as_array().unwrap();
+    for name in ["read_file", "apply_anchored", "run_command", "chat_history", "web_search"] {
+        assert!(names.iter().any(|t| t["function"]["name"] == name), "Missing tool {name} at default context");
+    }
+    #[cfg(windows)]
+    assert!(names.iter().any(|t| t["function"]["name"] == "environment_info"));
     reply(socket, json!({"content":"Solo"}));
     assert!(matches!(rx.iter().last(), Some(Event::Done(Ok(answer))) if answer == "Solo"));
     fs::remove_dir(dir).unwrap();
