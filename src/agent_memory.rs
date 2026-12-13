@@ -31,7 +31,8 @@ impl Action {
         // Persist only bounded operation classifications, never raw command
         // arguments or arbitrary output. These are historical hints, not proof
         // that files still exist.
-        let outcome = if name == "run_command" && content.contains("[Extraction produced no files.") { "extraction produced no files" }
+        let outcome = if name == "run_command" && content.contains("[Transfer failed:") { "download transfer failed; verify URL and output before use" }
+            else if name == "run_command" && content.contains("[Extraction produced no files.") { "extraction produced no files" }
             else if name == "run_command" && outcome == "exit success" && content.contains("Extracting archive:") && content.contains("Everything is Ok") { "archive extraction reported success; verify existing files before extracting again" }
             else if name == "read_file" && content.contains("\nFormat: ELF") { "ELF header inspected; use original executable, not archive extraction" }
             else { outcome };

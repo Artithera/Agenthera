@@ -268,10 +268,15 @@ impl HostPlan {
                 }
             }
         }
-        let executable = candidates.into_iter().find(|p| p.is_file())
-            .or_else(|| agent::resolve_program(root, cwd, program).ok())
-            .or_else(|| crate::dependencies::cached_program(program))
-            .ok_or_else(|| format!("Host executable {program:?} not found. Use environment tools to locate or obtain it."))?;
+        let executable = if Path::new(program).is_absolute() || program.contains(['/', '\\']) || program.starts_with('.') {
+            // Preserve the exact searched path and cwd diagnostic.
+            agent::resolve_program(root,cwd,program)?
+        } else {
+            candidates.into_iter().find(|p| p.is_file())
+                .or_else(|| agent::resolve_program(root, cwd, program).ok())
+                .or_else(|| crate::dependencies::cached_program(program))
+                .ok_or_else(|| format!("Host executable {program:?} not found. Use discover_tools; project binaries require an explicit path relative to cwd."))?
+        };
         let identity = executable.canonicalize().map_err(|e| e.to_string())?;
         if !identity.is_file() || !identity.extension().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("exe")) {
             return Err("Host execution requires a native Windows .exe; invoke scripts using Bash or PowerShell.".into());

@@ -169,7 +169,7 @@ fn tools() -> Vec<Value> {
         tool("write_file", "Create a new file and missing parents (512 KiB max). Existing files require apply_anchored. Emit path and language before content.",
             json!({"path":path,"language":language,"content":{"type":"string","description":"Complete new file contents."}}), &["path","language","content"]),
         tool("run_command", if cfg!(windows) { "Run native Windows command; independent review before execution. Raw argv; Bash: -c SCRIPT." } else { "Run offline sandbox command after independent review. Raw argv." },
-            json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"One raw string per argument; quote only inside shell scripts."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"allow_reextract":{"type":"boolean","description":"Top-level boolean for intentional fresh extraction only (purpose=change); never a CLI argument or guard bypass."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
+            json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Arguments ONLY, never repeat program. Raw strings; quote inside scripts only."},"cwd":{"type":"string","description":"Workspace-relative working directory, default ."},"allow_reextract":{"type":"boolean","description":"Top-level boolean for intentional fresh extraction only (purpose=change); never a CLI argument or guard bypass."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
         tool("web_search","Search public web for current information. Returns URLs and snippets; open sources.",json!({"query":{"type":"string"}}),&["query"]),
         tool("web_open","Read static public HTTPS page as text; retain page ID for web_find.",json!({"url":{"type":"string"}}),&["url"]),
         tool("web_find","Find literal text or page through an already opened page without network.",json!({"id":{"type":"integer"},"query":{"type":"string"},"start_line":{"type":"integer","minimum":1}}),&["id"]),
@@ -1282,6 +1282,21 @@ fn execute_job(
                 success = false;
                 s.push_str("\n[Extraction produced no files. Exit zero does not establish that the requested artifact exists. Verify the input/filter or use the original executable directly.]");
             }
+            if name=="run_command" && effective_args.as_ref().ok().is_some_and(|a|{
+                let name=a["program"].as_str().unwrap_or("").rsplit(['/','\\']).next().unwrap_or("").to_ascii_lowercase();
+                name.trim_end_matches(".exe")=="curl"
+            }) && curl_transfer_failed(&s) {
+                success=false;
+                let at=s.find('\n').unwrap_or(s.len());
+                s.insert_str(at,"\n[Transfer failed: curl reported an error even if the final process exit was zero. Do not treat downloaded files as valid. Check the URL and output.]");
+            }
+            if name=="run_command" && effective_args.as_ref().ok().is_some_and(|a|{
+                let name=a["program"].as_str().unwrap_or("").rsplit(['/','\\']).next().unwrap_or("").to_ascii_lowercase();
+                matches!(name.trim_end_matches(".exe"),"7z"|"7za") && a["args"][0]=="l"
+            }) {
+                let at=s.find('\n').unwrap_or(s.len());
+                s.insert_str(at,"\n[Archive listing only: listed paths are inside the archive, not extracted workspace files.]");
+            }
             status(tx, if success { format!("Finished {name}") } else { format!("{name} failed or did not satisfy its operation") });
             (s, success)
         }
@@ -1909,6 +1924,9 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                         prepare_git_arguments(root,&cwd,&mut checked)?;
                         if checked!=args {return Err("Git arguments changed after approval; request a new command.".into());}
                     }
+                    if program.rsplit(['/','\\']).next().is_some_and(|name|name.eq_ignore_ascii_case("cargo")||name.eq_ignore_ascii_case("cargo.exe")){
+                        cargo_manifest(root,&cwd,&args)?;
+                    }
                     let outcome = plan.run(config.command_timeout_secs, cancel, tx, activity_id);
                     let _ = tx.send(Event::WorkspaceChanged(None));
                     return outcome;
@@ -2171,6 +2189,60 @@ fn default_command_backend(_program: &str) -> &'static str {
 
 // Normalize only unambiguous argument syntax before review. Never change
 // arbitrary shell source or guess a path when more than one file could match.
+// Cargo searches ancestor directories implicitly. Do not let a build in a
+// nested project accidentally build the application that contains it.
+fn cargo_manifest(root:&Path,cwd:&Path,argv:&[String])->Result<Option<PathBuf>,String>{
+    let Some(first)=argv.first().map(String::as_str) else{return Ok(None)};
+    if first.contains(['/', '\\']) || first.ends_with(".exe"){
+        return Err("Cargo expects a subcommand, not a binary path. Run the built executable directly as program (exclude its name from args), or use cargo run with the correct project cwd.".into());
+    }
+    if matches!(first,"--features"|"--release"|"--manifest-path"|"--locked"|"--offline"){
+        return Err("Cargo subcommand must precede its options: for example args=[\"build\",\"--release\"]. Set cwd to the crate being built.".into());
+    }
+    if !matches!(first,"build"|"check"|"run"|"test"|"clippy"|"bench"|"doc"|"metadata"|"rustc"|"rustdoc"|"tree"|"clean"|"update"|"fetch"|"generate-lockfile"|"package"|"publish"){return Ok(None);}
+    let mut explicit=None;
+    let mut iter=argv.iter().skip(1);
+    while let Some(arg)=iter.next(){
+        if arg=="--"{break;}
+        let value=if arg=="--manifest-path"{Some(iter.next().ok_or("Missing --manifest-path value.")?.as_str())}
+            else{arg.strip_prefix("--manifest-path=")};
+        if let Some(value)=value{
+            if explicit.is_some(){return Err("Specify only one Cargo manifest.".into());}
+            let path=cwd.join(value);
+            explicit=Some(existing(root,&path.to_string_lossy())?);
+        }
+    }
+    let manifest=if let Some(path)=explicit{path}else{
+        cwd.ancestors().take_while(|p|p.starts_with(root)).map(|p|p.join("Cargo.toml"))
+            .find(|p|p.is_file()).ok_or("No Cargo.toml within the selected workspace ancestry. Use list_files to locate the actual crate and set run_command.cwd to that directory; do not build a parent project.")?
+            .canonicalize().map_err(|e|e.to_string())?
+    };
+    if !manifest.starts_with(root)||!manifest.is_file(){return Err("Cargo manifest must be a file inside the workspace.".into());}
+    Ok(Some(manifest))
+}
+
+fn command_argv_check(name:&str,argv:&[String])->Result<(),String>{
+    if matches!(name,"git"|"cargo"|"curl"|"wget"|"7z"|"7za"|"cmake"|"ninja"|"where") && argv.len()>1 &&
+        argv.first().is_some_and(|a|a.to_ascii_lowercase().trim_end_matches(".exe")==name){
+        return Err(format!("Duplicate executable in args. program already selects {name}. Use args={} instead.",json!(&argv[1..])));
+    }
+    if matches!(name,"7z"|"7za") && argv.first().is_some_and(|v|matches!(v.as_str(),"l"|"list")) &&
+        argv.iter().skip(1).any(|v|v.starts_with("-o")||v=="-y"||v.starts_with("-ao")){
+        return Err("7-Zip l only lists archive entries; it cannot extract files. Remove extraction flags for listing, or explicitly use x with -oDIRECTORY for extraction. Archive entries do not exist on disk until extracted.".into());
+    }
+    if matches!(name,"7z"|"7za") && argv.iter().any(|v|v=="-o"){
+        return Err("7-Zip output switch requires one argument: -oDIRECTORY, not separate -o and directory strings.".into());
+    }
+    Ok(())
+}
+
+fn curl_transfer_failed(output:&str)->bool{
+    output.split_once("\nstderr:\n").is_some_and(|(_,stderr)|stderr.lines().any(|line|{
+        line.trim_start().strip_prefix("curl: (").and_then(|s|s.split_once(')'))
+            .is_some_and(|(code,_)|code.parse::<u32>().is_ok_and(|n|n!=0))
+    }))
+}
+
 fn prepare_command(root: &Path, args: &Value, interactive: bool) -> Result<(Value, Option<String>), String> {
     let program = argument(args, "program")?;
     let mut effective = args.clone();
@@ -2188,6 +2260,18 @@ fn prepare_command(root: &Path, args: &Value, interactive: bool) -> Result<(Valu
         .collect::<Result<_, _>>()?;
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
+    command_argv_check(name,&argv)?;
+    if name=="cargo" {
+        let cwd=existing(root,args["cwd"].as_str().unwrap_or("."))?;
+        if let Some(manifest)=cargo_manifest(root,&cwd,&argv)? {
+            notes.push(format!("Cargo manifest: {}. A successful build does not prove a particular binary was produced; inspect the project's actual output.",display_path(&manifest)));
+        }
+    }
+    if name=="curl" && !argv.iter().any(|v|matches!(v.as_str(),"--next"|"-:"|"--no-fail"|"--no-fail-early"|"--fail-with-body")) &&
+        argv.iter().any(|v|v=="-o"||v=="-O"||v=="--output"||v=="--remote-name"||v.starts_with("--output=")) {
+        argv.splice(0..0,["--fail-early".into(),"--fail".into()]);
+        notes.push("Enabled curl failure on HTTP errors and earlier failed transfers; download success requires successful transfers.".into());
+    }
     if name == "git" {
         let cwd = existing(root,args["cwd"].as_str().unwrap_or("."))?;
         if let Some(destination) = prepare_git_arguments(root,&cwd,&mut argv)? {
@@ -3077,6 +3161,32 @@ mod tests {
         assert!(inspect_binary(&path,&json!({})).unwrap().is_none());
         assert!(inspect_binary(&path,&json!({"binary":true})).unwrap().unwrap().contains("70 6c 61"));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn native_command_validation_prevents_misleading_success_and_parent_builds(){
+        let dir=std::env::temp_dir().join(format!("agenthera-argv-{}",crate::history::new_id()));
+        fs::create_dir_all(dir.join("workspace/dependency")).unwrap();
+        fs::write(dir.join("Cargo.toml"),"[workspace]\n").unwrap();
+        let root=dir.join("workspace").canonicalize().unwrap();
+        for (program,argv) in [("git",vec!["git","clone","url"]),("curl",vec!["curl","-L","url"]),("where",vec!["where","tool"]),("7z",vec!["7z","l","archive"])]{
+            let input=json!({"program":program,"args":argv,"purpose":"inspect"});
+            assert!(prepare_command(&root,&input,true).unwrap_err().contains("Duplicate executable"));
+        }
+        let listing=json!({"program":"7z","args":["l","archive","-o.","-y"],"purpose":"change"});
+        assert!(prepare_command(&root,&listing,true).unwrap_err().contains("only lists"));
+        let cargo=json!({"program":"cargo","args":["build","--release"],"purpose":"change"});
+        assert!(prepare_command(&root,&cargo,true).unwrap_err().contains("parent project"));
+        fs::write(root.join("dependency/Cargo.toml"),"[workspace]\n").unwrap();
+        let mut nested=cargo.clone();nested["cwd"]=json!("dependency");
+        assert!(prepare_command(&root,&nested,true).unwrap().1.unwrap().contains("Cargo manifest:"));
+        let bad=json!({"program":"cargo","args":["target/release/tool"],"purpose":"inspect"});
+        assert!(prepare_command(&root,&bad,true).unwrap_err().contains("not a binary path"));
+        let download=json!({"program":"curl","args":["-L","https://example.com/file","--output","file"],"purpose":"change"});
+        assert_eq!(prepare_command(&root,&download,true).unwrap().0["args"],json!(["--fail-early","--fail","-L","https://example.com/file","--output","file"]));
+        assert!(curl_transfer_failed("Exit: exit code: 0\nstdout:\n404: Not Found\nstderr:\ncurl: (6) Could not resolve host"));
+        assert!(!curl_transfer_failed("Exit: exit code: 0\nstdout:\ncurl: (6) example\nstderr:\n"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
