@@ -2,6 +2,7 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
 
 mod settings;
+mod token_animation;
 
 use crate::agent::{self, Config, Event};
 use crate::runtime::{self, Runtime};
@@ -74,6 +75,8 @@ struct Message {
     #[serde(deserialize_with = "deserialize_role")]
     role: String,
     text: String, tool: Option<ToolCard>, subagent: Option<SubagentCard>, expanded: bool, meter: StreamMeter,
+    #[serde(skip)]
+    animation: token_animation::Animation,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct ToolCard {
@@ -143,7 +146,7 @@ impl Message {
         }
     }
 
-    fn new(role: &str, text: String) -> Self { Self { role: role.to_owned(), text, tool: None, subagent: None, expanded: false, meter: StreamMeter::default() } }
+    fn new(role: &str, text: String) -> Self { Self { role: role.to_owned(), text, tool: None, subagent: None, expanded: false, meter: StreamMeter::default(), animation: Default::default() } }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct RunHistory {
@@ -265,7 +268,7 @@ impl Session {
             let mut meter = StreamMeter::default();
             meter.add(name.len() + arguments.len(), at);
             self.push_activity(Message {
-                role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter,
+                role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter, animation: Default::default(),
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
                     name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
             });
@@ -277,7 +280,7 @@ impl Session {
         let Some(advisor) = message.subagent.as_mut().filter(|a| a.advisor) else { return };
         if advisor.tools.iter().any(|m| m.tool.as_ref().is_some_and(|t| t.id == id)) { return; }
         advisor.tools.push(Message {
-            role: "tool".into(), text: String::new(), subagent: None, expanded: false, meter: StreamMeter::default(),
+            role: "tool".into(), text: String::new(), subagent: None, expanded: false, meter: StreamMeter::default(), animation: Default::default(),
             tool: Some(ToolCard { id, title: name.clone(), name, draft: false, live_output: String::new(),
                 output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(),
                 arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
@@ -318,7 +321,7 @@ impl Session {
             message.expanded = true;
         } else {
             self.push_activity(Message {
-                role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(),
+                role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(), animation: Default::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
                     output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, finished_lines: None }),
             });
@@ -354,7 +357,7 @@ impl Session {
 
     fn attach_subagent(&mut self, id: u64, title: String, detail: String, advisor: bool, parent_tool: Option<u64>) {
         let review = Message {
-            role: "subagent".into(), text: detail, tool: None, expanded: true, meter: StreamMeter::default(),
+            role: "subagent".into(), text: detail, tool: None, expanded: true, meter: StreamMeter::default(), animation: Default::default(),
             subagent: Some(SubagentCard { id, title, advisor, started: Instant::now(), reasoning: String::new(), response: String::new(), result: None, tools: Vec::new() }),
         };
         if let Some(parent) = parent_tool {
@@ -813,6 +816,7 @@ impl Agenthera {
 
     fn inference_config(&self) -> Config {
         let mut config = self.config.clone();
+        config.token_probabilities = self.chat_settings.streaming_style != runtime::StreamingStyle::Standard;
         if config.managed {
             if let Some(connection) = &self.runtime.connection {
                 config.endpoint = connection.endpoint.clone();
@@ -989,6 +993,11 @@ impl Agenthera {
                     }
                     if !self.cancel.load(Ordering::Relaxed) {
                         self.status = if reasoning { "Reasoning".into() } else { "Generating response".into() };
+                    }
+                }
+                Event::TokenProbabilities { tokens, at } => {
+                    if let Some(message) = self.live_answer.and_then(|i| self.sessions[self.selected].messages.get_mut(i)) {
+                        message.animation.push(&message.text, tokens, at, self.chat_settings.streaming_style);
                     }
                 }
                 Event::RoundTools => {
@@ -2389,7 +2398,9 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
                         ui.visuals_mut().override_text_color = None;
                         ui.visuals_mut().widgets.noninteractive.fg_stroke.color = TEXT;
                     }
-                    render_message(ui, cache, &markdown);
+                    if advisor.is_some() || !message.animation.render(ui, cache, &markdown) {
+                        render_message(ui, cache, &markdown);
+                    }
                 }
                 if let Some(agent) = advisor {
                     match &agent.result {

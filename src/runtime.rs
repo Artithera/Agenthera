@@ -157,9 +157,19 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamingStyle {
+    #[default]
+    Standard,
+    Sequential,
+    Convergence,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatSettings {
+    pub streaming_style: StreamingStyle,
     pub text_size: u8,
     pub width: u16,
     pub spacing: u8,
@@ -170,7 +180,7 @@ pub struct ChatSettings {
 
 impl Default for ChatSettings {
     fn default() -> Self {
-        Self { text_size: 14, width: 880, spacing: 10, avatars: true, follow: true, ctrl_enter: false }
+        Self { streaming_style: StreamingStyle::Standard, text_size: 14, width: 880, spacing: 10, avatars: true, follow: true, ctrl_enter: false }
     }
 }
 
@@ -910,7 +920,7 @@ mod tests {
     fn chat_preferences_preserve_legacy_defaults_and_round_trip() {
         let mut prefs: Preferences = serde_json::from_str(r#"{"agent":{"auto_approve_workspace":false}}"#).unwrap();
         assert_eq!(prefs.chat, ChatSettings::default());
-        prefs.chat = ChatSettings { text_size: 18, width: 1120, spacing: 5, avatars: false, follow: false, ctrl_enter: true };
+        prefs.chat = ChatSettings { streaming_style: StreamingStyle::Convergence, text_size: 18, width: 1120, spacing: 5, avatars: false, follow: false, ctrl_enter: true };
         let saved: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
         assert!(!saved.agent.auto_approve_workspace);
         assert_eq!(saved.chat.bounded(), prefs.chat);

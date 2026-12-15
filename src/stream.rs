@@ -176,8 +176,67 @@ pub struct Completion {
     pub deferred: bool,
 }
 
+// Optional presentation metadata. Text decoding and tool validation remain authoritative.
+#[derive(Clone, Debug)]
+pub struct TokenCandidate {
+    pub text: String,
+    pub probability: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct TokenProbability {
+    pub text: String,
+    pub alternatives: Vec<TokenCandidate>,
+}
+
+fn probability(value: &Value) -> Option<f32> {
+    let log = value.as_f64()?;
+    (log.is_finite() && log <= 0.0 && log >= -100.0).then(|| log.exp() as f32)
+}
+
+fn token_text(value: &Value) -> Option<String> {
+    let text = value["token"].as_str()?;
+    if text.is_empty() || text.len() > 256 || text.contains('\u{fffd}') { return None; }
+    if let Some(bytes) = value["bytes"].as_array() {
+        let raw = bytes.iter().map(|b| u8::try_from(b.as_u64()?).ok()).collect::<Option<Vec<_>>>()?;
+        if raw != text.as_bytes() { return None; }
+    }
+    Some(text.to_owned())
+}
+
+fn token_probabilities(choice: &Value, content: &str) -> Vec<TokenProbability> {
+    let Some(entries) = choice["logprobs"]["content"].as_array() else { return Vec::new(); };
+    if entries.len() > 128 { return Vec::new(); }
+    let mut tokens = Vec::new();
+    let mut offset = 0;
+    for entry in entries {
+        let Some(text) = token_text(entry) else { return Vec::new(); };
+        if !content.get(offset..).is_some_and(|tail| tail.starts_with(&text)) { return Vec::new(); }
+        offset += text.len();
+        let mut alternatives: Vec<TokenCandidate> = Vec::new();
+        if let (Some(selected), Some(candidates)) = (probability(&entry["logprob"]), entry["top_logprobs"].as_array()) {
+            let mut sum = selected;
+            for candidate in candidates.iter().take(20) {
+                let (Some(other), Some(p)) = (token_text(candidate), probability(&candidate["logprob"])) else { continue; };
+                if other == text || p <= 0.0 || other.trim().is_empty() || other.chars().any(char::is_control)
+                    || alternatives.iter().any(|c| c.text == other) { continue; }
+                sum += p;
+                alternatives.push(TokenCandidate { text: other, probability: p });
+            }
+            // Reject inconsistent distributions (including placeholder probabilities).
+            if sum > 1.01 { alternatives.clear(); }
+        }
+        alternatives.sort_by(|a,b| a.probability.total_cmp(&b.probability));
+        if alternatives.len() > 4 { alternatives.drain(..alternatives.len()-4); }
+        tokens.push(TokenProbability { text, alternatives });
+    }
+    if offset != content.len() || !tokens.iter().any(|t| !t.alternatives.is_empty()) { return Vec::new(); }
+    tokens
+}
+
 #[derive(Default)]
 struct Decoder {
+    probabilities: Vec<TokenProbability>,
     text: Text,
     calls: Vec<Option<Call>>,
     usage: Option<u64>,
@@ -196,6 +255,7 @@ fn append(target: &mut String, value: &Value) {
 
 impl Decoder {
     fn event(&mut self, data: &str, publish: &mut impl FnMut(bool, &str), tool_delta: &mut impl FnMut(usize, &str, &str)) -> Result<(), String> {
+        self.probabilities.clear();
         if data.trim() == "[DONE]" { self.done = true; return Ok(()); }
         let v: Value = serde_json::from_str(data).map_err(|e| format!("Invalid stream JSON: {e}"))?;
         if let Some(error) = v.get("error") { return Err(format!("Model stream error: {error}")); }
@@ -211,7 +271,14 @@ impl Decoder {
         if let Some(s) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()) {
             self.text.native(s, publish);
         }
-        if let Some(s) = delta["content"].as_str() { self.text.content(s, false, publish); }
+        if let Some(s) = delta["content"].as_str() {
+            let before = self.text.answer.len();
+            self.text.content(s, false, publish);
+            // Only forward metadata when this exact chunk became answer text.
+            if self.text.answer.get(before..) == Some(s) && !s.is_empty() {
+                self.probabilities = token_probabilities(choice, s);
+            }
+        }
         if !delta["tool_calls"].is_null() {
             let calls = delta["tool_calls"].as_array().ok_or("Invalid streamed tool call list")?;
             for part in calls {
@@ -350,8 +417,17 @@ pub fn read_agent(
 
 pub fn read_agent_checked(
     reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
+    publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
+    preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
+) -> Result<Completion, String> {
+    read_agent_with_probabilities(reader, event_stream, cancel, sequential_writes, publish, tool_delta, preflight, |_| {})
+}
+
+pub(crate) fn read_agent_with_probabilities(
+    reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
     mut publish: impl FnMut(bool, &str), mut tool_delta: impl FnMut(usize, &str, &str),
     mut preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
+    mut probabilities: impl FnMut(Vec<TokenProbability>),
 ) -> Result<Completion, String> {
     let mut reader = BufReader::new(reader.take(LIMIT + 1));
     if !event_stream {
@@ -406,6 +482,7 @@ pub fn read_agent_checked(
         if line.is_empty() {
             if !data.is_empty() {
                 decoder.event(&data, &mut publish, &mut tool_delta)?;
+                if !decoder.probabilities.is_empty() { probabilities(std::mem::take(&mut decoder.probabilities)); }
                 data.clear();
                 if decoder.done { break; }
                 // Some model templates ignore parallel_tool_calls=false. As soon
@@ -440,6 +517,23 @@ mod tests {
         s
     }
     fn delta(d: Value) -> Value { json!({"choices":[{"index":0,"delta":d}]}) }
+    #[test]
+    fn token_candidates_are_exact_sorted_and_optional() {
+        let choice = json!({"logprobs":{"content":[
+            {"token":" A","logprob":-1.5,"top_logprobs":[
+                {"token":" B","logprob":-0.7},{"token":" C","logprob":-2.0},{"token":" A","logprob":-1.5}
+            ]},{"token":" test","logprob":-0.1}
+        ]}});
+        let tokens = token_probabilities(&choice, " A test");
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].alternatives[0].text, " C");
+        assert_eq!(tokens[0].alternatives[1].text, " B");
+        assert!(token_probabilities(&choice, " A other").is_empty());
+        let fake = json!({"logprobs":{"content":[{"token":" A","logprob":0.0,"top_logprobs":[{"token":" B","logprob":-0.7}]}]}});
+        assert!(token_probabilities(&fake, " A").is_empty());
+        assert!(token_probabilities(&json!({}), " A").is_empty());
+    }
+
     #[test]
     fn streams_text_and_split_think_tags() {
         let source = stream(&[
