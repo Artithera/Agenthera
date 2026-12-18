@@ -464,12 +464,12 @@ impl LiveFile {
         let end = if normalize { display_offset(&self.raw, change.range.end) } else { Some(change.range.end) };
         let (Some(start), Some(end)) = (start, end) else {
             self.invalidate();
-            return;
+            return false;
         };
         let inserted = if normalize { change.text.replace("\r\n", "\n") } else { change.text.clone() };
         let Some(removed) = self.file.text.get(start..end) else {
             self.invalidate();
-            return;
+            return false;
         };
         let line_count_changed = removed.bytes().filter(|b| *b == b'\n').count()
             != inserted.bytes().filter(|b| *b == b'\n').count();
