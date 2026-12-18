@@ -6,7 +6,9 @@ use crate::{runtime::StreamingStyle, stream::TokenProbability};
 use egui::{text::{CCursor, LayoutJob, TextFormat}, pos2, vec2, Align2, Rect, Sense, TextStyle};
 use std::ops::Range;
 
-const DURATION: Duration = Duration::from_millis(150);
+// A rolling visual window makes transitions perceptible at high generation rates.
+// This affects presentation only; sampled text continues streaming immediately.
+const DURATION: Duration = Duration::from_millis(650);
 const MAX_ACTIVE: usize = 48;
 
 #[derive(Clone)]
@@ -168,6 +170,12 @@ mod tests {
         assert_eq!(plain_tail("Hello **world**."), None);
         assert_eq!(plain_tail("~~~rust\n\nHello world."), None);
         assert_eq!(plain_tail("- Hello world."), None);
+    }
+
+    #[test]
+    fn animation_window_is_long_enough_to_perceive_fast_streams() {
+        assert!(DURATION >= Duration::from_millis(600));
+        assert!(DURATION < Duration::from_secs(1));
     }
 
     #[test]
