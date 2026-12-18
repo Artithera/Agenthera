@@ -1471,7 +1471,7 @@ impl Agenthera {
                                                         } else { plain_output(ui, "arguments", &message.text); }
                                                     }
 
-if !tool.live_output.is_empty() {
+                                                    if !tool.live_output.is_empty() {
                                                         muted(ui, if tool.output.is_none() { "Live output" } else { "Partial output" });
                                                         if let Some(path) = tool.title.strip_prefix("Read ") {
                                                             let language = declared_language(tool.arguments.as_deref().unwrap_or(&message.text));
