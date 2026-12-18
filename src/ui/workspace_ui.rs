@@ -13,6 +13,16 @@ fn chrome() -> Frame {
         .inner_margin(egui::Margin::symmetric(12, 7))
 }
 
+fn title_bar_interaction(ui: &mut egui::Ui) -> egui::Response {
+    let content = egui::Rect::from_min_size(
+        ui.min_rect().min,
+        Vec2::new(ui.available_width(), 30.0),
+    );
+    // Include the frame margins so the whole header participates in dragging.
+    let title = chrome().outer_rect(content);
+    ui.interact(title, ui.scope_id().with("window_drag"), egui::Sense::click_and_drag())
+}
+
 fn name(path: &str) -> &str {
     Path::new(path)
         .file_name()
@@ -95,15 +105,7 @@ impl Agenthera {
             .resizable(false)
             .frame(chrome())
             .show(ui, |ui| {
-                let title = egui::Rect::from_min_size(
-                    ui.min_rect().min,
-                    Vec2::new(122.0, 30.0),
-                );
-                let drag = ui.interact(
-                    title,
-                    ui.scope_id().with("window_drag"),
-                    egui::Sense::click_and_drag(),
-                );
+                let drag = title_bar_interaction(ui);
                 if drag.drag_started() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
@@ -168,14 +170,12 @@ impl Agenthera {
                             "External inference"
                         };
                         ui.horizontal(|ui| {
-                            ui.colored_label(
-                                if self.runtime.connection.is_some() || !local {
-                                    GREEN
-                                } else {
-                                    MUTED
-                                },
-                                "●",
-                            );
+                            let color = if self.runtime.connection.is_some() || !local {
+                                GREEN
+                            } else {
+                                MUTED
+                            };
+                            ui.add(egui::Label::new(RichText::new("●").color(color)).selectable(false));
                             if ui
                                 .button(label)
                                 .on_hover_text(&self.runtime.status)
@@ -818,6 +818,61 @@ fn tool_label<'a>(name: &'a str, description: &'a str) -> (&'a str, &'a str, Gly
 mod interaction_tests {
     use super::*;
     use crate::ui::ui_test_support::{frame, pointer_button};
+
+    fn title_bar_fixture(ui: &mut egui::Ui) -> (egui::Response, egui::Response) {
+        egui::Panel::top("test_title_bar")
+            .resizable(false)
+            .frame(chrome())
+            .show(ui, |ui| {
+                let title = title_bar_interaction(ui);
+                let button = ui.horizontal(|ui| {
+                    ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+                    ui.add(egui::Label::new("Agenthera").selectable(false));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.button("Settings")).inner
+                }).inner;
+                (title, button)
+            }).inner
+    }
+
+    #[test]
+    fn title_bar_drags_across_its_width_including_buttons() {
+        let ctx = egui::Context::default();
+        let (title, button) = frame(&ctx, vec![], title_bar_fixture);
+        let points = [
+            egui::pos2(title.rect.left() + 3.0, title.rect.center().y),
+            egui::pos2(title.rect.left() + 75.0, title.rect.center().y),
+            title.rect.center(),
+            button.rect.center(),
+            egui::pos2(title.rect.right() - 3.0, title.rect.center().y),
+        ];
+        for point in points {
+            frame(&ctx, pointer_button(point, true), title_bar_fixture);
+            let moved = point + egui::vec2(if point.x > 200.0 { -30.0 } else { 30.0 }, 0.0);
+            let (title, button) = frame(&ctx, vec![egui::Event::PointerMoved(moved)], title_bar_fixture);
+            assert!(title.drag_started(), "Drag did not start at {point:?}");
+            assert!(!button.clicked());
+            frame(&ctx, pointer_button(moved, false), title_bar_fixture);
+        }
+    }
+
+    #[test]
+    fn title_bar_double_click_preserves_button_clicks() {
+        for click_button in [false, true] {
+            let ctx = egui::Context::default();
+            let (title, button) = frame(&ctx, vec![], title_bar_fixture);
+            let point = if click_button { button.rect.center() } else { title.rect.center() };
+            for index in 0..2 {
+                frame(&ctx, pointer_button(point, true), title_bar_fixture);
+                let (title, button) = frame(&ctx, pointer_button(point, false), title_bar_fixture);
+                if index == 1 {
+                    assert_eq!(title.double_clicked(), !click_button);
+                    assert_eq!(button.double_clicked(), click_button);
+                } else {
+                    assert!(!title.double_clicked() && !button.double_clicked());
+                }
+            }
+        }
+    }
 
     #[test]
     fn navigation_text_accepts_clicks() {
