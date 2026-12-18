@@ -1110,7 +1110,7 @@ impl Editor {
         };
         let viewport = ui.available_rect_before_wrap();
         let user_scrolled = ui.input(|input| {
-            should_pause_follow(input.raw_scroll_delta.y, input.pointer.hover_pos(), viewport)
+            should_pause_follow(input.smooth_scroll_delta.y, input.pointer.hover_pos(), viewport)
         });
         if user_scrolled {
             if let Some(follow) = live_follow.as_deref_mut() {
