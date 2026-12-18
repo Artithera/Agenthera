@@ -1922,7 +1922,6 @@ struct FilePreview {
     size: usize,
     sent: usize,
     pending: String,
-    last: Instant,
 }
 
 impl FilePreview {
@@ -1936,7 +1935,6 @@ impl FilePreview {
         }});
         self.position += length;
         self.sent += length;
-        self.last = Instant::now();
         let _ = tx.try_send(Event::LiveProgress { id: self.id, progress: live_edit::Progress::Generating(self.sent) });
     }
 }
@@ -1978,7 +1976,7 @@ impl<'a> FilePreviews<'a> {
             original: Arc::from(original), strategy: live_edit::Strategy::Incremental };
         self.tx.send(Event::LiveBegin(begin)).ok()?;
         let mut session = FilePreview { id, position, revision: 0, size, sent: 0,
-            pending: String::new(), last: Instant::now() };
+            pending: String::new() };
         if !range.is_empty() {
             session.revision = 1;
             self.tx.send(Event::LiveChange { id, change: live_edit::Change {
@@ -2003,9 +2001,10 @@ impl<'a> FilePreviews<'a> {
                         session.size = session.size.saturating_add(text.len());
                         if session.size > WRITE_LIMIT { self.disabled[index] = true; return; }
                         session.pending.push_str(&text);
-                        if session.sent == 0 || session.pending.len() >= 2048 || session.last.elapsed() >= Duration::from_millis(80) {
-                            session.flush(self.tx);
-                        }
+                        // Publish every decoded argument fragment. The center
+                        // editor is the live working document, not a delayed
+                        // 2 KiB preview of the eventual patch.
+                        session.flush(self.tx);
                     }
                 }
                 crate::live_draft::Part::End => {
