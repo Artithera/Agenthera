@@ -42,8 +42,8 @@ impl Animation {
         }
     }
 
-    // Only animate the trailing top-level paragraph when the Markdown
-    // parser confirms that it contains literal text, not markup or code.
+    // Animate the complete response only when every Markdown event is
+    // literal prose, including ordinary paragraph breaks.
     pub(super) fn render(&self, ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) -> bool {
         let now = Instant::now();
         if self.style == StreamingStyle::Standard { return false; }
@@ -138,8 +138,8 @@ fn plain_body(text: &str) -> Option<usize> {
     use pulldown_cmark::{Event, Tag, TagEnd};
     // Keep the custom renderer limited to literal prose, but allow paragraph
     // breaks and soft wraps so a buffered replay can animate the whole answer.
-    if text.trim_start() != text || text.contains(['\\r', '\\t']) || text.contains("  ")
-        || text.contains(['<', '>', '\\u{60}', '\\\\', '[', ']', '*', '_', '~']) {
+    if text.trim_start() != text || text.contains(['\r', '\t']) || text.contains("  ")
+        || text.contains(['<', '>', '\u{60}', '\\', '[', ']', '*', '_', '~']) {
         return None;
     }
     let mut depth = 0usize;
@@ -164,10 +164,10 @@ mod tests {
     #[test]
     fn prose_only_and_no_unclosed_code() {
         assert_eq!(plain_body("Hello world."), Some(0));
-        assert_eq!(plain_body("First paragraph.\\n\\nSecond paragraph."), Some(0));
-        assert_eq!(plain_tail("# Title\n\nHello world."), Some(9));
+        assert_eq!(plain_body("First paragraph.\n\nSecond paragraph."), Some(0));
+        assert_eq!(plain_body("# Title\n\nHello world."), None);
         assert_eq!(plain_body("Hello **world**."), None);
-        assert_eq!(plain_tail("~~~rust\n\nHello world."), None);
+        assert_eq!(plain_body("~~~rust\n\nHello world."), None);
         assert_eq!(plain_body("- Hello world."), None);
     }
 
