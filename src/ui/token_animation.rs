@@ -6,7 +6,8 @@ use crate::{runtime::StreamingStyle, stream::TokenProbability};
 use egui::{text::{CCursor, LayoutJob, TextFormat}, pos2, vec2, Align2, Rect, Sense, TextStyle};
 use std::ops::Range;
 
-const DURATION: Duration = Duration::from_millis(150);
+const DURATION: Duration = Duration::from_millis(650);
+const TOKEN_STAGGER: Duration = Duration::from_millis(35);
 const MAX_ACTIVE: usize = 48;
 
 #[derive(Clone)]
@@ -30,11 +31,11 @@ impl Animation {
         let joined: String = tokens.iter().map(|t| t.text.as_str()).collect();
         if !text.ends_with(&joined) { return; }
         let mut offset = text.len() - joined.len();
-        for token in tokens {
+        for (index, token) in tokens.into_iter().enumerate() {
             let start = offset;
             offset += token.text.len();
             if token.alternatives.is_empty() || token.text.trim().is_empty() || token.text.chars().any(char::is_control) { continue; }
-            self.active.push(Active { range: start..offset, token, at });
+            self.active.push(Active { range: start..offset, token, at: at + TOKEN_STAGGER.saturating_mul(index as u32) });
         }
         if self.active.len() > MAX_ACTIVE {
             self.active.drain(..self.active.len()-MAX_ACTIVE);
@@ -45,12 +46,19 @@ impl Animation {
     // parser confirms that it contains literal text, not markup or code.
     pub(super) fn render(&self, ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) -> bool {
         let now = Instant::now();
-        if self.style == StreamingStyle::Standard || !self.active.iter().any(|a| now.saturating_duration_since(a.at) < DURATION) { return false; }
+        if self.style == StreamingStyle::Standard { return false; }
+        let visible_now = self.active.iter().any(|a| a.at <= now && now.duration_since(a.at) < DURATION);
+        if !visible_now {
+            if let Some(wait) = self.active.iter().filter(|a| a.at > now).map(|a| a.at.duration_since(now)).min() {
+                ui.ctx().request_repaint_after(wait.min(Duration::from_millis(16)));
+            }
+            return false;
+        }
         let Some(start) = plain_tail(text) else { return false; };
         let paragraph = &text[start..];
         let active: Vec<_> = self.active.iter().filter(|a| a.range.start >= start &&
             text.get(a.range.clone()) == Some(a.token.text.as_str()) &&
-            now.saturating_duration_since(a.at) < DURATION).collect();
+            a.at <= now && now.duration_since(a.at) < DURATION).collect();
         if active.is_empty() { return false; }
 
         // Measure and wrap the sampled text, never the alternative tokens.
@@ -87,7 +95,7 @@ impl Animation {
         let (rect, _) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::hover());
         ui.painter().galley(rect.min, galley, color);
         for (a, _, hi, from, to) in overlays {
-            let t = (now.saturating_duration_since(a.at).as_secs_f32() / DURATION.as_secs_f32()).clamp(0.0, 1.0);
+            let t = (now.duration_since(a.at).as_secs_f32() / DURATION.as_secs_f32()).clamp(0.0, 1.0);
             let origin = rect.min + from.min.to_vec2();
             let right = if hi == paragraph.len() { rect.right() } else { rect.min.x + to.min.x };
             let clip = Rect::from_min_max(origin, pos2(right, origin.y + from.height() + 12.0));
@@ -168,6 +176,21 @@ mod tests {
         assert_eq!(plain_tail("Hello **world**."), None);
         assert_eq!(plain_tail("~~~rust\n\nHello world."), None);
         assert_eq!(plain_tail("- Hello world."), None);
+    }
+
+    #[test]
+    fn token_animations_use_a_longer_staggered_window() {
+        let mut animation = Animation::default();
+        let at = Instant::now();
+        let candidate = |text: &str| TokenProbability {
+            text: text.into(),
+            alternatives: vec![TokenCandidate { text: "?".into(), probability: 0.2 }],
+        };
+        animation.push("ab", vec![candidate("a"), candidate("b")], at, StreamingStyle::Sequential);
+        assert_eq!(DURATION, Duration::from_millis(650));
+        assert_eq!(animation.active.len(), 2);
+        assert_eq!(animation.active[0].at, at);
+        assert_eq!(animation.active[1].at, at + TOKEN_STAGGER);
     }
 
     #[test]
