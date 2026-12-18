@@ -127,14 +127,14 @@ fn coding_subagent_fallback_does_not_retry_the_same_main_model() {
 #[test]
 fn system_prompt_directs_substantive_code_generation_to_subagents() {
     let windows = coding_delegation_guidance(true);
-    assert!(windows.contains("write_file with instruction, never content"));
-    assert!(windows.contains("live_edit"));
-    assert!(windows.contains("main endpoint and model"));
+    assert!(windows.contains("new source files via write_file instruction (not content)"));
+    assert!(windows.contains("existing files via live_edit"));
+    assert!(windows.contains("main model by default"));
     assert!(windows.contains("apply_anchored only for small exact edits"));
 
     let other_platform = coding_delegation_guidance(false);
-    assert!(other_platform.contains("write_file with instruction, never content"));
-    assert!(other_platform.contains("main endpoint and model"));
+    assert!(other_platform.contains("write_file instruction (not content)"));
+    assert!(other_platform.contains("main model by default"));
     assert!(other_platform.contains("live commits are unavailable"));
 }
 
