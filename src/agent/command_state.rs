@@ -258,7 +258,9 @@ mod tests {
 
     #[test]
     fn active_root_default_respects_explicit_workspace_cwd() {
-        let root = PathBuf::from("workspace");
+        let dir = std::env::temp_dir().join(format!("agenthera-active-root-{}", crate::history::new_id()));
+        fs::create_dir_all(dir.join("engine")).unwrap();
+        let root = dir.canonicalize().unwrap();
         let project = root.join("engine");
         let mut args = json!({"program":"cargo","args":["test"]});
         assert!(apply_project_cwd(&mut args, &root, &project));
@@ -266,5 +268,6 @@ mod tests {
         let mut explicit = json!({"program":"cargo","args":["metadata"],"cwd":"."});
         assert!(!apply_project_cwd(&mut explicit, &root, &project));
         assert_eq!(explicit["cwd"], ".");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

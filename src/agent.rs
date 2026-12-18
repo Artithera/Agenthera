@@ -518,7 +518,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 Some("search_files") => Some("Find literal text across files. Read matches before editing."),
                 Some("apply_anchored") => Some("Replace exact complete lines using the latest revision. Copy old_text with indentation and no labels. Use start to disambiguate."),
                 Some("live_edit") => Some("Source edits spawn a main-model coding subagent. Natural language; strict JSON when incremental. Approval required."),
-                Some("write_file") => Some("Create only for verified-new paths. Never use to update existing files. Existing paths: read current source, then apply_anchored or live_edit."),
+                Some("write_file") => Some("Create only verified-new paths. New source code: use instruction to spawn coding subagent. Existing paths: read, then apply_anchored or live_edit. Never overwrite."),
                 Some("screenshot") => Some("Render existing HTML and inspect pixels and layout checks. Separate expect_text phrases with newlines."),
                 _ => None,
             };
@@ -1213,7 +1213,7 @@ impl TurnWork {
                 }
                 results.push(Self::result(job, output, success, tx));
                 start = i + 1;
-            } else if crate::editing::is_mutation(&job.name) {
+            } else if crate::editing::is_mutation(&job.name) || job.name == "run_command" {
                 // Earlier operations are barriers; record their filesystem effects
                 // before dispatching a later tool from the same model response.
                 if start < i {
