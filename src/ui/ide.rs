@@ -2,7 +2,8 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
 
 //! Workspace navigation, source tabs and the interface's small vector icons.
-use super::{highlighted_job, live_editor, BG, BORDER, CARD, MUTED, PURPLE, RED, SIDE, TEXT};
+use super::{highlighted_job, BG, BORDER, CARD, GREEN, MUTED, PURPLE, RED, SIDE, TEXT};
+use crate::live_edit::{Begin, Change, Progress, Status, Strategy};
 use eframe::egui::{self, Color32, FontId, Frame, Rect, RichText, Stroke, Vec2};
 use std::{
     path::{Path, PathBuf},
@@ -396,11 +397,96 @@ pub(super) struct Editor {
 
 enum Tab {
     File(File),
-    Live {
-        id: u64,
-        path: PathBuf,
-        finished: bool,
-    },
+    Live(LiveFile),
+}
+
+struct LiveFile {
+    id: u64,
+    file: File,
+    raw: String,
+    revision: u64,
+    status: Status,
+    detail: String,
+    invalid: bool,
+    follow: bool,
+    jump_to: Option<usize>,
+    progress: Progress,
+    added: usize,
+    removed: usize,
+}
+
+impl LiveFile {
+    fn new(begin: Begin) -> Self {
+        let original = begin.original.to_string();
+        let mut file = File::from_text(begin.path, original.clone());
+        let raw = if begin.strategy == Strategy::Full {
+            file.text.clear();
+            file.numbers = line_numbers(&file.text);
+            file.last_edit = Some(Instant::now());
+            String::new()
+        } else {
+            original
+        };
+        Self {
+            id: begin.id,
+            file,
+            raw,
+            revision: 0,
+            status: Status::Generating,
+            detail: String::new(),
+            invalid: false,
+            follow: true,
+            jump_to: None,
+            progress: Progress::Connecting,
+            added: 0,
+            removed: 0,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.invalid = true;
+        self.detail = "The center editor lost synchronization with the streamed edit. The file was not changed on disk.".into();
+    }
+
+    fn change(&mut self, change: Change) {
+        if self.invalid || self.status != Status::Generating || change.revision != self.revision + 1
+            || self.raw.get(change.range.clone()).is_none()
+        {
+            self.invalidate();
+            return;
+        }
+
+        let normalize = self.file.crlf;
+        let start = if normalize { display_offset(&self.raw, change.range.start) } else { Some(change.range.start) };
+        let end = if normalize { display_offset(&self.raw, change.range.end) } else { Some(change.range.end) };
+        let (Some(start), Some(end)) = (start, end) else {
+            self.invalidate();
+            return;
+        };
+        let inserted = if normalize { change.text.replace("\r\n", "\n") } else { change.text.clone() };
+        let Some(removed) = self.file.text.get(start..end) else {
+            self.invalidate();
+            return;
+        };
+        let line_count_changed = removed.bytes().filter(|b| *b == b'\n').count()
+            != inserted.bytes().filter(|b| *b == b'\n').count();
+
+        self.raw.replace_range(change.range, &change.text);
+        self.file.text.replace_range(start..end, &inserted);
+        if line_count_changed {
+            self.file.numbers = line_numbers(&self.file.text);
+        }
+        self.file.last_edit = Some(Instant::now());
+        self.file.dirty = false;
+        self.revision = change.revision;
+        let cursor = start + inserted.len();
+        self.jump_to = Some(self.file.text[..cursor].bytes().filter(|b| *b == b'\n').count());
+    }
+}
+
+fn display_offset(raw: &str, offset: usize) -> Option<usize> {
+    let prefix = raw.get(..offset)?;
+    Some(prefix.len().saturating_sub(prefix.match_indices("\r\n").count()))
 }
 
 struct File {
@@ -523,12 +609,20 @@ impl File {
 impl Tab {
     fn path(&self) -> &Path {
         match self {
-            Self::File(f) => &f.path,
-            Self::Live { path, .. } => path,
+            Self::File(file) => &file.path,
+            Self::Live(live) => &live.file.path,
         }
     }
+
     fn dirty(&self) -> bool {
-        matches!(self, Self::File(f) if f.dirty())
+        matches!(self, Self::File(file) if file.dirty())
+    }
+
+    fn live_id(&self) -> Option<u64> {
+        match self {
+            Self::Live(live) => Some(live.id),
+            Self::File(_) => None,
+        }
     }
 }
 
@@ -587,33 +681,11 @@ impl Editor {
             self.selected = Some(index);
             return true;
         }
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t, Tab::Live { path: p, .. } if *p == path))
-        {
-            if matches!(
-                self.tabs[index],
-                Tab::Live {
-                    finished: false,
-                    ..
-                }
-            ) {
-                self.selected = Some(index);
-                return true;
-            }
-            match File::read(path) {
-                Ok(file) => {
-                    self.tabs[index] = Tab::File(file);
-                    self.selected = Some(index);
-                    self.notice.clear();
-                    return true;
-                }
-                Err(error) => {
-                    self.notice = error;
-                    return false;
-                }
-            }
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            matches!(tab, Tab::Live(live) if live.file.path == path)
+        }) {
+            self.selected = Some(index);
+            return true;
         }
         match File::read(path) {
             Ok(file) => {
@@ -629,51 +701,88 @@ impl Editor {
         }
     }
 
-    pub fn open_live(&mut self, id: u64, path: PathBuf) {
-        let path = path.canonicalize().unwrap_or(path);
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t, Tab::Live { id: existing, .. } if *existing == id))
-        {
+    pub fn begin_live(&mut self, begin: Begin) {
+        let path = begin.path.canonicalize().unwrap_or_else(|_| begin.path.clone());
+        if !path.starts_with(&self.root) {
+            self.notice = "The live edit target is outside the workspace.".into();
+            return;
+        }
+        let mut begin = begin;
+        begin.path = path.clone();
+        let live = LiveFile::new(begin);
+        if let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(live.id)) {
+            self.tabs[index] = Tab::Live(live);
             self.selected = Some(index);
-        } else if let Some(index) = self.tabs.iter().position(|t| match t {
-            Tab::File(file) => file.path == path && !file.dirty(),
-            Tab::Live {
-                path: current,
-                finished: true,
-                ..
-            } => *current == path,
-            _ => false,
+        } else if let Some(index) = self.tabs.iter().position(|tab| {
+            matches!(tab, Tab::File(file) if file.path == path && !file.dirty())
         }) {
-            self.tabs[index] = Tab::Live {
-                id,
-                path,
-                finished: false,
-            };
+            self.tabs[index] = Tab::Live(live);
             self.selected = Some(index);
         } else {
-            self.tabs.push(Tab::Live {
-                id,
-                path,
-                finished: false,
-            });
+            self.tabs.push(Tab::Live(live));
             self.selected = Some(self.tabs.len() - 1);
+        }
+        self.notice.clear();
+    }
+
+    pub fn focus_live(&mut self, id: u64) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) {
+            self.selected = Some(index);
         }
     }
 
-    pub fn finish_live(&mut self, id: u64) {
-        for tab in &mut self.tabs {
-            if let Tab::Live {
-                id: current,
-                finished,
-                ..
-            } = tab
-            {
-                if *current == id {
-                    *finished = true;
+    pub fn has_live(&self, id: u64) -> bool {
+        self.tabs.iter().any(|tab| tab.live_id() == Some(id))
+    }
+
+    pub fn live_progress(&mut self, id: u64, progress: Progress) {
+        if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
+            live.progress = progress;
+        }
+    }
+
+    pub fn live_change(&mut self, id: u64, change: Change) {
+        if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
+            live.change(change);
+        }
+    }
+
+    pub fn live_ready(&mut self, id: u64, added: usize, removed: usize) {
+        if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
+            live.status = Status::Ready;
+            live.added = added;
+            live.removed = removed;
+        }
+    }
+
+    // Argument previews are provisional. Restore the disk document before the
+    // validated tool starts the transactional live edit with the same ID.
+    pub fn close_live_draft(&mut self, id: u64) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) else {
+            return;
+        };
+        let path = self.tabs[index].path().to_owned();
+        match File::read(path) {
+            Ok(file) => self.tabs[index] = Tab::File(file),
+            Err(_) => self.close(index),
+        }
+    }
+
+    pub fn end_live(&mut self, id: u64, status: Status, detail: String) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) else {
+            return;
+        };
+        let path = self.tabs[index].path().to_owned();
+        match File::read(path) {
+            Ok(file) => {
+                self.tabs[index] = Tab::File(file);
+                if status == Status::Committed {
+                    self.notice.clear();
+                } else if !matches!(status, Status::Rejected | Status::Cancelled | Status::Unchanged) {
+                    self.notice = detail;
                 }
             }
+            Err(_) => self.close(index),
         }
     }
 
@@ -714,23 +823,18 @@ impl Editor {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, live: &mut live_editor::Editors, busy: bool, pending: Option<u64>) -> Option<bool> {
-        for index in (0..self.tabs.len()).rev() {
-            if matches!(self.tabs[index], Tab::Live { id, .. } if !live.contains(id)) {
-                self.close(index);
-            }
-        }
+    pub fn show(&mut self, ui: &mut egui::Ui, busy: bool, pending: Option<u64>) -> Option<bool> {
         if let Some(id) = pending {
             let selected = self.selected.and_then(|i| self.tabs.get(i))
-                .is_some_and(|tab| matches!(tab, Tab::Live { id: current, .. } if *current == id));
+                .is_some_and(|tab| tab.live_id() == Some(id));
             if !selected {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Live edit awaiting review").color(PURPLE));
                     if ui.button("Review").clicked() {
-                        if let Some(path) = live.path(id).map(Path::to_owned) { self.open_live(id, path); }
+                        self.focus_live(id);
                     }
                 });
-                if !live.contains(id) && ui.button("Reject unavailable edit").clicked() { return Some(false); }
+                if !self.has_live(id) && ui.button("Reject unavailable edit").clicked() { return Some(false); }
             }
         }
         let mut close = None;
@@ -779,6 +883,8 @@ impl Editor {
                                             );
                                             let label = if tab.dirty() {
                                                 format!("{name} ●")
+                                            } else if matches!(tab, Tab::Live(_)) {
+                                                format!("{name} ◉")
                                             } else {
                                                 name.to_owned()
                                             };
@@ -794,7 +900,7 @@ impl Editor {
                                             {
                                                 self.selected = Some(i);
                                             }
-                                            if !matches!(tab, Tab::Live { id, .. } if Some(*id) == pending) && icon_button(
+                                            if !matches!(tab, Tab::Live(_)) && icon_button(
                                                 ui,
                                                 Glyph::Close,
                                                 12.0,
@@ -889,111 +995,238 @@ impl Editor {
                 }
             });
         }
-        match &mut self.tabs[index] {
-            Tab::Live { id, .. } => {
-                return live.show_inline(ui, *id, pending == Some(*id));
-            }
-            Tab::File(file) => {
-                let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
-                let mut save = false;
-                ui.horizontal(|ui| {
-                    icon(ui, Glyph::File, 15.0, MUTED);
-                    let relative = file.path.strip_prefix(&self.root).unwrap_or(&file.path);
-                    let breadcrumb = relative
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join(" / ");
-                    ui.label(RichText::new(breadcrumb).size(13.0).color(MUTED))
-                        .on_hover_text(file.path.display().to_string());
-                    if !cfg!(windows) {
-                        ui.label(RichText::new("Read only").size(12.0).color(MUTED));
+        let mut decision = None;
+        let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow, live_jump) =
+            match &mut self.tabs[index] {
+                Tab::Live(live) => {
+                    let id = live.id;
+                    let status = live.status;
+                    let detail = live.detail.clone();
+                    let invalid = live.invalid;
+                    let progress = live.progress;
+                    let counts = (live.added, live.removed);
+                    let jump = live.jump_to.take();
+                    (&mut live.file, Some(id), Some(status), Some(detail), invalid, Some(progress), Some(counts), Some(&mut live.follow), jump)
+                }
+                Tab::File(file) => (file, None, None, None, false, None, None, None, None),
+            };
+        let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+        let mut save = false;
+        ui.horizontal(|ui| {
+            icon(ui, Glyph::File, 15.0, MUTED);
+            let relative = file.path.strip_prefix(&self.root).unwrap_or(&file.path);
+            let breadcrumb = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            ui.label(RichText::new(breadcrumb).size(13.0).color(MUTED))
+                .on_hover_text(file.path.display().to_string());
+            if let Some(status) = live_status {
+                let label = if live_invalid {
+                    "Live view out of sync"
+                } else {
+                    match status {
+                        Status::Generating => "Agent editing",
+                        Status::Ready => "Awaiting approval",
+                        Status::Approved => "Saving",
+                        Status::Committed => "Saved",
+                        Status::Unchanged => "Unchanged",
+                        Status::Rejected => "Rejected",
+                        Status::Cancelled => "Cancelled",
+                        Status::Failed => "Failed",
                     }
-                    if file.dirty() {
-                        save = ui.add_enabled(!busy, egui::Button::new("Save")).clicked();
+                };
+                ui.colored_label(if live_invalid { RED } else { PURPLE }, label);
+                if let Some((added, removed)) = live_counts {
+                    if status == Status::Ready || status == Status::Approved || status == Status::Committed {
+                        ui.colored_label(GREEN, format!("+{added}"));
+                        ui.colored_label(RED, format!("−{removed}"));
+                    }
+                }
+                if status == Status::Generating {
+                    let progress = match live_progress.unwrap_or(Progress::Connecting) {
+                        Progress::Connecting => "Connecting to model".to_owned(),
+                        Progress::Reasoning(bytes) => format!("Reasoning · {bytes} bytes"),
+                        Progress::Generating(bytes) => format!("Editing · {bytes} bytes"),
+                        Progress::Utility => "Running utility".to_owned(),
+                    };
+                    ui.label(RichText::new(progress).size(12.0).color(MUTED));
+                    if let Some(follow) = live_follow.as_deref_mut() {
+                        ui.checkbox(follow, "Follow");
+                    }
+                }
+                if !live_detail.as_deref().unwrap_or("").is_empty() {
+                    ui.label(RichText::new(live_detail.as_deref().unwrap()).color(RED).size(12.0));
+                }
+            } else {
+                if !cfg!(windows) {
+                    ui.label(RichText::new("Read only").size(12.0).color(MUTED));
+                }
+                if file.dirty() {
+                    save = ui.add_enabled(!busy, egui::Button::new("Save")).clicked();
+                }
+            }
+        });
+        if pending.is_some() && pending == live_id {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Review the live document above before saving.").size(12.0).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Reject").clicked() {
+                        decision = Some(false);
+                    }
+                    if ui.add_enabled(
+                        live_status == Some(Status::Ready) && !live_invalid,
+                        egui::Button::new("Approve and save"),
+                    ).clicked() {
+                        decision = Some(true);
                     }
                 });
-                ui.separator();
-                if file.job.text != file.text {
-                    let recent = file
-                        .last_edit
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(160));
-                    if recent {
-                        ui.ctx().request_repaint_after(Duration::from_millis(160));
-                    } else {
-                        file.job = editor_job(&file.text, &file.path);
-                    }
-                }
-                let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, _: f32| {
-                    let mut job = if file.job.text == buffer.as_str() {
-                        file.job.clone()
-                    } else {
-                        egui::text::LayoutJob::simple(
-                            buffer.as_str().to_owned(),
-                            FontId::monospace(17.0),
-                            TEXT,
-                            f32::INFINITY,
-                        )
-                    };
-                    job.wrap.max_width = f32::INFINITY;
-                    ui.fonts_mut(|fonts| fonts.layout_job(job))
-                };
-                egui::ScrollArea::both()
-                    .id_salt(("source", &file.path))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.horizontal_top(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&file.numbers)
-                                        .monospace()
-                                        .size(17.0)
-                                        .color(MUTED),
-                                )
-                                .selectable(false),
-                            );
-                            let response = if cfg!(windows) {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut file.text)
-                                        .code_editor()
-                                        .id_salt("source_edit")
-                                        .font(FontId::monospace(17.0))
-                                        .frame(Frame::NONE)
-                                        .desired_rows(1)
-                                        .char_limit(FILE_LIMIT)
-                                        .desired_width(ui.available_width().max(100.0))
-                                        .layouter(&mut layouter),
-                                )
-                            } else {
-                                ui.add(
-                                    egui::Label::new(file.job.clone())
-                                        .wrap_mode(egui::TextWrapMode::Extend)
-                                        .selectable(true),
-                                )
-                            };
-                            if response.changed() {
-                                file.numbers = line_numbers(&file.text);
-                                file.last_edit = Some(Instant::now());
-                                file.dirty = file.text != file.baseline;
-                            }
-                            if response.has_focus() && save_key {
-                                save = true;
-                            }
-                        });
-                    });
-                if save && !busy && file.dirty() {
-                    self.save(index);
-                }
+            });
+        }
+        ui.separator();
+        if file.job.text != file.text {
+            let recent = file
+                .last_edit
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(100));
+            if recent {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            } else {
+                file.job = editor_job(&file.text, &file.path);
             }
         }
-        None
+        let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, _: f32| {
+            let mut job = if file.job.text == buffer.as_str() {
+                file.job.clone()
+            } else {
+                egui::text::LayoutJob::simple(
+                    buffer.as_str().to_owned(),
+                    FontId::monospace(17.0),
+                    TEXT,
+                    f32::INFINITY,
+                )
+            };
+            job.wrap.max_width = f32::INFINITY;
+            ui.fonts_mut(|fonts| fonts.layout_job(job))
+        };
+        let mut scroll = egui::ScrollArea::both()
+            .id_salt(("source", &file.path))
+            .auto_shrink([false, false]);
+        if live_status == Some(Status::Generating)
+            && live_follow.as_deref().copied().unwrap_or(false)
+        {
+            if let Some(line) = live_jump {
+                scroll = scroll.vertical_scroll_offset(
+                    (line as f32 * 23.0 - ui.available_height() * 0.7).max(0.0),
+                );
+            }
+        }
+        scroll.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.horizontal_top(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&file.numbers)
+                            .monospace()
+                            .size(17.0)
+                            .color(MUTED),
+                    )
+                    .selectable(false),
+                );
+                let response = if cfg!(windows) {
+                    ui.add_enabled_ui(live_status.is_none(), |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut file.text)
+                                .code_editor()
+                                .id_salt("source_edit")
+                                .font(FontId::monospace(17.0))
+                                .frame(Frame::NONE)
+                                .desired_rows(1)
+                                .char_limit(FILE_LIMIT)
+                                .desired_width(ui.available_width().max(100.0))
+                                .layouter(&mut layouter),
+                        )
+                    }).inner
+                } else {
+                    ui.add(
+                        egui::Label::new(file.job.clone())
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(true),
+                    )
+                };
+                if response.changed() {
+                    file.numbers = line_numbers(&file.text);
+                    file.last_edit = Some(Instant::now());
+                    file.dirty = file.text != file.baseline;
+                }
+                if response.has_focus() && save_key {
+                    save = true;
+                }
+            });
+        });
+        if save && !busy && live_status.is_none() && file.dirty() {
+            self.save(index);
+        }
+        decision
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn center_editor_applies_streamed_edits_incrementally_and_preserves_crlf() {
+        let begin = Begin {
+            id: 19,
+            path: PathBuf::from("example.rs"),
+            original: std::sync::Arc::from("one\r\ntwo\r\n"),
+            original_revision: "revision".into(),
+            strategy: crate::live_edit::Strategy::Incremental,
+        };
+        let mut live = LiveFile::new(begin);
+        live.change(Change { range: 5..8, text: "T".into(), revision: 1 });
+        assert_eq!(live.file.text, "one\nT\n");
+        live.change(Change { range: 5..6, text: "TWO".into(), revision: 2 });
+        assert_eq!(live.file.text, "one\nTWO\n");
+        assert_eq!(live.raw, "one\r\nTWO\r\n");
+        assert_eq!(live.file.numbers, "1\n2\n3");
+        assert!(!live.invalid);
+    }
+
+    #[test]
+    fn full_replacement_starts_with_an_empty_center_document() {
+        let begin = Begin {
+            id: 21,
+            path: PathBuf::from("example.rs"),
+            original: std::sync::Arc::from("old\nsource\n"),
+            original_revision: "revision".into(),
+            strategy: Strategy::Full,
+        };
+        let mut live = LiveFile::new(begin);
+        assert!(live.file.text.is_empty());
+        live.change(Change { range: 0..0, text: "new".into(), revision: 1 });
+        live.change(Change { range: 3..3, text: "\n".into(), revision: 2 });
+        assert_eq!(live.file.text, "new\n");
+        assert_eq!(live.raw, "new\n");
+        assert!(!live.invalid);
+    }
+
+    #[test]
+    fn center_editor_rejects_out_of_order_live_changes_without_corrupting_text() {
+        let begin = Begin {
+            id: 20,
+            path: PathBuf::from("example.rs"),
+            original: std::sync::Arc::from("one\ntwo\n"),
+            original_revision: "revision".into(),
+            strategy: crate::live_edit::Strategy::Incremental,
+        };
+        let mut live = LiveFile::new(begin);
+        live.change(Change { range: 0..3, text: "ONE".into(), revision: 2 });
+        assert!(live.invalid);
+        assert_eq!(live.file.text, "one\ntwo\n");
+        assert_eq!(live.raw, "one\ntwo\n");
+    }
 
     #[test]
     fn source_layout_preserves_unicode_and_line_numbers() {
@@ -1017,11 +1250,13 @@ mod tests {
         let mut editor = Editor {
             tabs: vec![
                 Tab::File(file),
-                Tab::Live {
+                Tab::Live(LiveFile::new(Begin {
                     id: 4,
-                    path: "other.rs".into(),
-                    finished: false,
-                },
+                    path: PathBuf::from("other.rs"),
+                    original: std::sync::Arc::from("old\n"),
+                    original_revision: "abc".into(),
+                    strategy: crate::live_edit::Strategy::Incremental,
+                })),
             ],
             selected: Some(1),
             ..Default::default()
@@ -1046,9 +1281,16 @@ mod tests {
         assert!(editor.open_file(&root.join("src/main.rs")));
         assert_eq!(editor.tab_count(), count);
         let path = root.join("src/main.rs");
-        editor.open_live(7, path.clone());
+        let original = crate::editing::read_source(&path, FILE_LIMIT).unwrap();
+        editor.begin_live(Begin {
+            id: 7,
+            path: path.clone(),
+            original: std::sync::Arc::from(original.clone()),
+            original_revision: crate::source::revision(&original),
+            strategy: crate::live_edit::Strategy::Incremental,
+        });
         assert_eq!(editor.tab_count(), count);
-        editor.finish_live(7);
+        editor.end_live(7, Status::Committed, String::new());
         assert!(editor.open_file(&path));
         assert_eq!(editor.tab_count(), count);
         assert!(matches!(

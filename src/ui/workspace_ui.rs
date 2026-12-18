@@ -528,9 +528,6 @@ impl Agenthera {
         if self.busy() && ui.button("Stop task").clicked() {
             self.stop();
         }
-        if self.live_editors.has_views() && ui.button("Open live edit review").clicked() {
-            self.live_editors.open();
-        }
         egui::ScrollArea::vertical()
             .id_salt("agent_run_log")
             .stick_to_bottom(true)
@@ -622,7 +619,7 @@ impl Agenthera {
                     .inner_margin(egui::Margin::same(7)),
             )
             .show(ui, |ui| {
-                decision = self.ide.editor.show(ui, &mut self.live_editors, busy, pending);
+                decision = self.ide.editor.show(ui, busy, pending);
             });
         if let Some(decision) = decision {
             if let Some(approval) = self.approval.take() { let _ = approval.reply.send(decision); }
