@@ -192,7 +192,7 @@ fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, 
                 respond(
                     &mut socket,
                     &[
-                        json!({"choices":[{"index":0,"delta":{"content":"{\\"decision\\":\\"approve\\"}"}}]}),
+                        json!({"choices":[{"index":0,"delta":{"content":r#"{"decision":"approve"}"#}}]}),
                         json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
                     ],
                 );
