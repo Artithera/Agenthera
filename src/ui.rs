@@ -1418,13 +1418,10 @@ impl Agenthera {
                                             // large source arguments again on every repaint.
                                             let cached = !message.expanded && tool.finished_lines.is_some();
                                             let mut preview = if writing && !cached { write_preview(&message.text) } else { None };
-                                            let source = if cached { None } else if writing {
-                                                preview.as_ref().and_then(|p| p.visible_content(tool.draft))
-                                                    .or_else(|| if !tool.draft { message.text.split_once("\n\n").map(|(_, text)| text) } else { None })
-                                            } else if tool.title.starts_with("Read ") {
+                                                                                        let source = if cached { None } else if tool.title.starts_with("Read ") {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
-                                            let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) } else { None };
+let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) } else { None };
                                             let lines = source.map(|text| if text.starts_with("[Source revision:") {
                                                 text.lines().skip(1).filter(|line| line.split_once('|').is_some_and(|(id, _)| source_label(id))).count()
                                             } else { source_line_count(text) }).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
@@ -1442,7 +1439,7 @@ impl Agenthera {
                                                 if screenshot { screenshot_attachment(ui, tool); }
                                                 if cached && writing { preview = write_preview(&message.text); }
                                                 if cached && editing { edit_args = partial_edit_preview(&message.text); }
-                                                let height = if writing || editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
+                                                let height = if editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
                                                     else if tool.name == "read_file" || tool.title.starts_with("Read ") { Some(READ_ACTIVITY_MAX_HEIGHT) }
                                                     else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
                                                     else { None };
@@ -1451,32 +1448,28 @@ impl Agenthera {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
                                                     }
-                                                    muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
-                                                    if writing {
-                                                        if let Some(preview) = &preview {
-                                                            if let Some(content) = preview.visible_content(tool.draft) {
-                                                                source_output(ui, "arguments", preview.path.as_deref(), preview.language.as_deref(), content);
-                                                            } else if tool.draft {
-                                                                source_heading(ui, preview.path.as_deref(), preview.language.as_deref());
-                                                                muted(ui, if preview.content.is_some() { "Waiting for file language" } else { "Waiting for source" });
-                                                            } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
-                                                        } else if !tool.draft {
-                                                            if let Some((path, content)) = message.text.split_once("\n\n") {
-                                                                source_output(ui, "arguments", Some(path), None, content);
-                                                            } else { plain_output(ui, "arguments", &message.text); }
-                                                        } else { muted(ui, "Waiting for file details"); }
-                                                    } else if editing {
-                                                        if let Some(preview) = &edit_args {
-                                                            render_edit_preview(ui, preview, matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch "));
-                                                        } else if tool.draft || message.text.trim_start().starts_with('{') {
-                                                            highlighted_output(ui, "arguments", &message.text, Some("json"));
-                                                        } else { plain_output(ui, "arguments", &message.text); }
-                                                    } else if tool.draft || message.text.trim_start().starts_with('{') {
-                                                        highlighted_output(ui, "arguments", &message.text, Some("json"));
-                                                    } else if let Some(arguments) = &tool.arguments {
-                                                        highlighted_output(ui, "arguments", arguments, Some("json"));
-                                                    } else { plain_output(ui, "arguments", &message.text); }
-                                                    if !tool.live_output.is_empty() {
+                                                                                                         if writing {
+                                                         muted(ui, write_activity_status(tool.draft, tool.output.is_some(), tool.success));
+                                                         if let Some(language) = preview.as_ref().and_then(|p| p.language.as_deref()) {
+                                                             muted(ui, format!("Language: {language} · Preview in editor"));
+                                                         } else {
+                                                             muted(ui, "Source preview is available in the editor.");
+                                                         }
+                                                     } else {
+                                                         muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
+                                                         if editing {
+                                                             if let Some(preview) = &edit_args {
+                                                                 render_edit_preview(ui, preview, matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch "));
+                                                             } else if tool.draft || message.text.trim_start().starts_with('{') {
+                                                                 highlighted_output(ui, "arguments", &message.text, Some("json"));
+                                                             } else { plain_output(ui, "arguments", &message.text); }
+                                                         } else if tool.draft || message.text.trim_start().starts_with('{') {
+                                                             highlighted_output(ui, "arguments", &message.text, Some("json"));
+                                                         } else if let Some(arguments) = &tool.arguments {
+                                                             highlighted_output(ui, "arguments", arguments, Some("json"));
+                                                         } else { plain_output(ui, "arguments", &message.text); }
+                                                     }
+if !tool.live_output.is_empty() {
                                                         muted(ui, if tool.output.is_none() { "Live output" } else { "Partial output" });
                                                         if let Some(path) = tool.title.strip_prefix("Read ") {
                                                             let language = declared_language(tool.arguments.as_deref().unwrap_or(&message.text));
@@ -1930,20 +1923,16 @@ fn partial_string(input: &str) -> Option<(String, usize, bool)> {
     None
 }
 
-// Shared prefix parser for all source-generating tool arguments.
-#[derive(Default)]
-struct WritePreview { path: Option<String>, language: Option<String>, content: Option<String> }
+// Keep only file identity metadata in chat. The new file's source is rendered
+// by the workspace editor, not duplicated in the conversation activity card.
+#[derive(Debug, PartialEq, Eq)]
+struct WritePreview { path: Option<String>, language: Option<String> }
 
-impl WritePreview {
-    fn visible_content(&self, draft: bool) -> Option<&str> {
-        // A model may emit content first despite the schema. Keep it buffered
-        // until its language is complete so the first visible code is colored.
-        if draft && self.language.is_none() {
-            None
-        } else {
-            self.content.as_deref()
-        }
-    }
+fn write_activity_status(draft: bool, finished: bool, success: bool) -> &'static str {
+    if draft { "Preparing new file" }
+    else if !finished { "Creating new file" }
+    else if success { "Created in workspace" }
+    else { "File creation failed" }
 }
 
 fn complete_string(value: &PreviewValue, field: &str) -> Option<String> {
@@ -1962,8 +1951,8 @@ fn write_preview(raw: &str) -> Option<WritePreview> {
     Some(WritePreview {
         path: complete_string(&value, "path"),
         language: complete_string(&value, "language").filter(|s| !s.trim().is_empty()),
-        content: value.field("content").and_then(PreviewValue::string).map(|(text, _)| text.to_owned()),
     })
+}
 }
 
 #[derive(Default)]
@@ -3429,18 +3418,27 @@ mod activity_tests {
     }
 
     #[test]
-    fn partial_write_preview_decodes_source_text() {
-        let preview = write_preview(r#"{"path":"a.rs","content":"fn main() {\n"#).unwrap();
+    fn write_preview_retains_only_file_metadata() {
+        let preview = write_preview(r#"{"path":"a.rs","language":"rust","content":"fn main() {\\n  println!(\\"not in chat\\");\\n}"}"#).unwrap();
         assert_eq!(preview.path.as_deref(), Some("a.rs"));
-        assert_eq!(preview.content.as_deref(), Some("fn main() {\n"));
-        assert_eq!(write_preview(r#"{"content":"hello\u00"#).unwrap().content.as_deref(), Some("hello"));
-        let preview = write_preview(r#"{"content":"body {\n color: red;\n}","path":"css/site.CSS"}"#).unwrap();
-        assert_eq!(preview.path.as_deref(), Some("css/site.CSS"));
-        assert_eq!(preview.content.as_deref(), Some("body {\n color: red;\n}"));
-        assert_eq!(preview.content.unwrap().lines().count(), 3);
+        assert_eq!(preview.language.as_deref(), Some("rust"));
+        assert!(!format!("{preview:?}").contains("println!"));
+
+        let partial = write_preview(r#"{"content":"private source","path":"css/site.CSS"}"#).unwrap();
+        assert_eq!(partial.path.as_deref(), Some("css/site.CSS"));
+        assert_eq!(partial.language, None);
+        assert!(!format!("{partial:?}").contains("private source"));
     }
 
     #[test]
+    fn write_activity_status_tracks_creation_lifecycle() {
+        assert_eq!(write_activity_status(true, false, false), "Preparing new file");
+        assert_eq!(write_activity_status(false, false, false), "Creating new file");
+        assert_eq!(write_activity_status(false, true, true), "Created in workspace");
+        assert_eq!(write_activity_status(false, true, false), "File creation failed");
+    }
+
+        #[test]
     fn streaming_edit_preview_decodes_unfinished_fields_in_any_order() {
         let preview = partial_edit_preview(r#"{"new_text":"function f() {\n  return 1;\n","old_text":"function f"#).unwrap();
         assert_eq!(preview.path, None);
@@ -3519,49 +3517,44 @@ mod activity_tests {
         let (source, footer) = read_page_parts("a\nb\n[Output truncated; next byte offset: 3; total bytes: 10]");
         assert_eq!(source_line_count(source), 2);
         assert!(footer.unwrap().contains("next byte offset: 3"));
-        let preview = write_preview(r#"{"path":"site.css","content":"a\n\nb"#).unwrap();
-        assert_eq!(source_line_count(preview.content.as_deref().unwrap()), 3);
     }
 
     #[test]
-    fn write_preview_waits_for_complete_language_before_showing_source() {
+    fn write_preview_extracts_path_and_language_without_source() {
         let early = write_preview(r#"{"path":"example.txt","content":"const answer = 42;""#).unwrap();
-        assert!(early.visible_content(true).is_none());
-        assert_eq!(early.visible_content(false), Some("const answer = 42;"));
-        let partial = write_preview(r#"{"path":"example.txt","content":"const answer = 42;","language":"java"#).unwrap();
-        assert!(partial.visible_content(true).is_none());
-        let ready = write_preview(r#"{"path":"example.txt","content":"const answer = 42;","language":"javascript""#).unwrap();
+        assert_eq!(early.path.as_deref(), Some("example.txt"));
+        assert_eq!(early.language, None);
+
+        let partial = write_preview(r#"{"path":"example.txt","content":"private source","language":"java"#).unwrap();
+        assert_eq!(partial.language, None);
+
+        let ready = write_preview(r#"{"path":"example.txt","content":"private source","language":"javascript""#).unwrap();
         assert_eq!(ready.language.as_deref(), Some("javascript"));
-        let code = ready.visible_content(true).unwrap();
-        let job = highlighted_job(code, ready.language.as_deref().unwrap(), false);
-        assert_ne!(token_color(&job, "const"), token_color(&job, "42"));
+        assert!(!format!("{ready:?}").contains("private source"));
 
-        let streaming = write_preview(r#"{"path":"app.rs","language":"rust","content":"fn main() {\n"#).unwrap();
-        assert_eq!(streaming.visible_content(true), Some("fn main() {\n"));
+        let streaming = write_preview(r#"{"path":"app.rs","language":"rust","content":"fn main() {\\n"#).unwrap();
+        assert_eq!(streaming.path.as_deref(), Some("app.rs"));
+        assert_eq!(streaming.language.as_deref(), Some("rust"));
+        assert!(!format!("{streaming:?}").contains("fn main"));
     }
 
     #[test]
-    fn source_tool_language_overrides_filename_during_streaming_and_after_start() {
-        let raw = r#"{"path":"example.txt","language":"javascript","content":"const answer = 42;"#;
+    fn write_file_language_metadata_survives_tool_start_without_retaining_source() {
+        let raw = r#"{"path":"example.txt","language":"javascript","content":"const answer = 42;"}"#;
         let preview = write_preview(raw).unwrap();
+        assert_eq!(preview.path.as_deref(), Some("example.txt"));
         assert_eq!(preview.language.as_deref(), Some("javascript"));
-        let code = preview.content.as_deref().unwrap();
-        let job = highlighted_job(code, preview.language.as_deref().unwrap(), false);
-        assert_ne!(token_color(&job, "const"), token_color(&job, "42"));
-        let plain = highlighted_job(code, "plaintext", false);
-        assert_eq!(token_color(&plain, "const"), token_color(&plain, "42"));
+
         let mut chat = session();
-        let complete = format!("{raw}\"}}");
-        chat.tool_draft(11, "write_file", &complete, Instant::now());
-        let validated = serde_json::from_str::<serde_json::Value>(&complete).unwrap().to_string();
+        chat.tool_draft(11, "write_file", raw, Instant::now());
+        let validated = serde_json::from_str::<serde_json::Value>(raw).unwrap().to_string();
         chat.start_tool(11, "Write example.txt".into(), validated);
-        assert_eq!(write_preview(&chat.messages[0].text).unwrap().language.as_deref(), Some("javascript"));
-        let edit = partial_edit_preview(r#"{"path":"example.txt","language":"css","ranges":[{"start":"1:aaaaaaaa"}],"texts":[".card { color: red;"#).unwrap();
-        assert_eq!(edit.language.as_deref(), Some("css"));
-        assert_eq!(edit.fragments[0].new.as_deref(), Some(".card { color: red;"));
+        let preview = write_preview(&chat.messages[0].text).unwrap();
+        assert_eq!(preview.language.as_deref(), Some("javascript"));
+        assert!(!format!("{preview:?}").contains("const answer"));
     }
 
-    #[test]
+        #[test]
     fn json_argument_colors_preserve_incomplete_nested_unicode() {
         let raw = r#"{"program":"cargo","args":["build","🦀"],"limit":42,"enabled":true,"partial":"abc\"#;
         let job = json_argument_job(raw);
@@ -3647,10 +3640,6 @@ mod activity_tests {
             assert_ne!(token_color(&job, "const"), token_color(&job, "result"), "{path}");
             assert_ne!(token_color(&job, "hello"), token_color(&job, "42"), "{path}");
         }
-        let preview = write_preview(r#"{"path":"src/app.js","content":"const result = \"hel"#).unwrap();
-        let job = highlighted_job(preview.content.as_deref().unwrap(), preview.path.as_deref().unwrap(), false);
-        assert_eq!(job.text, "const result = \"hel");
-        assert_ne!(token_color(&job, "const"), token_color(&job, "hel"));
     }
 
     #[test]
