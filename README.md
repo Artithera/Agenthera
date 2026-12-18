@@ -104,7 +104,6 @@ The README covers the initial setup and essential safety boundaries. Use the [pr
 | [Memory and history](https://github.com/Artithera/Agenthera/wiki/Memory-and-History) | Workspace memory and conversation retention |
 | [Semantic Engine](https://github.com/Artithera/Agenthera/wiki/Semantic-Engine) | Persistent rules, evaluation, staged changes |
 | [Rule configuration](https://github.com/Artithera/Agenthera/wiki/Rule-Configuration) | Rule files, triggers, and configuration |
-| [Team mode](https://github.com/Artithera/Agenthera/wiki/Team-Mode) | Advisor roles, consultations, review behavior |
 | [Troubleshooting](https://github.com/Artithera/Agenthera/wiki/Troubleshooting) | Model compatibility, tool calling, runtime failures |
 | [Development](https://github.com/Artithera/Agenthera/wiki/Development) | Architecture, builds, tests, diagnostics |
 
