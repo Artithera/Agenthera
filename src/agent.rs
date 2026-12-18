@@ -2683,7 +2683,7 @@ fn live_edit_file(
             verify,
         )?;
         buffer.status = live_edit::Status::Committed;
-        tx.send(Event::LiveReady { id, diff: diff.clone() }).map_err(|_| "UI closed.")?;
+        let _ = tx.send(Event::LiveReady { id, diff: diff.clone() });
         let _ = tx.send(Event::WorkspaceChanged(Some(target.clone())));
         Ok(format!(
             "Saved {path} automatically: +{} / -{} lines. Revision {}.",
@@ -3280,9 +3280,19 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     }
                     buffer.approve()?;
                     check_cancel(cancel)?;
-                    write_atomic_inner(&target, content.as_bytes(), WriteMode::Create)?;
+                    write_atomic_inner_checked(&target, content.as_bytes(), WriteMode::Create, || {
+                        check_cancel(cancel)?;
+                        if writable(root, path)? != target {
+                            return Err("File target changed during code generation. No changes saved.".into());
+                        }
+                        match fs::symlink_metadata(&target) {
+                            Ok(_) => Err("File appeared during code generation. Nothing was overwritten.".into()),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(error) => Err(format!("Cannot inspect generated file target: {error}")),
+                        }
+                    })?;
                     buffer.status = live_edit::Status::Committed;
-                    tx.send(Event::LiveReady { id: activity_id, diff }).map_err(|_| "UI closed.")?;
+                    let _ = tx.send(Event::LiveReady { id: activity_id, diff });
                     let _ = tx.send(Event::WorkspaceChanged(Some(target.clone())));
                     Ok(format!("Created {path}: {} bytes. Revision {}.{utility_note}",
                         content.len(), crate::source::revision(content)))
@@ -3961,6 +3971,19 @@ pub(crate) fn write_private(target: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn write_atomic_inner(target: &Path, bytes: &[u8], mode: WriteMode) -> Result<(), String> {
+    write_atomic_inner_checked(target, bytes, mode, || Ok(()))
+}
+
+// Stages to a same-directory temporary file, then runs a final cancellation and
+// target check immediately before publishing the staged file atomically.
+fn write_atomic_inner_checked(
+    target: &Path,
+    bytes: &[u8],
+    mode: WriteMode,
+    before_publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut before_publish = Some(before_publish);
+    let mut guard_error = None;
     let private = mode == WriteMode::Private;
     let parent = target.parent().ok_or("Missing target parent")?;
     let mut random = [0u8; 16];
@@ -3987,6 +4010,10 @@ fn write_atomic_inner(target: &Path, bytes: &[u8], mode: WriteMode) -> Result<()
         }
         file.sync_all()?;
         drop(file);
+        if let Err(error) = before_publish.take().expect("pre-publication guard is called once")() {
+            guard_error = Some(error);
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "pre-publication guard rejected write"));
+        }
         // Antivirus, indexers and editors can briefly hold Windows file handles.
         // Retry sharing violations without ever deleting the original target.
         let mut delay = 15;
@@ -4008,6 +4035,9 @@ fn write_atomic_inner(target: &Path, bytes: &[u8], mode: WriteMode) -> Result<()
         unreachable!("bounded rename retry")
     })();
     if result.is_err() { let _ = fs::remove_file(&temp); }
+    if let Some(error) = guard_error {
+        return Err(error);
+    }
     result.map_err(|e| format!("Atomic file replacement failed: {e}"))
 }
 
@@ -5294,6 +5324,20 @@ mod tests {
         assert!(write_atomic_inner(&target, b"second", WriteMode::Create).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"first");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_create_aborts_if_cancelled_before_publish() {
+        let dir = std::env::temp_dir().join(format!("agenthera-create-cancel-{}", crate::history::new_id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("new.rs");
+        let result = write_atomic_inner_checked(&target, b"pub fn ready() {}\\n", WriteMode::Create, || {
+            Err("Task cancelled.".into())
+        });
+        assert_eq!(result.unwrap_err(), "Task cancelled.");
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 
