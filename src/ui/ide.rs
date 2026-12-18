@@ -2,7 +2,7 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
 
 //! Workspace navigation, source tabs and the interface's small vector icons.
-use super::{highlighted_job, BG, BORDER, CARD, MUTED, PURPLE, RED, SIDE, TEXT};
+use super::{highlighted_job, BG, BORDER, CARD, GREEN, MUTED, PURPLE, RED, SIDE, TEXT};
 use crate::live_edit::{Begin, Change, Progress, Status, Strategy};
 use eframe::egui::{self, Color32, FontId, Frame, Rect, RichText, Stroke, Vec2};
 use std::{
