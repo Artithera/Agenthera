@@ -75,6 +75,23 @@ pub struct Capture {
 pub struct Preview(RgbImage);
 
 impl Preview {
+    pub(crate) fn from_rgb(image: RgbImage) -> Self {
+        let (width, height) = image.dimensions();
+        let scale = (1024.0 / width as f32).min(768.0 / height as f32).min(1.0);
+        if scale < 1.0 {
+            let width = (width as f32 * scale).round().max(1.0) as u32;
+            let height = (height as f32 * scale).round().max(1.0) as u32;
+            Self(image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle))
+        } else { Self(image) }
+    }
+
+    pub(crate) fn color_image(&self) -> egui::ColorImage {
+        egui::ColorImage::from_rgb(
+            [self.0.width() as usize, self.0.height() as usize],
+            self.0.as_raw(),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn test_image() -> Self { Self(RgbImage::new(2, 2)) }
 

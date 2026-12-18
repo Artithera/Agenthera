@@ -144,3 +144,8 @@ If you distribute Agenthera or a modified build, you must follow the AGPL, inclu
 The additional terms require accurate origin attribution and make clear that independent derivatives are not official or endorsed builds. They do **not** prohibit commercial use or require royalties, advertising, or prominent branding. The software is provided without warranty to the extent permitted by law. See [LICENSE](LICENSE), [LICENSE-TERMS.md](LICENSE-TERMS.md), and [NOTICE.md](NOTICE.md) for the complete terms.
 
 Third party materials, including [bundled fonts](assets/fonts/README.md), llama.cpp, runtime binaries, and model weights, have their own licenses.
+
+
+## Computer Use
+
+Agenthera can optionally control the native desktop with screenshots, mouse input and keyboard input. It is disabled by default, requires explicit approval to start, and pressing **Esc** globally revokes control and cancels the active task. See [Computer Use documentation](COMPUTER-USE.md) for privacy, platform requirements and limitations.

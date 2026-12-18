@@ -1039,6 +1039,23 @@ impl Agenthera {
                         });
                         muted(ui, "The model timeout applies to network inactivity. A healthy stream can run longer.");
                     });
+                    group(ui, "Computer use", |ui| {
+                        ui.add_enabled(!self.busy(), egui::Checkbox::new(
+                            &mut self.config.computer_use_enabled,
+                            "Enable Agenthera desktop control",
+                        ));
+                        muted(ui, "Disabled by default. Every session requires separate approval. Screenshots are sent to the configured vision model; anything visible on screen may be exposed.");
+                        muted(ui, if cfg!(windows) {
+                            "Windows: desktop capture and input are supported. Press Esc globally or use Stop control to revoke access and cancel the task."
+                        } else if cfg!(target_os = "linux") {
+                            "Linux: requires an X11 session and XTEST library. Wayland is not supported. Linux text entry is currently ASCII only."
+                        } else {
+                            "This operating system does not have a supported native desktop backend."
+                        });
+                        if !self.config.vision {
+                            muted(ui, "Vision is currently disabled. Enable image delivery and reload a compatible vision model before starting Computer Use.");
+                        }
+                    });
                     group(ui, "Additional system instructions", |ui| {
                         muted(ui, "Applied to future tasks. Keep project specific notes in workspace memory.");
                         ui.add(egui::TextEdit::multiline(&mut self.config.instructions).desired_rows(6).desired_width(f32::INFINITY));
