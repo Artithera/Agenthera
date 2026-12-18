@@ -1418,10 +1418,10 @@ impl Agenthera {
                                             // large source arguments again on every repaint.
                                             let cached = !message.expanded && tool.finished_lines.is_some();
                                             let mut preview = if writing && !cached { write_preview(&message.text) } else { None };
-                                                                                        let source = if cached { None } else if tool.title.starts_with("Read ") {
+                                            let source = if cached { None } else if tool.title.starts_with("Read ") {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
-let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) } else { None };
+                                            let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) } else { None };
                                             let lines = source.map(|text| if text.starts_with("[Source revision:") {
                                                 text.lines().skip(1).filter(|line| line.split_once('|').is_some_and(|(id, _)| source_label(id))).count()
                                             } else { source_line_count(text) }).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
@@ -1432,6 +1432,7 @@ let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) 
                                             } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
                                             } else { tool.title.clone() };
+
                                             activity_header(ui, &mut message.expanded, &format!("{}  ·  {}", title, status), color, lines, metrics.as_deref());
                                             if message.expanded {
                                                 // Reserve the image in the outer chat layout. Never put it in
@@ -1448,27 +1449,28 @@ let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) 
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
                                                     }
-                                                                                                         if writing {
-                                                         muted(ui, write_activity_status(tool.draft, tool.output.is_some(), tool.success));
-                                                         if let Some(language) = preview.as_ref().and_then(|p| p.language.as_deref()) {
-                                                             muted(ui, format!("Language: {language} · Preview in editor"));
-                                                         } else {
-                                                             muted(ui, "Source preview is available in the editor.");
-                                                         }
-                                                     } else {
-                                                         muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
-                                                         if editing {
-                                                             if let Some(preview) = &edit_args {
-                                                                 render_edit_preview(ui, preview, matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch "));
-                                                             } else if tool.draft || message.text.trim_start().starts_with('{') {
-                                                                 highlighted_output(ui, "arguments", &message.text, Some("json"));
-                                                             } else { plain_output(ui, "arguments", &message.text); }
-                                                         } else if tool.draft || message.text.trim_start().starts_with('{') {
-                                                             highlighted_output(ui, "arguments", &message.text, Some("json"));
-                                                         } else if let Some(arguments) = &tool.arguments {
-                                                             highlighted_output(ui, "arguments", arguments, Some("json"));
-                                                         } else { plain_output(ui, "arguments", &message.text); }
-                                                     }
+                                                    if writing {
+                                                        muted(ui, write_activity_status(tool.draft, tool.output.is_some(), tool.success));
+                                                        if let Some(language) = preview.as_ref().and_then(|p| p.language.as_deref()) {
+                                                            muted(ui, format!("Language: {language} · Preview in editor"));
+                                                        } else {
+                                                            muted(ui, "Source preview is available in the editor.");
+                                                        }
+                                                    } else {
+                                                        muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
+                                                        if editing {
+                                                            if let Some(preview) = &edit_args {
+                                                                render_edit_preview(ui, preview, matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch "));
+                                                            } else if tool.draft || message.text.trim_start().starts_with('{') {
+                                                                highlighted_output(ui, "arguments", &message.text, Some("json"));
+                                                            } else { plain_output(ui, "arguments", &message.text); }
+                                                        } else if tool.draft || message.text.trim_start().starts_with('{') {
+                                                            highlighted_output(ui, "arguments", &message.text, Some("json"));
+                                                        } else if let Some(arguments) = &tool.arguments {
+                                                            highlighted_output(ui, "arguments", arguments, Some("json"));
+                                                        } else { plain_output(ui, "arguments", &message.text); }
+                                                    }
+
 if !tool.live_output.is_empty() {
                                                         muted(ui, if tool.output.is_none() { "Live output" } else { "Partial output" });
                                                         if let Some(path) = tool.title.strip_prefix("Read ") {
@@ -1952,7 +1954,6 @@ fn write_preview(raw: &str) -> Option<WritePreview> {
         path: complete_string(&value, "path"),
         language: complete_string(&value, "language").filter(|s| !s.trim().is_empty()),
     })
-}
 }
 
 #[derive(Default)]
@@ -3419,7 +3420,7 @@ mod activity_tests {
 
     #[test]
     fn write_preview_retains_only_file_metadata() {
-        let preview = write_preview(r#"{"path":"a.rs","language":"rust","content":"fn main() {\\n  println!(\\"not in chat\\");\\n}"}"#).unwrap();
+        let preview = write_preview(r#"{"path":"a.rs","language":"rust","content":"fn main() { println!(); }"}"#).unwrap();
         assert_eq!(preview.path.as_deref(), Some("a.rs"));
         assert_eq!(preview.language.as_deref(), Some("rust"));
         assert!(!format!("{preview:?}").contains("println!"));
@@ -3438,7 +3439,7 @@ mod activity_tests {
         assert_eq!(write_activity_status(false, true, false), "File creation failed");
     }
 
-        #[test]
+    #[test]
     fn streaming_edit_preview_decodes_unfinished_fields_in_any_order() {
         let preview = partial_edit_preview(r#"{"new_text":"function f() {\n  return 1;\n","old_text":"function f"#).unwrap();
         assert_eq!(preview.path, None);
@@ -3554,7 +3555,7 @@ mod activity_tests {
         assert!(!format!("{preview:?}").contains("const answer"));
     }
 
-        #[test]
+    #[test]
     fn json_argument_colors_preserve_incomplete_nested_unicode() {
         let raw = r#"{"program":"cargo","args":["build","🦀"],"limit":42,"enabled":true,"partial":"abc\"#;
         let job = json_argument_job(raw);
