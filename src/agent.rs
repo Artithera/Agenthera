@@ -243,6 +243,28 @@ fn model_http(inactivity: Duration) -> ureq::Agent {
         .build()
 }
 
+// llama.cpp rejects OpenAI logprobs when streaming tool calls. Its native
+// n_probs option provides the same top_logprobs payload without disabling tools.
+fn set_token_probability_options(request: &mut Value, native_llama_cpp: bool) {
+    if native_llama_cpp {
+        request["n_probs"] = json!(5);
+    } else {
+        request["logprobs"] = json!(true);
+        request["top_logprobs"] = json!(5);
+    }
+}
+
+fn clear_token_probability_options(request: &mut Value, native_llama_cpp: bool) {
+    if let Some(fields) = request.as_object_mut() {
+        if native_llama_cpp {
+            fields.remove("n_probs");
+        } else {
+            fields.remove("logprobs");
+            fields.remove("top_logprobs");
+        }
+    }
+}
+
 fn model_request(config: &Config, messages: &[Value], thinking: bool) -> Result<Value, String> {
     let mut request = json!({"model":config.model,"messages":messages,
         "stream":true,"stream_options":{"include_usage":true},
@@ -517,9 +539,10 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         if config.managed {
             request["parallel_tool_calls"] = json!(batching);
         }
+        // The managed runtime is llama.cpp. With streaming tool calls, llama.cpp
+        // rejects OpenAI's logprobs fields but accepts its native n_probs option.
         if token_probabilities {
-            request["logprobs"] = json!(true);
-            request["top_logprobs"] = json!(5);
+            set_token_probability_options(&mut request, config.managed);
         }
         let request_started = Instant::now();
         let first_output = std::cell::Cell::new(None::<Duration>);
@@ -527,12 +550,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         // Retry rejected HTTP requests only, never a stream which has begun.
         if token_probabilities && matches!(&result, Err(ureq::Error::Status(400 | 422, _))) {
             token_probabilities = false;
-            if let Some(fields) = request.as_object_mut() {
-                fields.remove("logprobs");
-                fields.remove("top_logprobs");
-            }
+            clear_token_probability_options(&mut request, config.managed);
             check_cancel(cancel)?;
-            status(tx, "Token probability request rejected; using standard streaming for this turn.");
+            status(tx, "Token probability metadata rejected; using standard streaming for this turn.");
             result = model_post(&http, config).send_string(&request.to_string());
         }
         let response = match result {
@@ -1169,6 +1189,38 @@ fn command_preview(output: &str, limit: usize) -> String {
         }
     }
     ends(output, limit)
+}
+
+#[cfg(test)]
+#[test]
+fn managed_llama_cpp_requests_native_probabilities_with_streaming_tools() {
+    let mut request = json!({
+        "stream": true,
+        "tools": [{"type": "function", "function": {"name": "read_file"}}]
+    });
+    set_token_probability_options(&mut request, true);
+    assert_eq!(request["n_probs"], 5);
+    assert!(request.get("logprobs").is_none());
+    assert!(request.get("top_logprobs").is_none());
+    assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+
+    clear_token_probability_options(&mut request, true);
+    assert!(request.get("n_probs").is_none());
+    assert!(request.get("tools").is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn unmanaged_openai_compatible_provider_keeps_standard_logprobs_fields() {
+    let mut request = json!({"stream": true});
+    set_token_probability_options(&mut request, false);
+    assert_eq!(request["logprobs"], true);
+    assert_eq!(request["top_logprobs"], 5);
+    assert!(request.get("n_probs").is_none());
+
+    clear_token_probability_options(&mut request, false);
+    assert!(request.get("logprobs").is_none());
+    assert!(request.get("top_logprobs").is_none());
 }
 
 #[cfg(test)]
