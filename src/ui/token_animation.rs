@@ -7,8 +7,8 @@ use egui::{text::{CCursor, LayoutJob, TextFormat}, pos2, vec2, Align2, Rect, Sen
 use std::ops::Range;
 
 const DURATION: Duration = Duration::from_millis(650);
-const TOKEN_STAGGER: Duration = Duration::from_millis(35);
-const MAX_ACTIVE: usize = 48;
+const TOKEN_INTERVAL: Duration = Duration::from_nanos(33_333_333);
+const MAX_SCHEDULED: usize = 8192;
 
 #[derive(Clone)]
 struct Active {
@@ -26,8 +26,8 @@ pub(super) struct Animation {
 impl Animation {
     pub(super) fn push(&mut self, text: &str, tokens: Vec<TokenProbability>, at: Instant, style: StreamingStyle) {
         self.style = style;
-        self.active.retain(|a| at.saturating_duration_since(a.at) < DURATION);
-        if style == StreamingStyle::Standard { self.active.clear(); return; }
+        self.active.clear();
+        if style == StreamingStyle::Standard { return; }
         let joined: String = tokens.iter().map(|t| t.text.as_str()).collect();
         if !text.ends_with(&joined) { return; }
         let mut offset = text.len() - joined.len();
@@ -35,10 +35,10 @@ impl Animation {
             let start = offset;
             offset += token.text.len();
             if token.alternatives.is_empty() || token.text.trim().is_empty() || token.text.chars().any(char::is_control) { continue; }
-            self.active.push(Active { range: start..offset, token, at: at + TOKEN_STAGGER.saturating_mul(index as u32) });
+            self.active.push(Active { range: start..offset, token, at: at + TOKEN_INTERVAL.saturating_mul(index as u32) });
         }
-        if self.active.len() > MAX_ACTIVE {
-            self.active.drain(..self.active.len()-MAX_ACTIVE);
+        if self.active.len() > MAX_SCHEDULED {
+            self.active.truncate(MAX_SCHEDULED);
         }
     }
 
@@ -48,10 +48,9 @@ impl Animation {
         let now = Instant::now();
         if self.style == StreamingStyle::Standard { return false; }
         let visible_now = self.active.iter().any(|a| a.at <= now && now.duration_since(a.at) < DURATION);
+        let pending = self.active.iter().any(|a| a.at > now);
         if !visible_now {
-            if let Some(wait) = self.active.iter().filter(|a| a.at > now).map(|a| a.at.duration_since(now)).min() {
-                ui.ctx().request_repaint_after(wait.min(Duration::from_millis(16)));
-            }
+            if pending { ui.ctx().request_repaint_after(Duration::from_millis(16)); }
             return false;
         }
         let Some(start) = plain_tail(text) else { return false; };
@@ -98,12 +97,13 @@ impl Animation {
             let t = (now.duration_since(a.at).as_secs_f32() / DURATION.as_secs_f32()).clamp(0.0, 1.0);
             let origin = rect.min + from.min.to_vec2();
             let right = if hi == paragraph.len() { rect.right() } else { rect.min.x + to.min.x };
-            let clip = Rect::from_min_max(origin, pos2(right, origin.y + from.height() + 12.0));
+            let clip = Rect::from_min_max(pos2(origin.x, origin.y - 56.0), pos2(right, origin.y + from.height() + 16.0));
             let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip));
-            let draw = |s: &str, dy: f32, alpha: f32| {
-                painter.text(origin + vec2(0.0, dy / ui.ctx().pixels_per_point()), Align2::LEFT_TOP, s,
-                    font.clone(), color.gamma_multiply(alpha.clamp(0.0, 1.0)));
+            let draw = |s: &str, dy: f32, alpha: f32, tint: Color32| {
+                painter.text(origin + vec2(0.0, dy), Align2::LEFT_TOP, s,
+                    font.clone(), tint.gamma_multiply(alpha.clamp(0.0, 1.0)));
             };
+            let accent = Color32::from_rgb(183, 157, 255);
             let alternatives = &a.token.alternatives;
             match self.style {
                 StreamingStyle::Sequential => {
@@ -112,18 +112,19 @@ impl Animation {
                     let i = (step.floor() as usize).min(n);
                     let f = step - i as f32;
                     let candidate = |index: usize| if index == n { a.token.text.as_str() } else { alternatives[index].text.as_str() };
-                    let opacity = |index: usize| 0.18 + 0.82 * index as f32 / n as f32;
-                    let offset = n as f32 - step;
-                    draw(candidate(i), offset, opacity(i) * (1.0 - f));
-                    if i < n { draw(candidate(i+1), offset, opacity(i+1) * f); }
+                    let offset = 12.0 * (1.0 - f);
+                    let opacity = |index: usize| if index == n { 0.35 + 0.65 * t } else { 0.9 };
+                    let tint = |index: usize| if index == n { color } else { accent };
+                    draw(candidate(i), offset, opacity(i) * (1.0 - f), tint(i));
+                    if i < n { draw(candidate(i+1), offset, opacity(i+1) * f, tint(i+1)); }
                 }
                 StreamingStyle::Convergence => {
                     let fade = 1.0 - t;
                     for (i, candidate) in alternatives.iter().rev().enumerate() {
-                        draw(&candidate.text, (3.0 + i as f32 * 2.0) * fade,
-                            candidate.probability.sqrt() * 0.65 * fade);
+                        draw(&candidate.text, -((i + 1) as f32 * 14.0) * fade,
+                            (0.35 + candidate.probability.sqrt() * 0.65) * fade, accent);
                     }
-                    draw(&a.token.text, 3.0 * fade, 0.22 + 0.78 * t);
+                    draw(&a.token.text, 0.0, 0.25 + 0.75 * t, color);
                 }
                 StreamingStyle::Standard => {}
             }
@@ -190,7 +191,7 @@ mod tests {
         assert_eq!(DURATION, Duration::from_millis(650));
         assert_eq!(animation.active.len(), 2);
         assert_eq!(animation.active[0].at, at);
-        assert_eq!(animation.active[1].at, at + TOKEN_STAGGER);
+        assert_eq!(animation.active[1].at, at + TOKEN_INTERVAL);
     }
 
     #[test]
@@ -201,7 +202,7 @@ mod tests {
         a.push("no", vec![token.clone()], at, StreamingStyle::Sequential);
         assert!(a.active.is_empty());
         a.push(&"x".repeat(100), vec![token; 100], at, StreamingStyle::Convergence);
-        assert_eq!(a.active.len(), MAX_ACTIVE);
+        assert_eq!(a.active.len(), MAX_SCHEDULED.min(100));
         assert_eq!(a.active.last().unwrap().range, 99..100);
     }
 }
