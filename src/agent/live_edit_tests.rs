@@ -2,6 +2,36 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 
+
+fn request(socket: &mut TcpStream) -> Value {
+    let mut reader = BufReader::new(socket);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" { break; }
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+            length = n.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn approve_main_model_review(listener: &TcpListener) {
+    let (mut socket, _) = listener.accept().unwrap();
+    let body = request(&mut socket);
+    assert!(body["messages"][0]["content"].as_str().unwrap().contains("mandatory review"));
+    assert!(body["messages"][1]["content"].as_str().unwrap().contains("Proposed source"));
+    socket.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+    ).unwrap();
+    let decision = json!({"choices":[{"index":0,"delta":{"content":r#"{"decision":"approve"}"#}}]});
+    let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    socket.write_all(format!("data: {decision}\n\ndata: {finish}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Outcome {
     Approve,
@@ -90,6 +120,9 @@ fn run_case(outcome: Outcome) {
             json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]})
         );
         let _ = socket.write_all(event.as_bytes());
+        if matches!(outcome, Outcome::Approve | Outcome::FullApprove | Outcome::Reject | Outcome::External) {
+            approve_main_model_review(&listener);
+        }
     });
     let (tx, rx) = mpsc::sync_channel(128);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -246,6 +279,7 @@ fn live_edit_streams_partial_source_and_progress_before_completion() {
         delta(json!({"content":"\"}"}));
         let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
         socket.write_all(format!("data: {finish}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
+        approve_main_model_review(&listener);
     });
     let (tx, rx) = mpsc::sync_channel(128);
     let worker = thread::spawn(move || live_edit_file(
