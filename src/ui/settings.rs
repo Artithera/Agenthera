@@ -289,7 +289,7 @@ fn appearance(ui: &mut Ui, chat: &mut runtime::ChatSettings, profile: &crate::pr
             Sequential => "Crossfade through real alternative tokens, moving upward into the sampled token.",
             Convergence => "Show real alternatives together, fading them out as the sampled token settles.",
         });
-        muted(ui, "Slower 650 ms transitions with staggered multi token updates. Visual only: model generation and sampled text are never delayed. Applies to plain assistant prose when usable probabilities are available; structured text and unsupported servers use standard streaming.");
+        muted(ui, "Standard streams live. On local llama.cpp, Sequential and Convergence buffer the response, then replay real token alternatives at 30 tokens/s after generation completes. This is required because streamed Chat Completions omit probability metadata.");
     });
     group(ui, "Composer", |ui| {
         ui.horizontal_wrapped(|ui| {

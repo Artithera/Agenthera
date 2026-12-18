@@ -206,7 +206,9 @@ fn token_text(value: &Value) -> Option<String> {
 
 fn token_probabilities(choice: &Value, content: &str) -> Vec<TokenProbability> {
     let Some(entries) = choice["logprobs"]["content"].as_array() else { return Vec::new(); };
-    if entries.len() > 128 { return Vec::new(); }
+    // A non-streaming llama.cpp Chat Completion returns probabilities for the
+    // entire answer, not one small SSE fragment.
+    if entries.len() > 8192 { return Vec::new(); }
     let mut tokens = Vec::new();
     let mut offset = 0;
     for entry in entries {
@@ -442,7 +444,11 @@ pub(crate) fn read_agent_with_probabilities(
         if !msg.is_object() { return Err("Missing assistant message.".into()); }
         let mut text = Text::default();
         if let Some(s) = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()) { text.native(s, &mut publish); }
-        if let Some(s) = msg["content"].as_str() { text.content(s, true, &mut publish); }
+        if let Some(s) = msg["content"].as_str() {
+            let token_metadata = token_probabilities(choice, s);
+            text.content(s, true, &mut publish);
+            if !token_metadata.is_empty() { probabilities(token_metadata); }
+        }
         let calls = match msg.get("tool_calls") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(calls)) => calls.clone(),
@@ -456,6 +462,12 @@ pub(crate) fn read_agent_with_probabilities(
             return Err("Incomplete tool calls were not executed.".into());
         }
         let calls = validate_calls(calls)?;
+        for (index, call) in calls.iter().enumerate() {
+            let name = call["function"]["name"].as_str().ok_or("Tool call has no name")?;
+            let arguments = call["function"]["arguments"].as_str().ok_or("Tool call has no arguments")?;
+            tool_delta(index, name, arguments);
+            preflight(index, name, arguments)?;
+        }
         return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: false, ..Default::default() });
     }
     let mut decoder = Decoder::default();
@@ -532,6 +544,87 @@ mod tests {
         let fake = json!({"logprobs":{"content":[{"token":" A","logprob":0.0,"top_logprobs":[{"token":" B","logprob":-0.7}]}]}});
         assert!(token_probabilities(&fake, " A").is_empty());
         assert!(token_probabilities(&json!({}), " A").is_empty());
+    }
+
+    #[test]
+    fn nonstream_chat_completions_publish_probability_metadata() {
+        let response = json!({
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Hello world"},
+                "logprobs": {"content": [
+                    {"token": "Hello", "logprob": -0.1, "top_logprobs": [{"token": "Hallo", "logprob": -2.5}]},
+                    {"token": " world", "logprob": -0.2, "top_logprobs": [{"token": " there", "logprob": -2.5}]}
+                ]}
+            }],
+            "usage": {"total_tokens": 12, "completion_tokens": 2, "prompt_tokens": 10}
+        }).to_string();
+        let mut visible = String::new();
+        let mut received = Vec::new();
+        let result = read_agent_with_probabilities(
+            response.as_bytes(), false, &AtomicBool::new(false), false,
+            |_, text| visible.push_str(text),
+            |_, _, _| {},
+            |_, _, _| Ok(()),
+            |tokens| received.extend(tokens),
+        ).unwrap();
+        assert_eq!(result.answer, "Hello world");
+        assert_eq!(visible, "Hello world");
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].alternatives[0].text, "Hallo");
+        assert_eq!(received[1].alternatives[0].text, " there");
+    }
+
+    #[test]
+    fn nonstream_tool_calls_still_publish_and_preflight() {
+        let response = json!({
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": r#"{"path":"Cargo.toml"}"#}
+                    }]
+                }
+            }]
+        }).to_string();
+        let mut drafts = Vec::new();
+        let mut checked = 0;
+        let result = read_agent_with_probabilities(
+            response.as_bytes(), false, &AtomicBool::new(false), false,
+            |_, _| {},
+            |index, name, args| drafts.push((index, name.to_owned(), args.to_owned())),
+            |index, name, args| {
+                assert_eq!(index, 0);
+                assert_eq!(name, "read_file");
+                assert_eq!(args, r#"{"path":"Cargo.toml"}"#);
+                checked += 1;
+                Ok(())
+            },
+            |_| {},
+        ).unwrap();
+        assert_eq!(result.calls.len(), 1);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].1, "read_file");
+        assert_eq!(checked, 1);
+    }
+
+    #[test]
+    fn parses_probability_payloads_longer_than_sse_fragments() {
+        let content = "x".repeat(256);
+        let entries = (0..256).map(|_| json!({
+            "token": "x",
+            "logprob": -0.5,
+            "top_logprobs": [{"token": "y", "logprob": -2.0}]
+        })).collect::<Vec<_>>();
+        let choice = json!({"logprobs": {"content": entries}});
+        let tokens = token_probabilities(&choice, &content);
+        assert_eq!(tokens.len(), 256);
+        assert!(tokens.iter().all(|token| token.alternatives.len() == 1));
     }
 
     #[test]
