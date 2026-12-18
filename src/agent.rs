@@ -267,7 +267,7 @@ fn reasoning_budget_instruction(config: &Config) -> Option<String> {
     if !config.reasoning || config.max_reasoning_tokens == 0 { return None; }
     let tokens = config.max_reasoning_tokens.min(65_536);
     Some(format!(
-        "Soft reasoning budget: aim to use approximately {tokens} reasoning tokens. This is guidance only, not a generation limit. As you approach this budget, stop exploring additional alternatives, finish the reasoning already underway, and provide the answer or next necessary tool call. Never stop generation, truncate an unfinished thought, or omit the answer because the budget has been reached. Continue beyond it only when needed for correctness or safety."
+        "Soft reasoning target: {tokens} tokens, not a cutoff. Near it, finish your thought and answer or make the next needed tool call. Never stop mid-thought; exceed it for correctness or safety."
     ))
 }
 
@@ -4056,10 +4056,10 @@ mod tests {
         let config: Config = serde_json::from_value(json!({"max_reasoning_tokens":8192})).unwrap();
         assert_eq!(config.max_reasoning_tokens, 8192);
         let guidance = reasoning_budget_instruction(&config).unwrap();
-        assert!(guidance.contains("approximately 8192 reasoning tokens"));
-        assert!(guidance.contains("finish the reasoning already underway"));
+        assert!(guidance.contains("8192 tokens"));
+        assert!(guidance.contains("finish your thought"));
         assert!(guidance.contains("Never stop generation"));
-        assert!(guidance.contains("not a generation limit"));
+        assert!(guidance.contains("not a cutoff"));
 
         let mut request = json!({"model":"local"});
         apply_output_budget(&mut request, output_budget(config.max_tokens), config.managed);
