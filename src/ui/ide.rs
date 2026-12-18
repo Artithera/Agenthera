@@ -1168,16 +1168,16 @@ mod tests {
         let begin = Begin {
             id: 21,
             path: PathBuf::from("example.rs"),
-            original: std::sync::Arc::from("old\\nsource\\n"),
+            original: std::sync::Arc::from("old\nsource\n"),
             original_revision: "revision".into(),
             strategy: Strategy::Full,
         };
         let mut live = LiveFile::new(begin);
         assert!(live.file.text.is_empty());
         live.change(Change { range: 0..0, text: "new".into(), revision: 1 });
-        live.change(Change { range: 3..3, text: "\\n".into(), revision: 2 });
-        assert_eq!(live.file.text, "new\\n");
-        assert_eq!(live.raw, "new\\n");
+        live.change(Change { range: 3..3, text: "\n".into(), revision: 2 });
+        assert_eq!(live.file.text, "new\n");
+        assert_eq!(live.raw, "new\n");
         assert!(!live.invalid);
     }
 
