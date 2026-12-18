@@ -6,7 +6,7 @@
 use std::{fs, io::Read, path::Path};
 
 pub(crate) fn is_mutation(name: &str) -> bool {
-    matches!(name, "write_file" | "apply_anchored")
+    matches!(name, "write_file" | "apply_anchored" | "live_edit")
 }
 
 pub(crate) fn read_source(path: &Path, max: usize) -> Result<String, String> {

@@ -174,6 +174,7 @@ pub struct Completion {
     pub discarded_tool_calls: bool,
     pub interrupted: Option<String>,
     pub deferred: bool,
+    pub finished_normally: bool,
 }
 
 // Optional presentation metadata. Text decoding and tool validation remain authoritative.
@@ -327,6 +328,8 @@ impl Decoder {
                 if !args["content"].is_string() { break; }
             } else if call.name == "apply_anchored" {
                 if !args["revision"].is_string() || crate::source::validate_patch_count(&args).is_err() { break; }
+            } else if call.name == "live_edit" {
+                if !args["instruction"].as_str().is_some_and(|s| !s.trim().is_empty()) { break; }
             } else { break; }
             prefix.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":args.to_string()}}));
         }
@@ -367,7 +370,7 @@ impl Decoder {
             Ok(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
         }).collect::<Result<Vec<_>, String>>()?;
         let calls = validate_calls(calls)?;
-        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens, stats: self.stats, length_limited: false, ..Default::default() })
+        Ok(Completion { answer: self.text.answer, calls, usage: self.usage, completion_tokens: self.completion_tokens, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens, stats: self.stats, length_limited: false, finished_normally: self.finish.as_deref() == Some("stop"), ..Default::default() })
     }
 }
 
@@ -468,7 +471,7 @@ pub(crate) fn read_agent_with_probabilities(
             tool_delta(index, name, arguments);
             preflight(index, name, arguments)?;
         }
-        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: false, ..Default::default() });
+        return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: false, finished_normally: choice["finish_reason"].as_str() == Some("stop"), ..Default::default() });
     }
     let mut decoder = Decoder::default();
     let mut line = String::new();

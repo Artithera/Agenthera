@@ -3,6 +3,7 @@
 
 mod settings;
 mod token_animation;
+mod live_editor;
 
 use crate::agent::{self, Config, Event};
 use crate::runtime::{self, Runtime};
@@ -444,15 +445,17 @@ struct Approval {
     title: String, detail: String, reply: mpsc::Sender<bool>,
     screenshot_root: Option<std::path::PathBuf>, save_error: Option<String>,
     command: Option<Box<agent::CommandApproval>>,
+    live_edit: Option<u64>,
 }
 
 impl Approval {
     fn remembered(&self, config: &Config) -> bool {
-        self.screenshot_root.as_ref().is_some_and(|root| config.screenshot_workspaces.contains(root))
+        self.live_edit.is_none() && self.screenshot_root.as_ref().is_some_and(|root| config.screenshot_workspaces.contains(root))
     }
 }
 
 pub struct Agenthera {
+    live_editors: live_editor::Editors,
     config: Config,
     runtime: Runtime,
     runtime_settings: runtime::Settings,
@@ -611,6 +614,7 @@ impl Agenthera {
         }
         let selected = selected_id.as_ref().and_then(|id| sessions.iter().position(|s| &s.id == id)).unwrap_or(0);
         let mut app = Self {
+            live_editors: Default::default(),
             config: prefs.agent,
             runtime_settings: prefs.runtime,
             semantic: crate::semantic::Engine::new(inference_gate.clone()), inference_gate,
@@ -1065,8 +1069,12 @@ impl Agenthera {
                         if success { tool.live_output = String::new(); }
                     }
                 }
-                Event::Approval { title, detail, screenshot_root, command, reply } => {
-                    let request = Approval { title, detail, screenshot_root, reply, save_error: None, command };
+                Event::LiveBegin(begin) => self.live_editors.begin(begin),
+                Event::LiveChange { id, change } => self.live_editors.change(id, change),
+                Event::LiveReady { id, diff } => self.live_editors.ready(id, diff),
+                Event::LiveEnded { id, status, detail } => self.live_editors.end(id, status, detail),
+                Event::Approval { title, detail, screenshot_root, command, live_edit, reply } => {
+                    let request = Approval { title, detail, screenshot_root, reply, save_error: None, command, live_edit };
                     if self.cancel.load(Ordering::Relaxed) { let _ = request.reply.send(false); }
                     else if request.remembered(&self.config) { let _ = request.reply.send(true); }
                     else {
@@ -1320,6 +1328,7 @@ impl Agenthera {
                     ui.selectable_value(&mut self.right_tab, 1, "Logs");
                     ui.selectable_value(&mut self.right_tab, 2, "Semantic");
                 });
+                if self.live_editors.has_views() && ui.button("Live edits").clicked() { self.live_editors.open(); }
                 ui.separator();
                 if self.right_tab == 0 {
                     if ui.button("Refresh workspace").clicked() { self.refresh_files(); }
@@ -1709,6 +1718,7 @@ impl Agenthera {
 
 
     fn approval(&mut self, ctx: &egui::Context) {
+        if self.approval.as_ref().is_some_and(|a| a.live_edit.is_some()) { return; }
         let mut decision = None;
         if let Some(a) = &mut self.approval {
             let viewport = ctx.content_rect();
@@ -2780,12 +2790,16 @@ fn json_argument_job(text: &str) -> egui::text::LayoutJob {
     job
 }
 
+fn syntax_themes() -> &'static syntect::highlighting::ThemeSet {
+    static THEMES: std::sync::OnceLock<syntect::highlighting::ThemeSet> = std::sync::OnceLock::new();
+    THEMES.get_or_init(syntect::highlighting::ThemeSet::load_defaults)
+}
+
 fn highlighted_job(text: &str, language: &str, numbered: bool) -> egui::text::LayoutJob {
     if !numbered && language.eq_ignore_ascii_case("json") { return json_argument_job(text); }
-    use syntect::{easy::HighlightLines, highlighting::ThemeSet, util::LinesWithEndings};
-    static THEMES: std::sync::OnceLock<ThemeSet> = std::sync::OnceLock::new();
+    use syntect::{easy::HighlightLines, util::LinesWithEndings};
     let syntaxes = syntax_set();
-    let themes = THEMES.get_or_init(ThemeSet::load_defaults);
+    let themes = syntax_themes();
     let syntax = source_syntax(syntaxes, language, text);
     let mut highlighter = HighlightLines::new(syntax, &themes.themes["base16-ocean.dark"]);
     let mut job = egui::text::LayoutJob::default();
@@ -2915,6 +2929,10 @@ impl eframe::App for Agenthera {
         if self.settings && self.approval.is_none() { self.settings(&ctx, frame); }
         self.conversation_dialogs(&ctx);
         self.semantic.editor(&ctx);
+        let pending = self.approval.as_ref().and_then(|a| a.live_edit);
+        if let Some(decision) = self.live_editors.show(&ctx, pending) {
+            if let Some(approval) = self.approval.take() { let _ = approval.reply.send(decision); }
+        }
         // Keep the active permission request above other application windows.
         self.approval(&ctx);
     }
@@ -3013,7 +3031,7 @@ mod activity_tests {
         let (reply, _) = mpsc::channel();
         let root = std::env::current_dir().unwrap();
         let mut request = Approval { title: "Preview index.html".into(), detail: String::new(),
-            reply, screenshot_root: Some(root.clone()), save_error: None, command: None };
+            reply, screenshot_root: Some(root.clone()), save_error: None, command: None, live_edit: None };
         let mut config: Config = serde_json::from_str("{}").unwrap();
         assert!(!request.remembered(&config));
         config.screenshot_workspaces.push(root.clone());

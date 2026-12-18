@@ -20,6 +20,8 @@ mod profile;
 mod context;
 mod agent_memory;
 mod editing;
+mod live_edit;
+mod live_commit;
 mod source;
 mod screenshot;
 mod web_browse;
