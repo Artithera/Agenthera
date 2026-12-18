@@ -2302,6 +2302,7 @@ fn generate_live(
             let mut answer = String::new();
             let mut metrics = Vec::new();
             let mut utility_calls = 0usize;
+            let mut continuation_mode = false;
             loop {
                 check_cancel(&stop)?;
                 if preview { let _ = events.try_send(Event::LiveProgress { id, progress: live_edit::Progress::Connecting }); }
@@ -2327,6 +2328,7 @@ fn generate_live(
                 let mut last_report = Instant::now();
                 let mut reasoning_bytes = 0usize;
                 let mut output_bytes = 0usize;
+                let mut continuation_text = String::new();
                 let completion = stream::read_with_tools(response.into_reader(), sse, &stop, |reasoning, text| {
                     if text.is_empty() { return; }
                     if reasoning { reasoning_bytes = reasoning_bytes.saturating_add(text.len()); }
@@ -2340,7 +2342,9 @@ fn generate_live(
                     }
                     if !reasoning && !text.is_empty() {
                         first.get_or_insert_with(|| started.elapsed());
-                        if sender.send(text.to_owned()).is_err() {
+                        if continuation_mode {
+                            continuation_text.push_str(text);
+                        } else if sender.send(text.to_owned()).is_err() {
                             stop.store(true, Ordering::Release);
                         }
                     }
@@ -2349,6 +2353,15 @@ fn generate_live(
                     return Err("Live edit generation was incomplete. No changes saved.".into());
                 }
                 metrics.push(stream::InferenceMetrics::from_completion(&completion, started.elapsed(), first));
+                if continuation_mode {
+                    if continuation_text != completion.answer {
+                        return Err("Live edit continuation stream did not match its completed response.".into());
+                    }
+                    let overlap = continuation_overlap(&answer, &continuation_text);
+                    if sender.send(continuation_text[overlap..].to_owned()).is_err() {
+                        return Err("Live edit preview closed.".into());
+                    }
+                }
                 let overlap = continuation_overlap(&answer, &completion.answer);
                 answer.push_str(&completion.answer[overlap..]);
                 if answer.len() > WRITE_LIMIT * 8 {
@@ -2360,6 +2373,7 @@ fn generate_live(
                     }
                     return Ok((answer, metrics));
                 }
+                continuation_mode = true;
                 utility_calls += completion.calls.len();
                 if utility_calls > 8 { return Err("Live edit exceeded the utility call limit.".into()); }
                 if completion.calls.iter().any(|c| !crate::utilities::is_tool(c["function"]["name"].as_str().unwrap_or(""))) {
