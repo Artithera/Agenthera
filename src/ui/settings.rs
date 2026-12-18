@@ -1025,6 +1025,12 @@ impl Agenthera {
                                         .desired_width(f32::INFINITY));
                                 });
                         }
+                        ui.label("System instructions for spawned coding agents");
+                        ui.add(egui::TextEdit::multiline(&mut self.config.coding_system_instructions)
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Additional coding guidelines, preferred patterns, testing expectations, and implementation conventions..."));
+                        muted(ui, "Applied only when a coding specialist is spawned. These instructions supplement the file task; Agenthera's required source / JSON output format and source boundaries take precedence.");
                         muted(ui, "Each profile can use its own endpoint and model ID. Language profiles inherit the default coding endpoint when their endpoint is blank. The model must already be available from that HTTP server; Agenthera selects it by model ID but does not load separate server models. File contents are sent to the configured endpoint, so use trusted providers. Set AGENTHERA_CODING_API_KEY for a separate specialist API key; otherwise Agenthera reuses the main provider key. Specialists run one at a time by default (up to four when increased). A failed specialist connection falls back to the main model before any output is produced.");
                     });
                     group(ui, "Team system prompts", |ui| {

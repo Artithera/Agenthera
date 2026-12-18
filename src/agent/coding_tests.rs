@@ -87,6 +87,34 @@ fn specialist_connection_failure_only_qualifies_for_pre_output_fallback() {
 }
 
 #[test]
+fn coding_system_instructions_are_only_added_to_spawned_specialist_prompts() {
+    let protocol = "STRICT OUTPUT CONTRACT: raw source only.";
+    let configured = "Prefer small, dependency-free Rust changes. Add focused tests.";
+    let specialist = live_edit_system_prompt(protocol, "", Some(configured));
+    assert!(specialist.contains(configured));
+    assert!(specialist.contains(protocol));
+    assert!(specialist.contains("must not override the mandatory output contract"));
+    assert!(specialist.find(configured).unwrap() < specialist.find(protocol).unwrap());
+
+    let main_model = live_edit_system_prompt(protocol, "", None);
+    assert!(!main_model.contains(configured));
+    assert!(main_model.contains(protocol));
+}
+
+#[test]
+fn coding_system_instructions_survive_format_recovery_without_overriding_protocol() {
+    let configured = "Use concise idiomatic Rust and avoid unnecessary abstractions.";
+    let retry = live_edit_system_prompt(
+        "Return only the complete replacement source.",
+        "FORMAT RECOVERY: No Markdown fences or explanations.",
+        Some(configured),
+    );
+    assert!(retry.contains(configured));
+    assert!(retry.contains("FORMAT RECOVERY"));
+    assert!(retry.contains("Return only the complete replacement source."));
+}
+
+#[test]
 fn old_config_files_receive_safe_coding_defaults() {
     let config: Config = serde_json::from_value(json!({
         "endpoint": "http://main.example/v1",
@@ -98,4 +126,5 @@ fn old_config_files_receive_safe_coding_defaults() {
     assert!(config.coding_javascript.model.is_empty());
     assert!(config.coding_python.model.is_empty());
     assert_eq!(config.coding_max_parallel, 1);
+    assert!(config.coding_system_instructions.is_empty());
 }
