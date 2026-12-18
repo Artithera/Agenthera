@@ -1059,20 +1059,6 @@ impl Editor {
                 if !live_detail.as_deref().unwrap_or("").is_empty() {
                     ui.label(RichText::new(live_detail.as_deref().unwrap()).color(RED).size(12.0));
                 }
-                if pending.is_some() && pending == live_id {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("Reject").clicked() {
-                            decision = Some(false);
-                        }
-                        if ui.add_enabled(
-                            status == Status::Ready && !live_invalid,
-                            egui::Button::new("Approve and save"),
-                        ).clicked() {
-                            decision = Some(true);
-                        }
-                    });
-                }
             } else {
                 if !cfg!(windows) {
                     ui.label(RichText::new("Read only").size(12.0).color(MUTED));
@@ -1082,6 +1068,22 @@ impl Editor {
                 }
             }
         });
+        if pending.is_some() && pending == live_id {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Review the live document above before saving.").size(12.0).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Reject").clicked() {
+                        decision = Some(false);
+                    }
+                    if ui.add_enabled(
+                        live_status == Some(Status::Ready) && !live_invalid,
+                        egui::Button::new("Approve and save"),
+                    ).clicked() {
+                        decision = Some(true);
+                    }
+                });
+            });
+        }
         ui.separator();
         if file.job.text != file.text {
             let recent = file
