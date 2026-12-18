@@ -1660,7 +1660,7 @@ fn execute_computer(
         "start" => {
             check_cancel(cancel)?;
             if !config.vision {
-                return Err("Computer Use requires screenshot image delivery. Enable vision in Models → Data sharing and reload a compatible vision model first.".into());
+                return Err("Computer Use requires screenshot image delivery. Enable image delivery in model settings and select a compatible vision model before starting.".into());
             }
             if !crate::computer::active() {
                 request_approval(tx, cancel, None, "Allow Agenthera to control the desktop".into(),

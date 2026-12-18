@@ -1878,7 +1878,7 @@ fn review_activity(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &mut
 
 fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
     let dimensions = if let Some(image) = &tool.computer_image {
-        image.size
+        image.size()
     } else if let Some(artifact) = &tool.screenshot_artifact {
         if !artifact.valid_size() {
             muted(ui, "Screenshot dimensions are invalid.");

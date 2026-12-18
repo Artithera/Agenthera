@@ -5,12 +5,14 @@ use crate::screenshot::Preview;
 use image::{Rgb, RgbImage};
 use serde_json::Value;
 use std::{
-    ffi::{c_char, c_int, c_ulong, c_void, CString},
+    ffi::{c_int, c_void},
     ptr,
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::ffi::{c_char, c_ulong, CString};
 
 #[derive(Clone, Copy)]
 enum Held { Button(u32), Key(u32) }
