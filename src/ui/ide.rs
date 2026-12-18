@@ -411,6 +411,8 @@ struct LiveFile {
     follow: bool,
     jump_to: Option<usize>,
     progress: Progress,
+    added: usize,
+    removed: usize,
 }
 
 impl LiveFile {
@@ -436,6 +438,8 @@ impl LiveFile {
             follow: true,
             jump_to: None,
             progress: Progress::Connecting,
+            added: 0,
+            removed: 0,
         }
     }
 
@@ -743,9 +747,11 @@ impl Editor {
         }
     }
 
-    pub fn live_ready(&mut self, id: u64) {
+    pub fn live_ready(&mut self, id: u64, added: usize, removed: usize) {
         if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
             live.status = Status::Ready;
+            live.added = added;
+            live.removed = removed;
         }
     }
 
@@ -989,17 +995,20 @@ impl Editor {
                 }
             });
         }
-        let (file, live_status, live_detail, live_invalid, live_progress, mut live_follow, live_jump) =
+        let mut decision = None;
+        let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow, live_jump) =
             match &mut self.tabs[index] {
                 Tab::Live(live) => {
+                    let id = live.id;
                     let status = live.status;
                     let detail = live.detail.clone();
                     let invalid = live.invalid;
                     let progress = live.progress;
+                    let counts = (live.added, live.removed);
                     let jump = live.jump_to.take();
-                    (&mut live.file, Some(status), Some(detail), invalid, Some(progress), Some(&mut live.follow), jump)
+                    (&mut live.file, Some(id), Some(status), Some(detail), invalid, Some(progress), Some(counts), Some(&mut live.follow), jump)
                 }
-                Tab::File(file) => (file, None, None, false, None, None, None),
+                Tab::File(file) => (file, None, None, None, false, None, None, None, None),
             };
         let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let mut save = false;
@@ -1029,6 +1038,12 @@ impl Editor {
                     }
                 };
                 ui.colored_label(if live_invalid { RED } else { PURPLE }, label);
+                if let Some((added, removed)) = live_counts {
+                    if status == Status::Ready || status == Status::Approved || status == Status::Committed {
+                        ui.colored_label(GREEN, format!("+{added}"));
+                        ui.colored_label(RED, format!("−{removed}"));
+                    }
+                }
                 if status == Status::Generating {
                     let progress = match live_progress.unwrap_or(Progress::Connecting) {
                         Progress::Connecting => "Connecting to model".to_owned(),
@@ -1043,6 +1058,20 @@ impl Editor {
                 }
                 if !live_detail.as_deref().unwrap_or("").is_empty() {
                     ui.label(RichText::new(live_detail.as_deref().unwrap()).color(RED).size(12.0));
+                }
+                if pending.is_some() && pending == live_id {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Reject").clicked() {
+                            decision = Some(false);
+                        }
+                        if ui.add_enabled(
+                            status == Status::Ready && !live_invalid,
+                            egui::Button::new("Approve and save"),
+                        ).clicked() {
+                            decision = Some(true);
+                        }
+                    });
                 }
             } else {
                 if !cfg!(windows) {
@@ -1136,7 +1165,7 @@ impl Editor {
         if save && !busy && live_status.is_none() && file.dirty() {
             self.save(index);
         }
-        None
+        decision
     }
 }
 
