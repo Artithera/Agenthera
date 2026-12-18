@@ -202,11 +202,9 @@ fn run_case(outcome: Outcome) {
     }
     let result = worker.join().unwrap();
     model.join().unwrap();
-    if matches!(outcome, Outcome::Interrupted) {
-        assert_eq!(specialist_changes, 0);
-    } else {
-        assert!(specialist_changes >= 1);
-    }
+    // Even when the provider stops mid-response, complete incremental edit
+    // fragments may already have been applied and acknowledged by the center editor.
+    assert!(specialist_changes >= 1);
     let disk = fs::read_to_string(&file).unwrap();
     match outcome {
         Outcome::Approve | Outcome::FullApprove => {
