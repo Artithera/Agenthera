@@ -612,6 +612,8 @@ impl Agenthera {
 
     pub(super) fn workspace_editor(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy();
+        let pending = self.approval.as_ref().and_then(|approval| approval.live_edit);
+        let mut decision = None;
         let previous = self.ide.editor.selected_path().map(Path::to_path_buf);
         egui::CentralPanel::default()
             .frame(
@@ -620,8 +622,11 @@ impl Agenthera {
                     .inner_margin(egui::Margin::same(7)),
             )
             .show(ui, |ui| {
-                self.ide.editor.show(ui, &mut self.live_editors, busy);
+                decision = self.ide.editor.show(ui, &mut self.live_editors, busy, pending);
             });
+        if let Some(decision) = decision {
+            if let Some(approval) = self.approval.take() { let _ = approval.reply.send(decision); }
+        }
         if self.ide.editor.selected_path() != previous.as_deref() {
             if let Some(path) = self.ide.editor.selected_path() {
                 self.files.reveal(path);

@@ -24,6 +24,14 @@ pub(crate) enum Status {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Progress {
+    Connecting,
+    Reasoning(usize),
+    Generating(usize),
+    Utility,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Change {
     pub range: Range<usize>,
@@ -356,6 +364,7 @@ pub(crate) struct Buffer {
     original_hash: blake3::Hash,
     index: Vec<usize>,
     edits: BTreeMap<usize, (usize, usize)>,
+    pending: bool,
     bounds: (usize, usize),
     limit: usize,
 }
@@ -385,6 +394,7 @@ impl Buffer {
             original_hash,
             index,
             edits: BTreeMap::new(),
+            pending: false,
             bounds: plan.bounds(),
             limit,
         }
@@ -426,20 +436,23 @@ impl Buffer {
         self.change(end..end, text.to_owned())
     }
 
-    pub fn edit(&mut self, edit: Edit) -> Result<Change, String> {
+    fn edit_range(&self, first: usize, last: usize) -> Result<(usize, usize, usize), String> {
         if self.begin.strategy != Strategy::Incremental {
             return Err("Unexpected incremental edit.".into());
         }
-        if edit.start < self.bounds.0 || edit.end > self.bounds.1 || edit.start > edit.end {
+        if self.pending {
+            return Err("An incremental edit is already in progress.".into());
+        }
+        if first < self.bounds.0 || last > self.bounds.1 || first > last {
             return Err("Edit is outside the supplied original line window.".into());
         }
         let start = *self
             .index
-            .get(edit.start - 1)
+            .get(first - 1)
             .ok_or("Invalid original start line.")?;
         let end = *self
             .index
-            .get(edit.end - 1)
+            .get(last - 1)
             .ok_or("Invalid original end line.")?;
         if self.edits.iter().any(|(&a, &(b, _))| {
             a == start
@@ -449,7 +462,16 @@ impl Buffer {
         }) {
             return Err("Edits overlap in the original snapshot.".into());
         }
-        let text = normalize_eol(&edit.text, &self.begin.original);
+        let mut position = start as i128;
+        for (&a, &(b, inserted)) in self.edits.range(..start) {
+            position += inserted as i128 - (b - a) as i128;
+        }
+        let position = usize::try_from(position).map_err(|_| "Invalid working offset.")?;
+        Ok((start, end, position))
+    }
+
+    fn edit_text(&self, start: usize, end: usize, raw: &str) -> Result<String, String> {
+        let text = normalize_eol(raw, &self.begin.original);
         if end < self.begin.original.len() && !text.is_empty() && !text.ends_with('\n') {
             return Err("Replacement before another line must end with a newline.".into());
         }
@@ -462,19 +484,48 @@ impl Buffer {
         {
             return Err("Appending after an unterminated line requires a leading newline.".into());
         }
-        let mut position = start as i128;
-        for (&a, &(b, inserted)) in self.edits.range(..start) {
-            position += inserted as i128 - (b - a) as i128;
-        }
-        let position = usize::try_from(position).map_err(|_| "Invalid working offset.")?;
+        Ok(text)
+    }
+
+    pub fn edit(&mut self, edit: Edit) -> Result<Change, String> {
+        let (start, end, position) = self.edit_range(edit.start, edit.end)?;
+        let text = self.edit_text(start, end, &edit.text)?;
         let change = self.change(position..position + (end - start), text)?;
         self.edits.insert(start, (end, change.text.len()));
         Ok(change)
     }
 
+    fn begin_preview(&mut self, edit: &Edit) -> Result<(Preview, Change), String> {
+        let (start, end, position) = self.edit_range(edit.start, edit.end)?;
+        let change = self.change(position..position + (end - start), String::new())?;
+        self.pending = true;
+        Ok((Preview {
+            first: edit.start, last: edit.end, start, end, position, length: 0,
+            reading: true, decoder: JsonString::default(), text: String::new(),
+        }, change))
+    }
+
+    fn finish_preview(&mut self, preview: Preview, edit: Edit) -> Result<Option<Change>, String> {
+        let range = preview.position..preview.position + preview.length;
+        if !self.pending || preview.reading || edit.start != preview.first || edit.end != preview.last
+            || self.working.get(range.clone()) != Some(edit.text.as_str())
+        {
+            return Err("Incremental preview did not match the completed edit.".into());
+        }
+        let text = self.edit_text(preview.start, preview.end, &edit.text)?;
+        let length = text.len();
+        let correction = if text != edit.text { Some(self.change(range, text)?) } else { None };
+        self.edits.insert(preview.start, (preview.end, length));
+        self.pending = false;
+        Ok(correction)
+    }
+
     pub fn finish(&mut self) -> Result<(Option<Change>, Arc<Diff>), String> {
         if self.status != Status::Generating {
             return Err("Transaction is not generating.".into());
+        }
+        if self.pending {
+            return Err("Incremental generation ended with an incomplete edit.".into());
         }
         if self.begin.strategy == Strategy::Incremental && self.edits.is_empty() {
             return Err("No complete edits were generated.".into());
@@ -539,17 +590,107 @@ fn normalize_eol(text: &str, original: &str) -> String {
     }
 }
 
-/// Frames JSON objects across arbitrary text chunks. The JSON decoder handles
-/// escaped quotes, Unicode escapes and surrogate pairs after a frame closes.
+#[derive(Clone, Copy, Default)]
+enum StringState {
+    #[default]
+    Text,
+    Escape,
+    Hex(u16, u8, Option<u16>),
+    LowSlash(u16),
+    LowU(u16),
+}
+
+#[derive(Default)]
+struct JsonString(StringState);
+
+impl JsonString {
+    fn push(&mut self, c: char, out: &mut String) -> Result<(), String> {
+        use StringState::*;
+        let invalid = || "Invalid escape in incremental edit.".to_owned();
+        self.0 = match self.0 {
+            Text => match c {
+                '\\' => Escape,
+                c if c < ' ' => return Err(invalid()),
+                c => { out.push(c); Text }
+            },
+            Escape => match c {
+                'u' => Hex(0, 0, None),
+                c => {
+                    out.push(match c {
+                        '"' => '"', '\\' => '\\', '/' => '/', 'b' => '\u{8}',
+                        'f' => '\u{c}', 'n' => '\n', 'r' => '\r', 't' => '\t',
+                        _ => return Err(invalid()),
+                    });
+                    Text
+                }
+            },
+            Hex(value, digits, high) => {
+                let digit = c.to_digit(16).ok_or_else(invalid)? as u16;
+                let value = (value << 4) | digit;
+                if digits < 3 {
+                    Hex(value, digits + 1, high)
+                } else if let Some(high) = high {
+                    if !(0xdc00..=0xdfff).contains(&value) { return Err(invalid()); }
+                    let scalar = 0x10000 + (((high as u32 - 0xd800) << 10) | (value as u32 - 0xdc00));
+                    out.push(char::from_u32(scalar).ok_or_else(invalid)?);
+                    Text
+                } else if (0xd800..=0xdbff).contains(&value) {
+                    LowSlash(value)
+                } else {
+                    out.push(char::from_u32(value as u32).ok_or_else(invalid)?);
+                    Text
+                }
+            }
+            LowSlash(high) if c == '\\' => LowU(high),
+            LowU(high) if c == 'u' => Hex(0, 0, Some(high)),
+            _ => return Err(invalid()),
+        };
+        Ok(())
+    }
+
+    fn complete(&self) -> bool { matches!(self.0, StringState::Text) }
+}
+
+struct Preview {
+    first: usize,
+    last: usize,
+    start: usize,
+    end: usize,
+    position: usize,
+    length: usize,
+    reading: bool,
+    decoder: JsonString,
+    text: String,
+}
+
+/// Frames JSON objects and previews text when the line bounds arrive first.
+/// The complete object is still validated before the edit can be approved.
 #[derive(Default)]
 pub(crate) struct Decoder {
     frame: String,
     depth: usize,
     quoted: bool,
     escaped: bool,
+    preview: Option<Preview>,
 }
 
 impl Decoder {
+    fn flush_preview(
+        &mut self, buffer: &mut Buffer, publish: &mut impl FnMut(Change) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(preview) = &mut self.preview {
+            if !preview.text.is_empty() {
+                let text = std::mem::take(&mut preview.text);
+                let position = preview.position + preview.length;
+                let length = text.len();
+                let change = buffer.change(position..position, text)?;
+                preview.length += length;
+                publish(change)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn push(
         &mut self,
         chunk: &str,
@@ -569,6 +710,18 @@ impl Decoder {
             if self.frame.len() > 4 * 1024 * 1024 {
                 return Err("Incremental edit exceeds the size limit.".into());
             }
+            if let Some(preview) = &mut self.preview {
+                if preview.reading {
+                    if c == '"' && !self.escaped {
+                        if !preview.decoder.complete() {
+                            return Err("Incomplete escape in incremental edit.".into());
+                        }
+                        preview.reading = false;
+                    } else {
+                        preview.decoder.push(c, &mut preview.text)?;
+                    }
+                }
+            }
             if self.quoted {
                 if self.escaped {
                     self.escaped = false;
@@ -579,21 +732,41 @@ impl Decoder {
                 }
             } else {
                 match c {
-                    '"' => self.quoted = true,
+                    '"' => {
+                        self.quoted = true;
+                        let prefix = &self.frame[..self.frame.len() - 1];
+                        let text_field = prefix.trim_end().strip_suffix(':')
+                            .is_some_and(|p| p.trim_end().ends_with("\"text\""));
+                        if text_field && self.preview.is_none() {
+                            // A valid empty value proves that start and end have
+                            // already arrived. Other field orders use the full frame.
+                            if let Ok(edit) = serde_json::from_str::<Edit>(&format!("{}\"}}", self.frame)) {
+                                let (preview, change) = buffer.begin_preview(&edit)?;
+                                self.preview = Some(preview);
+                                publish(change)?;
+                            }
+                        }
+                    }
                     '{' => self.depth += 1,
                     '}' => {
                         self.depth -= 1;
                         if self.depth == 0 {
                             let edit: Edit = serde_json::from_str(&self.frame)
                                 .map_err(|e| format!("Invalid incremental edit: {e}"))?;
+                            self.flush_preview(buffer, &mut publish)?;
                             self.frame.clear();
-                            publish(buffer.edit(edit)?)?;
+                            if let Some(preview) = self.preview.take() {
+                                if let Some(change) = buffer.finish_preview(preview, edit)? { publish(change)?; }
+                            } else {
+                                publish(buffer.edit(edit)?)?;
+                            }
                         }
                     }
                     _ => {}
                 }
             }
         }
+        self.flush_preview(buffer, &mut publish)?;
         Ok(())
     }
 
@@ -695,7 +868,8 @@ mod tests {
                 })
                 .unwrap();
             decoder.finish().unwrap();
-            assert_eq!(revisions, [1, 2]);
+            assert_eq!(revisions, (1..=b.revision).collect::<Vec<_>>());
+            assert!(b.revision >= 4);
             assert_eq!(b.working, "雪 🚀 \"quoted\" \\ path\né\n");
         }
         let mut b = buffer("a\nb\n", "incremental");
@@ -716,7 +890,7 @@ mod tests {
             .push(r#"{"start":1,"end":2,"text":"x"#, &mut b, |_| Ok(()))
             .unwrap();
         assert!(decoder.finish().is_err());
-        assert_eq!(b.working, "a\n");
+        assert!(b.finish().is_err());
         for input in [
             r#"{"start":1,"end":2,"text":"x\n","extra":1}"#,
             r#"{"start":1,"end":2,"text":"\ud800"}"#,
@@ -725,8 +899,46 @@ mod tests {
         ] {
             let mut b = buffer("a\n", "incremental");
             assert!(Decoder::default().push(input, &mut b, |_| Ok(())).is_err());
-            assert_eq!(b.working, "a\n");
+            assert!(b.finish().is_err());
         }
+    }
+
+    #[test]
+    fn previews_partial_text_and_validates_before_finishing() {
+        let mut b = buffer("one\r\ntwo\r\nthree\r\n", "incremental");
+        let mut decoder = Decoder::default();
+        let mut visible = b.begin.original.to_string();
+        let mut apply = |change: Change| {
+            visible.replace_range(change.range, &change.text);
+            Ok(())
+        };
+        decoder.push(r#"{"end":3,"start":2,"text":"new\n\ud83d"#, &mut b, &mut apply).unwrap();
+        assert_eq!(visible, "one\r\nnew\nthree\r\n");
+        assert!(b.finish().is_err());
+        decoder.push(r#"\ude80\n"}"#, &mut b, |change| {
+            visible.replace_range(change.range, &change.text);
+            Ok(())
+        }).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(visible, "one\r\nnew\r\n🚀\r\nthree\r\n");
+        assert_eq!(visible, b.working);
+        b.finish().unwrap();
+    }
+
+    #[test]
+    fn accepts_text_before_bounds_and_rejects_invalid_preview() {
+        let mut b = buffer("a\nb\n", "incremental");
+        let mut decoder = Decoder::default();
+        decoder.push(r#"{"text":"B\n","start":2,"end":3}"#, &mut b, |_| Ok(())).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(b.working, "a\nB\n");
+        b.finish().unwrap();
+
+        let mut b = buffer("a\nb\n", "incremental");
+        let mut decoder = Decoder::default();
+        assert!(decoder.push(r#"{"start":1,"end":2,"text":"A\n","extra":1}"#, &mut b, |_| Ok(())).is_err());
+        assert!(b.finish().is_err());
+        assert!(b.approve().is_err());
     }
 
     #[test]

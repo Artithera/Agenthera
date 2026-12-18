@@ -714,10 +714,23 @@ impl Editor {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, live: &mut live_editor::Editors, busy: bool) {
+    pub fn show(&mut self, ui: &mut egui::Ui, live: &mut live_editor::Editors, busy: bool, pending: Option<u64>) -> Option<bool> {
         for index in (0..self.tabs.len()).rev() {
             if matches!(self.tabs[index], Tab::Live { id, .. } if !live.contains(id)) {
                 self.close(index);
+            }
+        }
+        if let Some(id) = pending {
+            let selected = self.selected.and_then(|i| self.tabs.get(i))
+                .is_some_and(|tab| matches!(tab, Tab::Live { id: current, .. } if *current == id));
+            if !selected {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Live edit awaiting review").color(PURPLE));
+                    if ui.button("Review").clicked() {
+                        if let Some(path) = live.path(id).map(Path::to_owned) { self.open_live(id, path); }
+                    }
+                });
+                if !live.contains(id) && ui.button("Reject unavailable edit").clicked() { return Some(false); }
             }
         }
         let mut close = None;
@@ -781,7 +794,7 @@ impl Editor {
                                             {
                                                 self.selected = Some(i);
                                             }
-                                            if icon_button(
+                                            if !matches!(tab, Tab::Live { id, .. } if Some(*id) == pending) && icon_button(
                                                 ui,
                                                 Glyph::Close,
                                                 12.0,
@@ -866,7 +879,7 @@ impl Editor {
             if !self.notice.is_empty() {
                 ui.colored_label(RED, &self.notice);
             }
-            return;
+            return None;
         };
         if !self.notice.is_empty() {
             ui.horizontal(|ui| {
@@ -878,7 +891,7 @@ impl Editor {
         }
         match &mut self.tabs[index] {
             Tab::Live { id, .. } => {
-                live.show_inline(ui, *id);
+                return live.show_inline(ui, *id, pending == Some(*id));
             }
             Tab::File(file) => {
                 let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
@@ -974,6 +987,7 @@ impl Editor {
                 }
             }
         }
+        None
     }
 }
 

@@ -207,6 +207,84 @@ fn live_edit_lifecycle_commits_only_after_approval_and_revision_check() {
 }
 
 #[test]
+fn live_edit_streams_partial_source_and_progress_before_completion() {
+    let dir = std::env::temp_dir().join(format!("agenthera-live-stream-{}", crate::history::new_id()));
+    fs::create_dir(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let file = root.join("example.rs");
+    fs::write(&file, "old\nkeep\n").unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = Config {
+        workspace: root.display().to_string(),
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        context_capacity: 8192,
+        ..Config::default()
+    };
+    let (resume, wait) = mpsc::channel();
+    let model = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" { break; }
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = n.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        drop(reader);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+        let mut delta = |value: Value| {
+            let event = json!({"choices":[{"index":0,"delta":value}]});
+            socket.write_all(format!("data: {event}\n\n").as_bytes()).unwrap();
+        };
+        delta(json!({"reasoning_content":"Planning"}));
+        delta(json!({"content":r#"{"start":1,"end":2,"text":"new\n"#}));
+        let _ = wait.recv_timeout(Duration::from_secs(8));
+        delta(json!({"content":"\"}"}));
+        let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        socket.write_all(format!("data: {finish}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
+    });
+    let (tx, rx) = mpsc::sync_channel(128);
+    let worker = thread::spawn(move || live_edit_file(
+        &root, &json!({"path":"example.rs","instruction":"Replace old","strategy":"incremental"}),
+        &config, "Replace old", LiveEditControl {
+            tx: &tx, cancel: &AtomicBool::new(false), id: 44, approval_gate: &Mutex::new(()),
+        },
+    ));
+    let mut visible = "old\nkeep\n".to_owned();
+    let (mut reasoning, mut generating) = (false, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while visible != "new\nkeep\n" && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Event::LiveProgress { progress: live_edit::Progress::Reasoning(_), .. }) => reasoning = true,
+            Ok(Event::LiveProgress { progress: live_edit::Progress::Generating(_), .. }) => generating = true,
+            Ok(Event::LiveChange { change, .. }) => visible.replace_range(change.range, &change.text),
+            Ok(Event::LiveEnded { .. }) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            _ => {}
+        }
+    }
+    let _ = resume.send(());
+    assert!(reasoning && generating);
+    assert_eq!(visible, "new\nkeep\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old\nkeep\n");
+    let mut rejected = false;
+    for event in rx {
+        match event {
+            Event::Approval { reply, .. } => { let _ = reply.send(false); }
+            Event::LiveEnded { status, .. } => { rejected = status == live_edit::Status::Rejected; break; }
+            _ => {}
+        }
+    }
+    assert!(rejected && worker.join().unwrap().is_err());
+    model.join().unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "old\nkeep\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn live_edit_cancels_while_waiting_for_model_headers() {
     let dir = std::env::temp_dir().join(format!(
         "agenthera-live-cancel-{}",

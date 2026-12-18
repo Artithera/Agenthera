@@ -5,9 +5,9 @@ use super::{
     source_syntax, syntax_set, syntax_themes, Color32, FontId, RichText, Vec2, GREEN, MUTED, RED,
     TEXT, PURPLE,
 };
-use crate::live_edit::{Begin, Change, Diff, LineKind, Status, Strategy};
+use crate::live_edit::{Begin, Change, Diff, LineKind, Progress, Status, Strategy};
 use eframe::egui;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Instant};
 use syntect::{easy::HighlightLines, highlighting::HighlightState, parsing::ParseState};
 
 const CHECKPOINT: usize = 32;
@@ -216,6 +216,7 @@ enum Tab {
 
 struct View {
     path: String,
+    file_path: PathBuf,
     original_revision: String,
     original: Document,
     modified: Document,
@@ -227,6 +228,8 @@ struct View {
     invalid: bool,
     follow: bool,
     jump_to: Option<usize>,
+    progress: Progress,
+    started: Instant,
 }
 
 impl View {
@@ -243,6 +246,7 @@ impl View {
         );
         Self {
             path,
+            file_path: begin.path,
             original_revision: begin.original_revision,
             original,
             modified,
@@ -254,6 +258,8 @@ impl View {
             invalid: false,
             follow: true,
             jump_to: None,
+            progress: Progress::Connecting,
+            started: Instant::now(),
         }
     }
 
@@ -301,7 +307,20 @@ impl Editors {
         }
         self.views.insert(id, View::new(begin));
         self.selected = Some(id);
+        self.open = false;
     }
+
+    pub fn progress(&mut self, id: u64, progress: Progress) {
+        if let Some(view) = self.views.get_mut(&id) {
+            if view.status == Status::Generating { view.progress = progress; }
+        }
+    }
+
+    pub fn path(&self, id: u64) -> Option<&Path> {
+        self.views.get(&id).map(|view| view.file_path.as_path())
+    }
+
+    pub fn close_window(&mut self) { self.open = false; }
 
     pub fn change(&mut self, id: u64, change: Change) {
         if let Some(view) = self.views.get_mut(&id) {
@@ -343,10 +362,10 @@ impl Editors {
         self.open = true;
     }
 
-    pub fn show_inline(&mut self, ui: &mut egui::Ui, id: u64) {
+    pub fn show_inline(&mut self, ui: &mut egui::Ui, id: u64, pending: bool) -> Option<bool> {
         let Some(view) = self.views.get_mut(&id) else {
             ui.weak("This live edit is no longer available.");
-            return;
+            return if pending && ui.button("Reject").clicked() { Some(false) } else { None };
         };
         ui.horizontal_wrapped(|ui| {
             let status = match view.status {
@@ -369,6 +388,30 @@ impl Editors {
                 ui.colored_label(RED, format!("−{}", diff.removed));
             }
         });
+        if view.status == Status::Generating {
+            let stage = match view.progress {
+                Progress::Connecting => "Waiting for model".to_owned(),
+                Progress::Reasoning(bytes) => format!("Model reasoning · {bytes} bytes"),
+                Progress::Generating(bytes) => format!("Generating edit · {bytes} bytes"),
+                Progress::Utility => "Running utility".to_owned(),
+            };
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(format!("{stage} · {}s", view.started.elapsed().as_secs())).color(MUTED));
+            });
+        }
+        let mut decision = None;
+        if pending {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(view.status == Status::Ready && !view.invalid, egui::Button::new("Approve and save")).clicked() {
+                    view.status = Status::Approved;
+                    decision = Some(true);
+                }
+                if ui.button("Reject").clicked() { decision = Some(false); }
+            });
+        } else if view.invalid || !view.detail.is_empty() {
+            ui.label(RichText::new(&view.detail).color(if view.invalid || view.status == Status::Failed { RED } else { MUTED }));
+        }
         ui.separator();
         let height = 23.0;
         let count = match view.tab {
@@ -394,27 +437,20 @@ impl Editors {
             }
             if work == 0 { ui.ctx().request_repaint(); }
         });
+        decision
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, pending: Option<u64>) -> Option<bool> {
-        if let Some(id) = pending {
-            self.selected = Some(id);
-        }
-        if !self.open && pending.is_none() {
-            return None;
-        }
-        let mut decision = None;
+    pub fn show(&mut self, ctx: &egui::Context) {
+        if !self.open { return; }
         let mut open = self.open;
-        let mut window = egui::Window::new("Live Edit Buffer")
+        let window = egui::Window::new("Live Edit Buffer")
             .id(egui::Id::unique("live_edit_buffer"))
             .default_size(Vec2::new(940.0, 580.0))
             .min_size(Vec2::new(380.0, 250.0))
-            .resizable(true);
-        if pending.is_none() {
-            window = window.open(&mut open);
-        }
+            .resizable(true)
+            .open(&mut open);
         window.show(ctx, |ui| {
-            if self.views.len() > 1 && pending.is_none() {
+            if self.views.len() > 1 {
                 egui::ComboBox::from_id_salt("live_edit_transactions")
                     .selected_text(
                         self.selected
@@ -429,9 +465,6 @@ impl Editors {
             }
             let Some(view) = self.selected.and_then(|id| self.views.get_mut(&id)) else {
                 ui.label("Live edit is unavailable.");
-                if pending.is_some() && ui.button("Reject").clicked() {
-                    decision = Some(false);
-                }
                 return;
             };
             ui.label(RichText::new(&view.path).strong());
@@ -488,7 +521,7 @@ impl Editors {
                 }
             });
             ui.separator();
-            let footer = if pending.is_some() || !view.detail.is_empty() {
+            let footer = if !view.detail.is_empty() {
                 58.0
             } else {
                 8.0
@@ -539,24 +572,7 @@ impl Editors {
                     ui.ctx().request_repaint();
                 }
             });
-            if pending.is_some() {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            view.status == Status::Ready && !view.invalid,
-                            egui::Button::new("Approve and save"),
-                        )
-                        .clicked()
-                    {
-                        view.status = Status::Approved;
-                        decision = Some(true);
-                    }
-                    if ui.button("Reject").clicked() {
-                        decision = Some(false);
-                    }
-                });
-            } else if view.invalid || !view.detail.is_empty() {
+            if view.invalid || !view.detail.is_empty() {
                 ui.label(RichText::new(&view.detail).color(
                     if view.invalid || view.status == Status::Failed {
                         RED
@@ -566,8 +582,7 @@ impl Editors {
                 ));
             }
         });
-        self.open = if pending.is_some() { false } else { open };
-        decision
+        self.open = open;
     }
 }
 
@@ -735,15 +750,52 @@ mod tests {
         let diff = Arc::new(Diff::between("let x = 1;\n", "let x = 2;\n"));
         editors.ready(7, diff);
         let context = egui::Context::default();
+        editors.open();
         let mut output = context.run_pass(egui::RawInput::default(), |ctx| {
-            assert_eq!(editors.show(ctx, Some(7)), None);
+            editors.show(ctx);
         });
         assert!(!output.shapes.is_empty());
         output.textures_delta.clear();
         assert!(!editors.views[&7].original.highlights.jobs.is_empty());
         assert!(!editors.views[&7].modified.highlights.jobs.is_empty());
-        let mut output = context.run_ui(egui::RawInput::default(), |ui| editors.show_inline(ui, 7));
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| assert_eq!(editors.show_inline(ui, 7, true), None));
         assert!(!output.shapes.is_empty());
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn inline_editor_shows_progress_and_accepts_review() {
+        let mut editors = Editors::default();
+        editors.begin(Begin {
+            id: 9, path: PathBuf::from("example.rs"), original: Arc::from("old\n"),
+            original_revision: "abc".into(), strategy: Strategy::Incremental,
+        });
+        let ctx = egui::Context::default();
+        let render = |editors: &mut Editors, pending, events| {
+            let mut decision = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                events, ..Default::default()
+            }, |ui| { decision = editors.show_inline(ui, 9, pending); });
+            let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            output.textures_delta.clear();
+            (decision, labels)
+        };
+        editors.progress(9, Progress::Reasoning(42));
+        let (_, labels) = render(&mut editors, false, vec![]);
+        assert!(labels.iter().any(|(text, _)| text.contains("Model reasoning · 42 bytes")));
+        editors.progress(9, Progress::Generating(123));
+        let (_, labels) = render(&mut editors, false, vec![]);
+        assert!(labels.iter().any(|(text, _)| text.contains("Generating edit · 123 bytes")));
+        editors.ready(9, Arc::new(Diff::between("old\n", "new\n")));
+        let (_, labels) = render(&mut editors, true, vec![]);
+        let approve = labels.iter().find(|(text, _)| text == "Approve and save").unwrap().1;
+        let _ = render(&mut editors, true, crate::ui::ui_test_support::pointer_button(approve, true));
+        let (decision, _) = render(&mut editors, true, crate::ui::ui_test_support::pointer_button(approve, false));
+        assert_eq!(decision, Some(true));
+        assert_eq!(editors.views[&9].status, Status::Approved);
     }
 }

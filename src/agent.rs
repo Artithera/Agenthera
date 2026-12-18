@@ -125,6 +125,7 @@ pub enum Event {
     ToolOutput { id: u64, text: String, at: Instant },
     ToolFinished { id: u64, detail: String, success: bool },
     LiveBegin(live_edit::Begin),
+    LiveProgress { id: u64, progress: live_edit::Progress },
     LiveChange { id: u64, change: live_edit::Change },
     LiveReady { id: u64, diff: Arc<live_edit::Diff> },
     LiveEnded { id: u64, status: live_edit::Status, detail: String },
@@ -2072,12 +2073,13 @@ fn generate_live(
     cancel: &AtomicBool,
     preview: bool,
 ) -> Result<(), String> {
+    let id = buffer.begin.id;
     let source = plan.source(&buffer.begin.original);
     let (first, end) = plan.bounds();
     let protocol = match plan.strategy {
         live_edit::Strategy::Full => "Return only the complete replacement source, exactly as file contents. Do not include Markdown fences or explanations.".to_owned(),
         live_edit::Strategy::Incremental => format!(
-            "Return only JSON objects, one per line, with start, end and text fields. Each object replaces original lines in the half open range [start,end). \
+            "Return only JSON objects, one per line, with start, end and text fields in that order. Each object replaces original lines in the half open range [start,end). \
              Line numbers are one based and refer to the same original snapshot. Insert with start equal to end. Delete with empty text. \
              Allowed boundaries are {first} through {end}. Use nonoverlapping ranges. Text before another line must end with a newline, escaped as \n in JSON. \
              Do not include Markdown fences or commentary."),
@@ -2111,6 +2113,7 @@ fn generate_live(
             let mut utility_calls = 0usize;
             loop {
                 check_cancel(&stop)?;
+                if preview { let _ = events.try_send(Event::LiveProgress { id, progress: live_edit::Progress::Connecting }); }
                 let extra = messages.iter().skip(2).map(|m| m.to_string().len()).sum::<usize>().div_ceil(3);
                 let available = remaining.saturating_sub(extra);
                 if available < 128 {
@@ -2129,7 +2132,21 @@ fn generate_live(
                 let sse = response.header("Content-Type")
                     .is_none_or(|s| s.contains("text/event-stream"));
                 let mut first = None;
+                let mut last_phase = None;
+                let mut last_report = Instant::now();
+                let mut reasoning_bytes = 0usize;
+                let mut output_bytes = 0usize;
                 let completion = stream::read_with_tools(response.into_reader(), sse, &stop, |reasoning, text| {
+                    if text.is_empty() { return; }
+                    if reasoning { reasoning_bytes = reasoning_bytes.saturating_add(text.len()); }
+                    else { output_bytes = output_bytes.saturating_add(text.len()); }
+                    if preview && (last_phase != Some(reasoning) || last_report.elapsed() >= Duration::from_millis(250)) {
+                        let progress = if reasoning { live_edit::Progress::Reasoning(reasoning_bytes) }
+                            else { live_edit::Progress::Generating(output_bytes) };
+                        let _ = events.try_send(Event::LiveProgress { id, progress });
+                        last_phase = Some(reasoning);
+                        last_report = Instant::now();
+                    }
                     if !reasoning && !text.is_empty() {
                         first.get_or_insert_with(|| started.elapsed());
                         if sender.send(text.to_owned()).is_err() {
@@ -2161,6 +2178,7 @@ fn generate_live(
                 for call in completion.calls {
                     check_cancel(&stop)?;
                     let name = call["function"]["name"].as_str().ok_or("Missing utility name.")?;
+                    if preview { let _ = events.try_send(Event::LiveProgress { id, progress: live_edit::Progress::Utility }); }
                     let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().ok_or("Missing utility arguments.")?)
                         .map_err(|e| format!("Invalid utility arguments: {e}"))?;
                     let id = NEXT_TOOL.fetch_add(1, Ordering::Relaxed);
@@ -2175,7 +2193,6 @@ fn generate_live(
             }
         })
         .map_err(|e| format!("Cannot start live edit generation: {e}"))?;
-    let id = buffer.begin.id;
     let strategy = plan.strategy;
     let mut decoder = live_edit::Decoder::default();
     let mut publish = |change: live_edit::Change| {
@@ -2184,24 +2201,32 @@ fn generate_live(
         tx.send(event)
             .map_err(|_| "UI closed.".to_owned())
     };
+    let mut pending = String::new();
+    let mut last_flush = Instant::now();
     loop {
         if let Err(error) = check_cancel(cancel) {
             signal.store(true, Ordering::Release);
             return Err(error);
         }
-        let text = match chunks.recv_timeout(Duration::from_millis(40)) {
-            Ok(text) => text,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let disconnected = match chunks.recv_timeout(Duration::from_millis(40)) {
+            Ok(text) => { pending.push_str(&text); false }
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => true,
         };
-        let update = match strategy {
-            live_edit::Strategy::Full => buffer.append(&text).and_then(&mut publish),
-            live_edit::Strategy::Incremental => decoder.push(&text, buffer, &mut publish),
-        };
-        if let Err(error) = update {
-            signal.store(true, Ordering::Release);
-            return Err(error);
+        // Batch small token deltas to avoid shifting a large document per token.
+        if !pending.is_empty() && (disconnected || pending.len() >= 2048 || last_flush.elapsed() >= Duration::from_millis(80)) {
+            let update = match strategy {
+                live_edit::Strategy::Full => buffer.append(&pending).and_then(&mut publish),
+                live_edit::Strategy::Incremental => decoder.push(&pending, buffer, &mut publish),
+            };
+            if let Err(error) = update {
+                signal.store(true, Ordering::Release);
+                return Err(error);
+            }
+            pending.clear();
+            last_flush = Instant::now();
         }
+        if disconnected { break; }
     }
     let (answer, metrics) = worker
         .join()

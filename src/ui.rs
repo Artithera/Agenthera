@@ -1085,10 +1085,12 @@ impl Agenthera {
                     }
                 }
                 Event::LiveBegin(begin) => {
+                    self.ide.section = ide::Section::Workspace;
                     self.files.reveal(&begin.path);
                     self.ide.editor.open_live(begin.id, begin.path.clone());
                     self.live_editors.begin(begin);
                 }
+                Event::LiveProgress { id, progress } => self.live_editors.progress(id, progress),
                 Event::LiveChange { id, change } => self.live_editors.change(id, change),
                 Event::LiveReady { id, diff } => self.live_editors.ready(id, diff),
                 Event::LiveEnded { id, status, detail } => {
@@ -1101,6 +1103,13 @@ impl Agenthera {
                     if self.cancel.load(Ordering::Relaxed) { let _ = request.reply.send(false); }
                     else if request.remembered(&self.config) { let _ = request.reply.send(true); }
                     else {
+                        if let Some(id) = live_edit {
+                            self.ide.section = ide::Section::Workspace;
+                            self.live_editors.close_window();
+                            if let Some(path) = self.live_editors.path(id).map(Path::to_owned) {
+                                self.ide.editor.open_live(id, path);
+                            }
+                        }
                         self.status = "Awaiting approval".into();
                         self.approval = Some(request);
                     }
@@ -2809,10 +2818,9 @@ impl eframe::App for Agenthera {
         if self.settings && self.approval.is_none() { self.settings(&ctx, frame); }
         self.conversation_dialogs(&ctx);
         self.semantic.editor(&ctx);
-        let pending = self.approval.as_ref().and_then(|a| a.live_edit);
-        if let Some(decision) = self.live_editors.show(&ctx, pending) {
-            if let Some(approval) = self.approval.take() { let _ = approval.reply.send(decision); }
-        }
+        if self.approval.as_ref().is_some_and(|a| a.live_edit.is_some()) {
+            self.live_editors.close_window();
+        } else { self.live_editors.show(&ctx); }
         // Keep the active permission request above other application windows.
         self.approval(&ctx);
         self.workspace_window_controls(ui);
