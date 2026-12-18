@@ -2,7 +2,13 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7.
 
 //! In memory editing. All ranges refer to the immutable disk snapshot.
-use std::{collections::BTreeMap, ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    hash::{Hash, Hasher},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 
@@ -147,25 +153,11 @@ impl Plan {
             return Err("Increase model context capacity for live editing.".into());
         }
         let whole = original.len() <= budget && start.is_none() && end.is_none();
-        let localized = instruction
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| {
-                matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "function"
-                        | "method"
-                        | "symbol"
-                        | "variable"
-                        | "block"
-                        | "line"
-                        | "lines"
-                        | "rename"
-                        | "import"
-                        | "handler"
-                )
-            });
+        // Prefer one complete, self contained replacement for small files.
+        // Line range edits are reserved for sources too large to send whole.
         let strategy = match requested {
-            "auto" => if whole && original.len() <= 2400 && !localized { Strategy::Full } else { Strategy::Incremental },
+            "auto" if whole && original.len() <= 2400 => Strategy::Full,
+            "auto" => Strategy::Incremental,
             "full" if whole => Strategy::Full,
             "full" => return Err("Full editing requires the complete file to fit the context. Use incremental editing.".into()),
             "incremental" => Strategy::Incremental,
@@ -397,6 +389,37 @@ impl Buffer {
         Ok((start, end, position))
     }
 
+    fn reject_unchanged_context(&self, start: usize, end: usize, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let start_line = self.index.binary_search(&start)
+            .map_err(|_| "Edit start is not an original line boundary.")?;
+        let end_line = self.index.binary_search(&end)
+            .map_err(|_| "Edit end is not an original line boundary.")?;
+        let original: Vec<_> = self.begin.original.split_inclusive('\n').collect();
+        let inserted: Vec<_> = text.split_inclusive('\n').collect();
+
+        let prefix_limit = start_line.min(inserted.len()).min(8);
+        for count in 2..=prefix_limit {
+            if original[start_line - count..start_line] == inserted[..count] {
+                return Err(
+                    "Replacement repeats unchanged lines before its selected range. Use the exact start line and omit surrounding context.".into(),
+                );
+            }
+        }
+
+        let suffix_limit = original.len().saturating_sub(end_line).min(inserted.len()).min(8);
+        for count in 2..=suffix_limit {
+            if original[end_line..end_line + count] == inserted[inserted.len() - count..] {
+                return Err(
+                    "Replacement repeats unchanged lines after its selected range. The end line is an exclusive boundary; omit surrounding context.".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn edit_text(&self, start: usize, end: usize, raw: &str) -> Result<String, String> {
         let text = normalize_eol(raw, &self.begin.original);
         if end < self.begin.original.len() && !text.is_empty() && !text.ends_with('\n') {
@@ -411,6 +434,7 @@ impl Buffer {
         {
             return Err("Appending after an unterminated line requires a leading newline.".into());
         }
+        self.reject_unchanged_context(start, end, &text)?;
         Ok(text)
     }
 
@@ -484,6 +508,7 @@ impl Buffer {
         if self.working == self.begin.original.as_ref() {
             return Err("No changes needed.".into());
         }
+        validate_candidate(&self.begin.path, &self.begin.original, &self.working)?;
         let diff = Arc::new(Diff::between(&self.begin.original, &self.working));
         self.diff = Some(diff.clone());
         self.status = Status::Ready;
@@ -501,6 +526,78 @@ impl Buffer {
         self.status = Status::Approved;
         Ok(())
     }
+}
+
+fn code_source(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+        "rs" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "py" | "go" | "java"
+            | "kt" | "kts" | "cs" | "c" | "h" | "cc" | "cpp" | "hpp" | "swift"
+            | "php" | "rb" | "scala" | "ex" | "exs" | "vue" | "svelte"
+    )
+}
+
+fn has_new_duplicate_declaration_block(original: &str, working: &str) -> bool {
+    fn declaration(line: &str) -> bool {
+        let line = line.trim_start();
+        [
+            "fn ", "pub fn ", "pub(crate) fn ", "pub(super) fn ", "async fn ",
+            "pub async fn ", "function ", "export function ", "class ", "export class ",
+            "def ", "async def ", "struct ", "pub struct ", "enum ", "pub enum ",
+            "interface ", "type ", "const ", "static ", "func ", "sub ", "procedure ",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+    }
+
+    fn counts(text: &str) -> HashMap<(usize, u64), usize> {
+        let lines: Vec<_> = text.lines().collect();
+        let mut result = HashMap::new();
+        if lines.len() > 50_000 {
+            return result;
+        }
+        for width in 2..=8.min(lines.len()) {
+            for window in lines.windows(width) {
+                if !window.iter().any(|line| declaration(line)) {
+                    continue;
+                }
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                window.hash(&mut hasher);
+                *result.entry((width, hasher.finish())).or_default() += 1;
+            }
+        }
+        result
+    }
+
+    let before = counts(original);
+    counts(working).into_iter().any(|(block, count)| {
+        count > before.get(&block).copied().unwrap_or(0)
+    })
+}
+
+fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), String> {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    match extension.as_str() {
+        "rs" => {
+            syn::parse_file(working)
+                .map_err(|error| format!("Generated Rust source has a syntax error: {error}. No changes saved."))?;
+        }
+        "json" => {
+            serde_json::from_str::<serde_json::Value>(working)
+                .map_err(|error| format!("Generated JSON is invalid: {error}. No changes saved."))?;
+        }
+        "toml" => {
+            toml::from_str::<toml::Value>(working)
+                .map_err(|error| format!("Generated TOML is invalid: {error}. No changes saved."))?;
+        }
+        _ => {}
+    }
+    if code_source(path) && has_new_duplicate_declaration_block(original, working) {
+        return Err(
+            "Generated source repeats a declaration block that was not duplicated in the original file. No changes saved. Retry with a narrower range and do not reproduce unchanged code.".into(),
+        );
+    }
+    Ok(())
 }
 
 fn normalize_eol(text: &str, original: &str) -> String {
@@ -714,7 +811,7 @@ mod tests {
         let plan = Plan::new(source, strategy, 8192, "change source", None, None).unwrap();
         Buffer::new(
             1,
-            PathBuf::from("example.rs"),
+            PathBuf::from("example.txt"),
             source.to_owned(),
             &plan,
             4096,
@@ -804,6 +901,24 @@ mod tests {
                 .unwrap();
         }
         decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn incremental_edits_reject_unchanged_context_outside_the_range() {
+        let source = "fn outer() {\n    let value = 1;\n}\nfn next() {}\n";
+        let mut suffix = buffer(source, "incremental");
+        let error = suffix
+            .edit(edit(2, 3, "    let value = 2;\n}\nfn next() {}\n"))
+            .unwrap_err();
+        assert!(error.contains("unchanged lines after"));
+        assert_eq!(suffix.working, source);
+
+        let mut prefix = buffer(source, "incremental");
+        let error = prefix
+            .edit(edit(3, 4, "fn outer() {\n    let value = 1;\nclosed\n"))
+            .unwrap_err();
+        assert!(error.contains("unchanged lines before"));
+        assert_eq!(prefix.working, source);
     }
 
     #[test]
@@ -900,7 +1015,7 @@ mod tests {
     }
 
     #[test]
-    fn localized_requests_prefer_incremental_editing() {
+    fn small_localized_requests_use_a_validated_full_replacement() {
         let plan = Plan::new(
             "fn run() {}\n",
             "auto",
@@ -910,7 +1025,21 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(plan.strategy, Strategy::Incremental);
+        assert_eq!(plan.strategy, Strategy::Full);
+    }
+
+    #[test]
+    fn rejects_invalid_rust_and_newly_duplicated_declarations() {
+        let mut invalid = buffer("fn main() {}\n", "full");
+        invalid.begin.path = PathBuf::from("example.rs");
+        invalid.append("fn broken( {\n").unwrap();
+        assert!(invalid.finish().unwrap_err().contains("Rust source has a syntax error"));
+
+        let source = "fn run() {\n    let value = 1;\n}\n";
+        let mut duplicated = buffer(source, "full");
+        duplicated.begin.path = PathBuf::from("example.rs");
+        duplicated.append(&format!("{source}{source}")).unwrap();
+        assert!(duplicated.finish().unwrap_err().contains("repeats a declaration block"));
     }
 
     #[test]
