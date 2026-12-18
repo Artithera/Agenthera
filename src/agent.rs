@@ -1746,6 +1746,7 @@ fn execute_job(
     JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":result}), success, image }
 }
 
+#[cfg(test)]
 fn execute_batch(
     root: &Path, jobs: &[ToolJob], config: &Config, objective: &str,
     tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool,
