@@ -46,6 +46,7 @@ fn coding_profiles_route_by_language_and_fall_back_to_default() {
 fn language_profile_overrides_its_endpoint_and_unconfigured_languages_use_main_model() {
     let mut config = Config::default();
     config.endpoint = "http://main.example/v1".into();
+    config.model = "main-model".into();
     config.coding_rust = CodingModelProfile {
         endpoint: "http://rust.example/v1".into(),
         model: "rust-model".into(),
