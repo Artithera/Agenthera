@@ -152,6 +152,7 @@ fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, 
                 respond(
                     &mut socket,
                     &[
+                        json!({"choices":[{"index":0,"delta":{"reasoning_content":"Planning the edit."}}]}),
                         json!({"choices":[{"index":0,"delta":{"content":prefix}}]}),
                         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"calc1",
                         "function":{"name":"calculator","arguments":"{\"expression\":\"6 * 7\"}"}}]}}]}),
@@ -238,6 +239,62 @@ fn live_edit_with_utilities(strategy: &'static str) {
         _ => None,
     }).collect();
     assert_eq!(streamed, "value = 42\n");
+    assert!(events.iter().any(|event| matches!(event,
+        Event::LiveProgress { progress: live_edit::Progress::Reasoning(bytes), .. } if *bytes > 0
+    )));
+}
+
+#[test]
+fn reasoning_only_coding_response_never_enters_the_source_preview() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = Config {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        context_capacity: 8192,
+        ..Config::default()
+    };
+    let model = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let body = request(&mut socket);
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("ordinary assistant content"));
+        respond(
+            &mut socket,
+            &[
+                json!({"choices":[{"index":0,"delta":{"reasoning_content":"Private reasoning must not become source."}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ],
+        );
+    });
+
+    let plan = live_edit::Plan::new("", "full", 8192, "Create a source file", None, None).unwrap();
+    let mut buffer = live_edit::Buffer::new(
+        91,
+        PathBuf::from("empty.rs"),
+        String::new(),
+        &plan,
+        WRITE_LIMIT,
+    );
+    let (tx, rx) = mpsc::sync_channel(128);
+    let error = generate_live(
+        &mut buffer,
+        &plan,
+        "Create a source file",
+        "Create a source file",
+        &config,
+        &tx,
+        &AtomicBool::new(false),
+        true,
+        false,
+        Some(92),
+    ).unwrap_err();
+    model.join().unwrap();
+
+    assert!(error.contains("produced reasoning but no source content"));
+    assert!(buffer.working.is_empty());
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(|event| matches!(event,
+        Event::LiveProgress { progress: live_edit::Progress::Reasoning(bytes), .. } if *bytes > 0
+    )));
+    assert!(!events.iter().any(|event| matches!(event, Event::LiveChange { .. } | Event::SubagentLiveChange { .. })));
 }
 
 #[test]
