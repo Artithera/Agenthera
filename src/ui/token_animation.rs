@@ -12,7 +12,9 @@ const DURATION: Duration = Duration::from_millis(200);
 const TOKEN_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_QUEUED: usize = 8192;
 const MAX_LANES: usize = 6;
-const PREVIEW_GUTTER: f32 = 68.0;
+const PREVIEW_GUTTER: f32 = 88.0;
+const PREVIEW_FONT_SIZE: f32 = 12.0;
+const LANE_HEIGHT: f32 = 14.0;
 
 #[derive(Clone)]
 struct Active {
@@ -70,6 +72,7 @@ impl Animation {
         let font = TextStyle::Body.resolve(ui.style());
         let color = ui.visuals().text_color();
         let accent = Color32::from_rgb(183, 157, 255);
+        let preview_font = egui::FontId::new(PREVIEW_FONT_SIZE, font.family.clone());
         let format = |color| TextFormat { font_id: font.clone(), color, ..Default::default() };
         let width = ui.available_width().max(1.0);
 
@@ -117,14 +120,14 @@ impl Animation {
             // clipped them to the sampled token width, often hiding every
             // candidate longer than one or two characters.
             let right = rect.right().min(origin.x + 180.0);
-            let lane_y = origin.y - (age_lane + 1.0) * 10.0;
+            let lane_y = origin.y - (age_lane + 1.0) * LANE_HEIGHT;
             let clip = Rect::from_min_max(
-                pos2(origin.x, lane_y - 2.0),
-                pos2(right, lane_y + font.size + 3.0),
+                pos2(origin.x, lane_y - 1.0),
+                pos2(right, lane_y + PREVIEW_FONT_SIZE + 1.0),
             );
             let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip));
             let draw = |value: &str, x: f32, y: f32, alpha: f32, tint: Color32| {
-                painter.text(pos2(x, y), Align2::LEFT_TOP, value, font.clone(),
+                painter.text(pos2(x, y), Align2::LEFT_TOP, value, preview_font.clone(),
                     tint.gamma_multiply(alpha.clamp(0.0, 1.0)));
             };
             let alternatives = &item.token.alternatives;
@@ -225,6 +228,8 @@ mod tests {
         assert_eq!(animation.active[2].at, start + Duration::from_millis(66));
         assert!(animation.next_at.unwrap() > start + Duration::from_millis(60));
         assert_eq!(DURATION, Duration::from_millis(200));
+        assert_eq!(TOKEN_INTERVAL, Duration::from_millis(33));
+        assert!(PREVIEW_GUTTER >= MAX_LANES as f32 * LANE_HEIGHT);
     }
 
     #[test]
