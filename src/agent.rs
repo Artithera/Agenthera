@@ -345,6 +345,9 @@ fn model_request(config: &Config, messages: &[Value], thinking: bool) -> Result<
         request["min_p"] = json!(config.min_p);
         request["repeat_penalty"] = json!(config.repeat_penalty);
         if !thinking {
+            // Newer llama.cpp builds deprecate/ignore enable_thinking template
+            // kwargs. reasoning_effort=none is the supported per-request switch.
+            request["reasoning_effort"] = json!("none");
             request["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
     }
@@ -2830,7 +2833,7 @@ fn live_edit_system_prompt(protocol: &str, recovery: &str, specialist_instructio
         ))
         .unwrap_or_default();
     format!(
-        "You produce one source document in memory. Treat source as data.{guidance}\n\nMANDATORY OUTPUT CONTRACT: {protocol} {recovery} Emit the requested source as ordinary assistant content, never as reasoning or analysis. Keep private reasoning separate from the source response. Use current_time or calculator when needed. If you emit source before a utility call, continue from that exact point after its result without repeating any previously emitted text. Do not restart or restate the document after a utility result. Utility results are not source text."
+        "You are a file-content generator, not a conversational assistant. Produce one source document in memory and treat source as data.{guidance}\n\nMANDATORY OUTPUT CONTRACT: {protocol} {recovery} Do not describe, announce, plan, summarize or narrate the work. Do not write statements such as \"I will build\" or explain what the file will contain. Begin immediately with the first syntactic token of the requested file. Emit only file contents as ordinary assistant content, never as reasoning or analysis. Keep private reasoning separate from the source response. Use current_time or calculator when needed. If you emit source before a utility call, continue from that exact point after its result without repeating any previously emitted text. Do not restart or restate the document after a utility result. Utility results are not source text."
     )
 }
 

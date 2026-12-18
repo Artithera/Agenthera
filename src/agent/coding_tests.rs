@@ -107,6 +107,23 @@ fn main_model_is_the_default_general_purpose_coding_subagent_for_any_path() {
 }
 
 #[test]
+fn managed_non_thinking_requests_disable_llama_cpp_reasoning_per_request() {
+    let config = Config { managed: true, ..Config::default() };
+    let coding = model_request(&config, &[], false).unwrap();
+    assert_eq!(coding["reasoning_effort"], "none");
+    assert_eq!(coding["chat_template_kwargs"]["enable_thinking"], false);
+
+    let conversational = model_request(&config, &[], true).unwrap();
+    assert!(conversational.get("reasoning_effort").is_none());
+    assert!(conversational.get("chat_template_kwargs").is_none());
+
+    let external = Config { managed: false, ..Config::default() };
+    let external_request = model_request(&external, &[], false).unwrap();
+    assert!(external_request.get("reasoning_effort").is_none());
+    assert!(external_request.get("chat_template_kwargs").is_none());
+}
+
+#[test]
 fn write_file_guidance_makes_content_and_instruction_mutually_exclusive() {
     let definition = tools().into_iter().find(|tool| tool["function"]["name"] == "write_file").unwrap();
     let description = definition["function"]["description"].as_str().unwrap();
@@ -169,6 +186,9 @@ fn coding_system_instructions_are_only_added_to_spawned_specialist_prompts() {
     assert!(main_model.contains(protocol));
     assert!(main_model.contains("ordinary assistant content"));
     assert!(main_model.contains("never as reasoning or analysis"));
+    assert!(main_model.contains("not a conversational assistant"));
+    assert!(main_model.contains("Do not describe, announce, plan, summarize or narrate the work"));
+    assert!(main_model.contains("first syntactic token"));
 }
 
 #[test]

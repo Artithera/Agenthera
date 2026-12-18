@@ -99,6 +99,71 @@ fn continuation_overlap_removes_replayed_source_without_breaking_unicode() {
 }
 
 #[test]
+fn coding_subagent_streams_file_content_not_qwen_reasoning_or_narration() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = Config {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        context_capacity: 8192,
+        ..Config::default()
+    };
+    let expected_source = "# Engine workspace\n\n[workspace]\nresolver = \"2\"\nmembers = [\"engine/core\"]\n";
+    let model = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let body = request(&mut socket);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("not a conversational assistant"));
+        assert!(system.contains("Do not describe, announce, plan, summarize or narrate the work"));
+        respond(
+            &mut socket,
+            &[
+                json!({"choices":[{"index":0,"delta":{"reasoning_content":"I'll build a production-grade Rust game engine with an ECS and renderer."}}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"# Engine workspace\n\n[workspace]\n"}}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"resolver = \"2\"\nmembers = [\"engine/core\"]\n"}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ],
+        );
+    });
+
+    let plan = live_edit::Plan::new("", "full", 8192, "Create a Cargo workspace manifest", None, None).unwrap();
+    let mut buffer = live_edit::Buffer::new(
+        701,
+        PathBuf::from("Cargo.toml"),
+        String::new(),
+        &plan,
+        WRITE_LIMIT,
+    );
+    let (tx, rx) = mpsc::sync_channel(128);
+    generate_live(
+        &mut buffer,
+        &plan,
+        "Create the Cargo.toml workspace manifest for the requested Rust engine.",
+        "Build the requested Rust game engine.",
+        &config,
+        &tx,
+        &AtomicBool::new(false),
+        true,
+        false,
+        Some(702),
+    ).unwrap();
+    model.join().unwrap();
+
+    assert_eq!(buffer.working, expected_source);
+    let events: Vec<_> = rx.try_iter().collect();
+    let streamed: String = events.iter().filter_map(|event| match event {
+        Event::SubagentLiveChange { specialist_id: 702, change, .. } => Some(change.text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(streamed, expected_source);
+    assert!(!streamed.contains("I'll build"));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::LiveProgress { progress: live_edit::Progress::Reasoning(bytes), .. } if *bytes > 0
+    )));
+}
+
+#[test]
 fn live_edit_can_call_a_utility_mid_draft() {
     for strategy in ["full", "incremental"] {
         live_edit_with_utilities(strategy);
