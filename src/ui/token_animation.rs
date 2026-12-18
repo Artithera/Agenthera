@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Artithera and Agenthera contributors.
 // Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
 
-use super::{egui, Color32, CommonMarkCache, Instant, Duration};
+use super::{egui, Color32, Instant, Duration};
 use crate::{runtime::StreamingStyle, stream::TokenProbability};
 use egui::{text::{CCursor, LayoutJob, TextFormat}, pos2, vec2, Align2, Rect, Sense, TextStyle};
 use std::ops::Range;
@@ -97,7 +97,7 @@ impl Animation {
             visible.append(&text[cursor..lo], 0.0, format(color));
             visible.append(&text[lo..hi], 0.0, format(Color32::TRANSPARENT));
             cursor = hi;
-            overlays.push((item, from, to));
+            overlays.push((item, from));
         }
         visible.append(&text[cursor..], 0.0, format(color));
         let galley = ui.painter().layout_job(visible);
@@ -106,7 +106,7 @@ impl Animation {
         let text_origin = rect.min + vec2(0.0, PREVIEW_GUTTER);
         ui.painter().galley(text_origin, galley, color);
 
-        for (item, from, to) in overlays {
+        for (item, from) in overlays {
             if item.at > now { continue; }
             let elapsed = now.duration_since(item.at);
             let t = (elapsed.as_secs_f32() / DURATION.as_secs_f32()).clamp(0.0, 1.0);
@@ -160,7 +160,6 @@ impl Animation {
                 }
                 StreamingStyle::Standard => {}
             }
-            let _ = to;
         }
 
         // Continue repainting even when all queued tokens are waiting their turn.
