@@ -1413,7 +1413,7 @@ mod tests {
         let Some(Tab::Live(live)) = editor.tabs.get(editor.selected.unwrap()) else { panic!("cancelled preview was closed"); };
         assert_eq!(live.status, Status::Cancelled);
         assert_eq!(live.file.text, source);
-        assert!(live.detail.contains("cannot be approved or saved"));
+        assert!(live.detail.contains("cannot be saved"));
         assert_ne!(live.status, Status::Ready);
         assert!(!path.exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -1502,7 +1502,7 @@ mod tests {
         };
         assert_eq!(live.status, Status::Failed);
         assert_eq!(live.file.text, generated);
-        assert!(live.detail.contains("revision"));
+        assert!(live.detail.contains("File changed on disk"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
         std::fs::remove_dir_all(root).unwrap();
     }
