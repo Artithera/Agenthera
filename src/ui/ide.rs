@@ -464,8 +464,8 @@ impl LiveFile {
             self.invalidate();
             return;
         };
-        let line_count_changed = removed.bytes().filter(|b| *b == b'\\n').count()
-            != inserted.bytes().filter(|b| *b == b'\\n').count();
+        let line_count_changed = removed.bytes().filter(|b| *b == b'\n').count()
+            != inserted.bytes().filter(|b| *b == b'\n').count();
 
         self.raw.replace_range(change.range, &change.text);
         self.file.text.replace_range(start..end, &inserted);
@@ -476,7 +476,7 @@ impl LiveFile {
         self.file.dirty = false;
         self.revision = change.revision;
         let cursor = start + inserted.len();
-        self.jump_to = Some(self.file.text[..cursor].bytes().filter(|b| *b == b'\\n').count());
+        self.jump_to = Some(self.file.text[..cursor].bytes().filter(|b| *b == b'\n').count());
     }
 }
 
