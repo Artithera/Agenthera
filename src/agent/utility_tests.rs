@@ -209,6 +209,8 @@ fn live_edit_with_utilities(strategy: &'static str) {
         &tx,
         &AtomicBool::new(false),
         true,
+        false,
+        None,
     )
     .unwrap();
     model.join().unwrap();
