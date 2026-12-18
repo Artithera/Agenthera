@@ -499,6 +499,15 @@ impl Buffer {
         if self.working.contains('\0') {
             return Err("The resulting document contains a NUL byte.".into());
         }
+        // Balanced supported wrappers are removed from the completed stream before
+        // this point. Keep rejecting malformed/unsupported triple-backtick wrappers.
+        let fence = "\u{60}\u{60}\u{60}";
+        if self.begin.strategy == Strategy::Full
+            && self.working.trim_start().starts_with(fence)
+            && self.working.trim_end().ends_with(fence)
+        {
+            return Err("The model returned an unsupported or malformed Markdown fence.".into());
+        }
         let normalized = normalize_eol(&self.working, &self.begin.original);
         let correction = if normalized != self.working {
             Some(self.change(0..self.working.len(), normalized)?)
@@ -566,6 +575,7 @@ pub(crate) fn strip_balanced_outer_markdown_fence(source: &str) -> Option<String
     let body_end = lines[..last].iter().map(|line| line.len()).sum::<usize>();
     source.get(body_start..body_end).map(str::to_owned)
 }
+
 pub(crate) fn code_source(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
