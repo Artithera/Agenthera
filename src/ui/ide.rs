@@ -480,6 +480,10 @@ impl LiveFile {
     }
 }
 
+fn should_pause_follow(scroll_delta_y: f32, pointer: Option<egui::Pos2>, viewport: Rect) -> bool {
+    scroll_delta_y != 0.0 && pointer.is_some_and(|pointer| viewport.contains(pointer))
+}
+
 fn display_offset(raw: &str, offset: usize) -> Option<usize> {
     let prefix = raw.get(..offset)?;
     Some(prefix.len().saturating_sub(prefix.match_indices("\r\n").count()))
@@ -1106,8 +1110,7 @@ impl Editor {
         };
         let viewport = ui.available_rect_before_wrap();
         let user_scrolled = ui.input(|input| {
-            input.raw_scroll_delta.y != 0.0
-                && input.pointer.hover_pos().is_some_and(|pointer| viewport.contains(pointer))
+            should_pause_follow(input.raw_scroll_delta.y, input.pointer.hover_pos(), viewport)
         });
         if user_scrolled {
             if let Some(follow) = live_follow.as_deref_mut() {
@@ -1173,6 +1176,15 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_follow_pauses_only_for_user_scroll_inside_the_editor_viewport() {
+        let viewport = Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(210.0, 220.0));
+        assert!(should_pause_follow(-24.0, Some(egui::pos2(100.0, 100.0)), viewport));
+        assert!(!should_pause_follow(0.0, Some(egui::pos2(100.0, 100.0)), viewport));
+        assert!(!should_pause_follow(24.0, Some(egui::pos2(300.0, 100.0)), viewport));
+        assert!(!should_pause_follow(-24.0, None, viewport));
+    }
 
     #[test]
     fn center_editor_applies_streamed_edits_incrementally_and_preserves_crlf() {
