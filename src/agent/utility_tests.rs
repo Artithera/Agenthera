@@ -121,7 +121,7 @@ fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
         let suffix = if strategy == "full" {
             "value = 42\n".to_owned()
         } else {
-            format!("{prefix}42\\n\"}")
+            [prefix, "42\\n\"}"].concat()
         };
         for round in 0..3 {
             let started = Instant::now();
