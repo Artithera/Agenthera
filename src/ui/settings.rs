@@ -999,6 +999,34 @@ impl Agenthera {
                         muted(ui, "Advisors independently inspect workspace files and, when enabled, public documentation. Maximum 18 investigation calls per user turn. Zero disables advisor tools. Only Agenthera executes changes.");
                         muted(ui, "Strategist coordinates useful specialist investigations and may mention an advisor in openings, consultations or automatic reviews. The recipient speaks next within the reply budget. Set peer replies to zero to disable mentions.");
                     });
+                    group(ui, "Coding specialists", |ui| {
+                        muted(ui, "Optional OpenAI-compatible coding models. When configured, substantial live edits and instruction-based new files are delegated to the matching specialist. The main model reviews the proposal before the normal user approval step. Blank profiles fall back to the default coding profile, then to the main model.");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Maximum concurrent coding specialists");
+                            ui.add(egui::DragValue::new(&mut self.config.coding_max_parallel).range(1..=4));
+                        });
+                        for (label, profile) in [
+                            ("Default", &mut self.config.coding_default),
+                            ("Rust", &mut self.config.coding_rust),
+                            ("JavaScript / TypeScript", &mut self.config.coding_javascript),
+                            ("Python", &mut self.config.coding_python),
+                        ] {
+                            egui::CollapsingHeader::new(label)
+                                .id_salt(("coding_profile", label))
+                                .default_open(label == "Default")
+                                .show(ui, |ui| {
+                                    ui.label("OpenAI-compatible HTTP base URL");
+                                    ui.add(egui::TextEdit::singleline(&mut profile.endpoint)
+                                        .hint_text("Inherit default coding endpoint, or main endpoint")
+                                        .desired_width(f32::INFINITY));
+                                    ui.label("Model ID");
+                                    ui.add(egui::TextEdit::singleline(&mut profile.model)
+                                        .hint_text("Leave blank to inherit / disable")
+                                        .desired_width(f32::INFINITY));
+                                });
+                        }
+                        muted(ui, "Each profile can use its own endpoint and model ID. Language profiles inherit the default coding endpoint when their endpoint is blank. The model must already be available from that HTTP server; Agenthera selects it by model ID but does not load separate server models. File contents are sent to the configured endpoint, so use trusted providers. Set AGENTHERA_CODING_API_KEY for a separate specialist API key; otherwise Agenthera reuses the main provider key. Specialists run one at a time by default (up to four when increased). A failed specialist connection falls back to the main model before any output is produced.");
+                    });
                     group(ui, "Team system prompts", |ui| {
                         muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and should be reserved for important decisions or uncertainties. Replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
                         for role in agent::team::MEMBERS {
