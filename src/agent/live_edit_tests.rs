@@ -1,6 +1,6 @@
 use super::*;
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 
 
 fn request(socket: &mut TcpStream) -> Value {
