@@ -2232,18 +2232,6 @@ fn continuation_overlap(previous: &str, next: &str) -> usize {
         return previous.len();
     }
 
-    let mut prefix = previous
-        .bytes()
-        .zip(next.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while prefix > 0 && (!previous.is_char_boundary(prefix) || !next.is_char_boundary(prefix)) {
-        prefix -= 1;
-    }
-    if prefix >= 8 {
-        return prefix;
-    }
-
     let max = previous.len().min(next.len());
     for length in (8..=max).rev() {
         if previous.is_char_boundary(previous.len() - length)
