@@ -15,7 +15,7 @@ Press **Esc** at any time while control is active, even when another application
 ## Platform support and limitations
 
 - **Windows:** native desktop capture and input through Win32. The global Esc listener observes the system keyboard state while a session is active.
-- **Linux X11:** desktop capture and input through X11 and XTEST. The libX11 and libXtst runtime libraries are required.
+- **Linux X11:** desktop capture and input through X11 and XTEST. The libX11, libXrandr and libXtst runtime libraries are required.
 - **Wayland:** not supported. Wayland intentionally restricts global input monitoring and arbitrary desktop capture; Agenthera refuses to start Computer Use in a Wayland session.
 - Linux text entry currently supports ASCII only. Windows supports Unicode text input.
 - Computer Use enumerates active displays and captures one monitor at a time. Start with `computer(action="monitors")` to obtain each monitor's index, name, position, native resolution and screenshot resolution. The primary monitor is the default. Use `computer(action="overview")` for a downscaled, read only view of the full virtual desktop when you need spatial orientation.

@@ -1046,9 +1046,9 @@ impl Agenthera {
                         ));
                         muted(ui, "Disabled by default. Every session requires separate approval. Screenshots are sent to the configured vision model; anything visible on screen may be exposed.");
                         muted(ui, if cfg!(windows) {
-                            "Windows: desktop capture and input are supported. Press Esc globally or use Stop control to revoke access and cancel the task."
+                            "Windows: per monitor desktop capture and input are supported. Use monitor specific screenshots for accurate targeting. Press Esc globally or use Stop control to revoke access and cancel the task."
                         } else if cfg!(target_os = "linux") {
-                            "Linux: requires an X11 session and XTEST library. Wayland is not supported. Linux text entry is currently ASCII only."
+                            "Linux: requires X11, XRandR and XTEST. Wayland is not supported. Linux text entry is currently ASCII only."
                         } else {
                             "This operating system does not have a supported native desktop backend."
                         });

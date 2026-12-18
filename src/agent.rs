@@ -268,7 +268,7 @@ fn computer_tool() -> Value {
             "action":{"type":"string","enum":["start","stop","monitors","overview","screenshot","click","double_click","right_click","move","drag","scroll","type","keypress","wait"]},
             "monitor":{"type":"integer","minimum":0,"description":"Monitor index returned by action=monitors. Omit to use the primary monitor."},
             "x":{"type":"integer","description":"X pixel in the selected monitor screenshot attached to the previous computer result."},"y":{"type":"integer","description":"Y pixel in the selected monitor screenshot attached to the previous computer result."},
-            "from_x":{"type":"integer","description":"Drag starting x coordinate."},"from_y":{"type":"integer","description":"Drag starting y coordinate."},
+            "from_x":{"type":"integer","description":"Starting X pixel in the selected monitor screenshot."},"from_y":{"type":"integer","description":"Starting Y pixel in the selected monitor screenshot."},
             "button":{"type":"string","enum":["left","middle","right"],"default":"left"},
             "direction":{"type":"string","enum":["up","down","left","right"]},"amount":{"type":"integer","minimum":1,"maximum":20,"default":3},
             "text":{"type":"string","minLength":1,"maxLength":4096},
@@ -1675,7 +1675,7 @@ fn execute_computer(
             }
             if !crate::computer::active() {
                 request_approval(tx, cancel, None, "Allow Agenthera to control the desktop".into(),
-                    "Agenthera will capture the full desktop and send screenshots to the configured inference endpoint. Visible messages, account details and notifications may be exposed to that model. It can move the pointer, click, type and press keys. Approval is required for every new session. Press Esc at any time, even in another application, to revoke control, cancel this agent turn and release held inputs.".into())?;
+                    "Agenthera will capture the selected monitor, or the full desktop only when you request an overview, and send screenshots to the configured inference endpoint. Visible messages, account details and notifications may be exposed to that model. It can move the pointer, click, type and press keys. Approval is required for every new session. Press Esc at any time, even in another application, to revoke control, cancel this agent turn and release held inputs.".into())?;
                 check_cancel(cancel)?;
                 let task_cancel = config.computer_cancel.as_ref().ok_or("Computer cancellation is unavailable; restart this task.")?.clone();
                 crate::computer::start(task_cancel)?;
