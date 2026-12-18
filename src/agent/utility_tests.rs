@@ -90,6 +90,14 @@ fn respond(socket: &mut TcpStream, events: &[Value]) {
 }
 
 #[test]
+fn continuation_overlap_removes_replayed_source_without_breaking_unicode() {
+    assert_eq!(continuation_overlap("value = ", "value = 42\n"), 8);
+    assert_eq!(continuation_overlap("prefix output ends here", "ends here and continues"), 9);
+    assert_eq!(continuation_overlap("a", "a tail"), 1);
+    assert_eq!(continuation_overlap("雪 value", "rocket"), 0);
+}
+
+#[test]
 fn live_edit_can_call_a_utility_mid_draft() {
     for strategy in ["full", "incremental"] {
         live_edit_with_utilities(strategy);
