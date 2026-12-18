@@ -256,7 +256,7 @@ fn live_edit_lifecycle_commits_only_after_approval_and_revision_check() {
 }
 
 #[test]
-fn live_edit_streams_partial_source_and_progress_before_completion() {
+fn live_edit_streams_reasoning_and_partial_specialist_source_before_completion() {
     let dir = std::env::temp_dir().join(format!("agenthera-live-stream-{}", crate::history::new_id()));
     fs::create_dir(&dir).unwrap();
     let root = dir.canonicalize().unwrap();
@@ -310,8 +310,14 @@ fn live_edit_streams_partial_source_and_progress_before_completion() {
     while visible != "new\nkeep\n" && Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Event::LiveProgress { progress: live_edit::Progress::Reasoning(_), .. }) => reasoning = true,
-            Ok(Event::LiveProgress { progress: live_edit::Progress::Generating(_), .. }) => generating = true,
-            Ok(Event::LiveChange { change, .. }) => visible.replace_range(change.range, &change.text),
+            Ok(Event::SubagentLiveChange { change, .. }) => {
+                visible.replace_range(change.range, &change.text);
+                generating = true;
+            }
+            Ok(Event::LiveChange { change, .. }) => {
+                visible.replace_range(change.range, &change.text);
+                generating = true;
+            }
             Ok(Event::LiveEnded { .. }) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             _ => {}
         }
