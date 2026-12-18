@@ -2543,7 +2543,7 @@ fn source_syntax<'a>(syntaxes: &'a syntect::parsing::SyntaxSet, language: &str, 
         "html" | "htm" => syntaxes.find_syntax_by_name("Agenthera HTML"),
         _ => None,
     };
-    preferred.or_else(|| syntaxes.find_syntax_by_extension(filename))
+    preferred.or_else(|| syntaxes.find_syntax_by_extension(&token))
         .or_else(|| syntaxes.find_syntax_by_token(&token))
         .or_else(|| {
             let alias = match token.as_str() {
@@ -3630,6 +3630,14 @@ mod activity_tests {
         let start = job.text.find(token).expect("token must be present");
         job.sections.iter().find(|s| s.byte_range.contains(&egui::text::ByteIndex(start)))
             .expect("token must have a format").format.color
+    }
+
+    #[test]
+    fn rust_file_extension_resolves_to_rust_syntax() {
+        let syntax = source_syntax(syntax_set(), "src/main.rs", "fn main() {}");
+        assert!(syntax.name.to_ascii_lowercase().contains("rust"), "{}", syntax.name);
+        let job = highlighted_job("fn main() { let answer = 42; }", "src/main.rs", false);
+        assert!(job.sections.len() > 1);
     }
 
     #[test]
