@@ -1593,7 +1593,7 @@ impl Agenthera {
                                             let cached = !message.expanded && tool.finished_lines.is_some();
                                             let mut preview = if writing && !cached { write_preview(&message.text) } else { None };
                                             let source = if cached { None } else if writing {
-                                                preview.as_ref().and_then(|p| p.content.as_deref())
+                                                preview.as_ref().and_then(|p| p.visible_content(tool.draft))
                                                     .or_else(|| if !tool.draft { message.text.split_once("\n\n").map(|(_, text)| text) } else { None })
                                             } else if tool.title.starts_with("Read ") {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
@@ -1628,14 +1628,17 @@ impl Agenthera {
                                                     muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
                                                     if writing {
                                                         if let Some(preview) = &preview {
-                                                            if let Some(content) = &preview.content {
+                                                            if let Some(content) = preview.visible_content(tool.draft) {
                                                                 source_output(ui, "arguments", preview.path.as_deref(), preview.language.as_deref(), content);
+                                                            } else if tool.draft {
+                                                                source_heading(ui, preview.path.as_deref(), preview.language.as_deref());
+                                                                muted(ui, if preview.content.is_some() { "Waiting for file language" } else { "Waiting for source" });
                                                             } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
                                                         } else if !tool.draft {
                                                             if let Some((path, content)) = message.text.split_once("\n\n") {
                                                                 source_output(ui, "arguments", Some(path), None, content);
                                                             } else { plain_output(ui, "arguments", &message.text); }
-                                                        } else { highlighted_output(ui, "arguments", &message.text, Some("json")); }
+                                                        } else { muted(ui, "Waiting for file details"); }
                                                     } else if editing {
                                                         if let Some(preview) = &edit_args {
                                                             render_edit_preview(ui, preview, matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch "));
@@ -2071,6 +2074,18 @@ fn partial_string(input: &str) -> Option<(String, usize, bool)> {
 #[derive(Default)]
 struct WritePreview { path: Option<String>, language: Option<String>, content: Option<String> }
 
+impl WritePreview {
+    fn visible_content(&self, draft: bool) -> Option<&str> {
+        // A model may emit content first despite the schema. Keep it buffered
+        // until its language is complete so the first visible code is colored.
+        if draft && self.language.is_none() {
+            None
+        } else {
+            self.content.as_deref()
+        }
+    }
+}
+
 fn complete_string(value: &PreviewValue, field: &str) -> Option<String> {
     value.field(field).and_then(PreviewValue::string)
         .filter(|(_, complete)| *complete).map(|(text, _)| text.to_owned())
@@ -2467,9 +2482,13 @@ fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     });
 }
 
-fn source_output(ui: &mut egui::Ui, id: &str, path: Option<&str>, language: Option<&str>, source: &str) {
+fn source_heading(ui: &mut egui::Ui, path: Option<&str>, language: Option<&str>) {
     if let Some(path) = path { muted(ui, path); }
     if let Some(language) = language { ui.label(RichText::new(language).color(PURPLE).size(11.0)); }
+}
+
+fn source_output(ui: &mut egui::Ui, id: &str, path: Option<&str>, language: Option<&str>, source: &str) {
+    source_heading(ui, path, language);
     file_output(ui, id, source, language.or(path));
 }
 
@@ -3591,6 +3610,23 @@ mod activity_tests {
         assert!(footer.unwrap().contains("next byte offset: 3"));
         let preview = write_preview(r#"{"path":"site.css","content":"a\n\nb"#).unwrap();
         assert_eq!(source_line_count(preview.content.as_deref().unwrap()), 3);
+    }
+
+    #[test]
+    fn write_preview_waits_for_complete_language_before_showing_source() {
+        let early = write_preview(r#"{"path":"example.txt","content":"const answer = 42;""#).unwrap();
+        assert!(early.visible_content(true).is_none());
+        assert_eq!(early.visible_content(false), Some("const answer = 42;"));
+        let partial = write_preview(r#"{"path":"example.txt","content":"const answer = 42;","language":"java"#).unwrap();
+        assert!(partial.visible_content(true).is_none());
+        let ready = write_preview(r#"{"path":"example.txt","content":"const answer = 42;","language":"javascript""#).unwrap();
+        assert_eq!(ready.language.as_deref(), Some("javascript"));
+        let code = ready.visible_content(true).unwrap();
+        let job = highlighted_job(code, ready.language.as_deref().unwrap(), false);
+        assert_ne!(token_color(&job, "const"), token_color(&job, "42"));
+
+        let streaming = write_preview(r#"{"path":"app.rs","language":"rust","content":"fn main() {\n"#).unwrap();
+        assert_eq!(streaming.visible_content(true), Some("fn main() {\n"));
     }
 
     #[test]
