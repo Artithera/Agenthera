@@ -113,4 +113,12 @@ The README covers the initial setup and essential safety boundaries. Use the [pr
 
 Read [COLLABORATION.md](COLLABORATION.md) before opening a pull request. Report suspected vulnerabilities privately according to [SECURITY.md](SECURITY.md).
 
-Copyright © 2026 Artithera and Agenthera contributors. Licensed under [AGPL v3 only](LICENSE) with [additional terms under Section 7](LICENSE-TERMS.md). Preserve the [attribution notice](NOTICE.md) and follow the [branding policy](BRANDING.md). [Bundled fonts](assets/fonts/README.md), llama.cpp, and model weights have separate licenses.
+### What the license means for you
+
+Agenthera is licensed under **AGPL-3.0-only**, with additional attribution and branding terms under Section 7. You can use it, study its source, modify it, and share or sell copies. You can keep changes private when you use them privately.
+
+If you distribute Agenthera or a modified build, you must follow the AGPL, including providing the corresponding source for the covered work, preserving required notices, and identifying your changes. If you modify Agenthera to let people interact with that version remotely over a network, AGPL v3 also requires offering those users access to its corresponding source.
+
+The additional terms require accurate origin attribution and make clear that independent derivatives are not official or endorsed builds. They do **not** prohibit commercial use or require royalties, advertising, or prominent branding. The software is provided without warranty to the extent permitted by law. See [LICENSE](LICENSE), [LICENSE-TERMS.md](LICENSE-TERMS.md), and [NOTICE.md](NOTICE.md) for the complete terms.
+
+Third party materials, including [bundled fonts](assets/fonts/README.md), llama.cpp, runtime binaries, and model weights, have their own licenses.
