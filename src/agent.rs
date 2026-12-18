@@ -516,8 +516,8 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 Some("read_file") => Some("Read numbered source text by default. start_line/end_line are source lines. offset is bytes and requires binary=true."),
                 Some("search_files") => Some("Find literal text across files. Read matches before editing."),
                 Some("apply_anchored") => Some("Replace exact complete lines using the latest revision. Copy old_text with indentation and no labels. Use start to disambiguate."),
-                Some("live_edit") => Some("Existing source file. Substantial code edits spawn a main-model subagent. Natural-language instruction only; strict JSON for incremental. User approval required."),
-                Some("write_file") => Some("Create-only. For source code, use instruction (not content) to spawn a main-model subagent. Existing paths: read_file, then apply_anchored/live_edit."),
+                Some("live_edit") => Some("Source edits spawn a main-model coding subagent. Natural language; strict JSON when incremental. Approval required."),
+                Some("write_file") => Some("Create-only. Source code: use instruction to spawn a main-model coding subagent. Existing paths: read, then patch/live edit."),
                 Some("screenshot") => Some("Render existing HTML and inspect pixels and layout checks. Separate expect_text phrases with newlines."),
                 _ => None,
             };
@@ -2235,9 +2235,9 @@ fn should_fallback_to_main_model(uses_main_model: bool, output_revision: u64, er
 
 fn coding_delegation_guidance(windows: bool) -> &'static str {
     if windows {
-        "Delegate substantive code: new source files via write_file instruction (not content), existing files via live_edit. Coding subagents use the main model by default; optional profiles override. Use apply_anchored only for small exact edits. Edit documentation directly."
+        "Delegate code via write_file instruction or live_edit; use the main model unless a coding profile overrides. Small edits use apply_anchored."
     } else {
-        "Delegate substantive new source files via write_file instruction (not content); subagents use the main model by default and optional profiles override. For existing files, use apply_anchored because live commits are unavailable. Edit documentation directly."
+        "Delegate new code via write_file instruction using the main model by default; profiles override. Existing files use apply_anchored because live commits are unavailable."
     }
 }
 
