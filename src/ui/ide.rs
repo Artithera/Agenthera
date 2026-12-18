@@ -3,7 +3,7 @@
 
 //! Workspace navigation, source tabs and the interface's small vector icons.
 use super::{highlighted_job, live_editor, BG, BORDER, CARD, MUTED, PURPLE, RED, SIDE, TEXT};
-use crate::live_edit::{Begin, Change, Status};
+use crate::live_edit::{Begin, Change, Status, Strategy};
 use eframe::egui::{self, Color32, FontId, Frame, Rect, RichText, Stroke, Vec2};
 use std::{
     path::{Path, PathBuf},
@@ -414,10 +414,19 @@ struct LiveFile {
 
 impl LiveFile {
     fn new(begin: Begin) -> Self {
-        let raw = begin.original.to_string();
+        let original = begin.original.to_string();
+        let mut file = File::from_text(begin.path, original.clone());
+        let raw = if begin.strategy == Strategy::Full {
+            file.text.clear();
+            file.numbers = line_numbers(&file.text);
+            file.last_edit = Some(Instant::now());
+            String::new()
+        } else {
+            original
+        };
         Self {
             id: begin.id,
-            file: File::from_text(begin.path, raw.clone()),
+            file,
             raw,
             revision: 0,
             status: Status::Generating,
@@ -449,14 +458,18 @@ impl LiveFile {
             return;
         };
         let inserted = if normalize { change.text.replace("\r\n", "\n") } else { change.text.clone() };
-        if self.file.text.get(start..end).is_none() {
+        let Some(removed) = self.file.text.get(start..end) else {
             self.invalidate();
             return;
-        }
+        };
+        let line_count_changed = removed.bytes().filter(|b| *b == b'\\n').count()
+            != inserted.bytes().filter(|b| *b == b'\\n').count();
 
         self.raw.replace_range(change.range, &change.text);
         self.file.text.replace_range(start..end, &inserted);
-        self.file.numbers = line_numbers(&self.file.text);
+        if line_count_changed {
+            self.file.numbers = line_numbers(&self.file.text);
+        }
         self.file.last_edit = Some(Instant::now());
         self.file.dirty = false;
         self.revision = change.revision;
