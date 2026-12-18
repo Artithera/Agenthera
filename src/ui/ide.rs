@@ -1468,6 +1468,7 @@ mod tests {
             crate::history::new_id()
         ));
         std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let path = root.join("existing.rs");
         let original = "pub fn original() {}\n";
         let external = "pub fn external_update() {}\n";
@@ -1514,6 +1515,7 @@ mod tests {
             crate::history::new_id()
         ));
         std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let path = root.join("saved.rs");
         let source = "pub fn saved() {}\n";
         std::fs::write(&path, source).unwrap();
