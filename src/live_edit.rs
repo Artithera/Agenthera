@@ -1056,7 +1056,7 @@ mod tests {
 
     #[test]
     fn new_rust_files_skip_comparative_duplicate_declaration_detection() {
-        let source = "pub struct Engine;\\n\\npub enum EngineState { Ready }\\n\\nmod first {\\n    fn initialize() {}\\n}\\n\\nmod second {\\n    fn initialize() {}\\n}\\n";
+        let source = "pub struct Engine;\n\npub enum EngineState { Ready }\n\nmod first {\n    fn initialize() {}\n}\n\nmod second {\n    fn initialize() {}\n}\n";
 
         // Identical local declaration blocks are valid in separate modules, but
         // the comparative heuristic cannot distinguish them from replayed code
