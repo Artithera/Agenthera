@@ -158,9 +158,9 @@ pub(super) fn path_key(path: &Path) -> PathBuf {
 }
 
 pub(super) fn parse_delta(output: &str) -> Option<Value> {
-    let marker = "\n[Agenthera command filesystem delta: ";
-    let (_, tail) = output.rsplit_once(marker)?;
-    let json = tail.trim().strip_suffix(']')?.trim();
+    const MARKER: &str = "[Agenthera command filesystem delta: ";
+    let line = output.lines().find(|line| line.starts_with(MARKER))?;
+    let json = line.strip_prefix(MARKER)?.strip_suffix(']')?;
     serde_json::from_str(json).ok()
 }
 
@@ -225,7 +225,7 @@ mod tests {
         fs::remove_file(cwd.join("Cargo.toml")).unwrap();
         let after = Snapshot::capture(&root, &cwd, &cancel).unwrap();
         let note = before.delta_note(&after).unwrap();
-        let delta = parse_delta(&format!("Exit: exit code: 0\n{note}")).unwrap();
+        let delta = parse_delta(&format!("Exit: exit code: 0\n{note}\nAdditional command diagnostic")).unwrap();
         assert!(delta["created"].as_array().unwrap().iter().any(|path| path == "project/README.md"));
         assert!(delta["changed"].as_array().unwrap().iter().any(|path| path == "project/src/lib.rs"));
         assert!(delta["removed"].as_array().unwrap().iter().any(|path| path == "project/Cargo.toml"));

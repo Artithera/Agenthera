@@ -1160,6 +1160,9 @@ impl TurnWork {
                     .is_some_and(|target| self.existing_paths.contains(&command_state::path_key(&target))
                         && fs::symlink_metadata(&target).is_ok())
             } else { false };
+            let awaiting_source = crate::editing::is_mutation(&job.name)
+                && job.args.as_ref().ok().and_then(|args| args["path"].as_str())
+                    .is_some_and(|path| self.refresh_paths.contains(path));
             if known_existing {
                 if let Some(path) = job.args.as_ref().ok().and_then(|args| args["path"].as_str()) {
                     self.refresh_paths.insert(path.to_owned());
@@ -1179,6 +1182,8 @@ impl TurnWork {
                 else if denied { Some(("Repeated denied action: review or user approval was denied earlier in this turn. Do not request the same operation again.".to_owned(), false)) }
                 else if known_existing {
                     Some(("Error: File already exists. This path was confirmed in the current turn and still exists. No creation was attempted. Read it with read_file; the recovery read is forced to return actual disk contents. Then edit it with apply_anchored or live_edit. Do not retry write_file.".to_owned(), false))
+                } else if awaiting_source {
+                    Some(("Fresh source required before another mutation of this path. The previous creation or patch failed. Call read_file for this exact path first; it is configured to return current disk contents and a fresh revision. Do not patch or create until that read succeeds.".to_owned(), false))
                 } else if missing {
                     Some(("Repeated missing path: this path still does not exist. Inspect its existing parent or use a verified path; do not repeat the lookup until a successful operation creates it.".to_owned(), false))
                 } else if job.name == "run_command" && Self::key(job).is_some_and(|key| self.invalid_commands.contains_key(&key)) {
@@ -1253,8 +1258,16 @@ impl TurnWork {
                 }
             }
         }
+        if job.name == "apply_anchored" && !result.success && patch_needs_refresh(output) {
+            if let Some(path) = job.args.as_ref().ok().and_then(|args| args["path"].as_str()) {
+                self.refresh_paths.insert(path.to_owned());
+            }
+        }
         if matches!(job.name.as_str(), "read_file" | "list_files") && result.success {
             if let Some(path) = job.args.as_ref().ok().and_then(|args| args["path"].as_str()) {
+                if job.name == "read_file" && output.starts_with("[Source revision:") {
+                    self.refresh_paths.remove(path);
+                }
                 if let Ok(directory_or_file) = existing(root, path) {
                     self.existing_paths.insert(command_state::path_key(&directory_or_file));
                     if job.name == "list_files" {
@@ -4087,6 +4100,57 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+
+    #[test]
+    fn existing_file_creation_failure_forces_fresh_read_and_blocks_repeat_write() {
+        let dir = std::env::temp_dir().join(format!("agenthera-existing-recovery-{}", crate::history::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let source = "[package]\nname = \"existing\"\n";
+        fs::write(root.join("Cargo.toml"), source).unwrap();
+        let read_args = json!({"path":"Cargo.toml","whole_file":true});
+        let prior_read = crate::source::read_text(source, &read_args, 4096).unwrap();
+        let messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"old-read","function":{"name":"read_file","arguments":read_args.to_string()}}]}),
+            json!({"role":"tool","tool_call_id":"old-read","content":prior_read}),
+            json!({"role":"assistant","tool_calls":[]}),
+        ];
+        let write = ToolJob {
+            id:"write".into(), name:"write_file".into(),
+            args:Ok(json!({"path":"Cargo.toml","content":"[package]\nname = \"replacement\"\n"})),
+            activity_id:1,
+        };
+        let failure = JobResult {
+            message:json!({"content":"Error: File already exists. Nothing was overwritten."}),
+            success:false, image:None,
+        };
+        let mut work = TurnWork::default();
+        work.observe_filesystem(&root, &write, &failure);
+        assert!(work.refresh_paths.contains("Cargo.toml"));
+        assert!(work.existing_paths.contains(&command_state::path_key(&root.join("Cargo.toml"))));
+
+        let read = ToolJob {
+            id:"fresh-read".into(), name:"read_file".into(),
+            args:Ok(read_args.clone()), activity_id:2,
+        };
+        assert!(TurnWork::reuse_read(&root,&read,&Config::default(),&messages).is_some());
+        let (tx,_rx) = mpsc::sync_channel(64);
+        let fresh = work.execute(&root,std::slice::from_ref(&read),&Config::default(),"",&tx,&AtomicBool::new(false),&messages).unwrap();
+        assert!(fresh[0].success);
+        let fresh_text = fresh[0].message["content"].as_str().unwrap();
+        assert!(fresh_text.starts_with("[Source revision:"));
+        assert!(fresh_text.contains("name = \"existing\""));
+        assert!(!fresh_text.starts_with("Reused unchanged source"));
+        work.observe_filesystem(&root,&read,&fresh[0]);
+        assert!(!work.refresh_paths.contains("Cargo.toml"));
+
+        let blocked = work.execute(&root,std::slice::from_ref(&write),&Config::default(),"",&tx,&AtomicBool::new(false),&messages).unwrap();
+        assert!(!blocked[0].success);
+        assert!(blocked[0].message["content"].as_str().unwrap().contains("No creation was attempted"));
+        assert_eq!(fs::read_to_string(root.join("Cargo.toml")).unwrap(),source);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn read_reuse_recognizes_covered_subranges_and_fresh_patch_output() {
         let dir = std::env::temp_dir().join(format!("agenthera-read-coverage-{}", crate::history::new_id()));
@@ -5207,8 +5271,16 @@ mod tests {
             "Error: File already exists. Nothing was overwritten.",
         ).unwrap();
         assert!(existing.contains("read_file"));
+        assert!(existing.contains("forced"));
         assert!(existing.contains("apply_anchored"));
         assert!(existing.contains("live_edit"));
+        let empty_patch = file_tool_recovery(
+            "apply_anchored",
+            false,
+            "Error: Empty old_text is permitted only for an empty file.",
+        ).unwrap();
+        assert!(empty_patch.contains("genuinely empty"));
+        assert!(empty_patch.contains("fresh revision"));
         assert!(file_tool_recovery("write_file", true, "Wrote file").is_none());
 
         let malformed = file_tool_recovery(
