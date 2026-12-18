@@ -2655,11 +2655,6 @@ fn live_edit_file(
             tx.send(Event::LiveChange { id, change })
                 .map_err(|_| "UI closed.")?;
         }
-        tx.send(Event::LiveReady {
-            id,
-            diff: diff.clone(),
-        })
-        .map_err(|_| "UI closed.")?;
         // A completed, validated coding subagent result is committed directly.
         // Sensitive-file read permission remains separate from write approval.
         check_cancel(cancel)?;
@@ -2667,7 +2662,7 @@ fn live_edit_file(
         let verify = |disk: &str| {
             check_cancel(cancel)?;
             if writable(root, path)? != target {
-                return Err("File target changed after review.".into());
+                return Err("File target changed during code generation. No changes saved.".into());
             }
             if !buffer.matches_disk(disk) {
                 return Err(
