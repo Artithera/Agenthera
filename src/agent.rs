@@ -49,6 +49,7 @@ pub struct Config {
     pub min_p: f32,
     pub repeat_penalty: f32,
     pub max_tokens: i32,
+    pub max_reasoning_tokens: u32,
     pub max_rounds: usize,
     pub max_parallel_tools: usize,
     pub batch_tool_calls: bool,
@@ -82,7 +83,7 @@ impl Default for Config {
             workspace: std::env::current_dir().unwrap_or_default().display().to_string(),
             active_chat_id: None, managed: true, api_key: None, temperature: 0.2, top_p: 0.95,
             top_k: 40, min_p: 0.05, repeat_penalty: 1.05, seed: None,
-            max_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, web_browsing: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
+            max_tokens: 2048, max_reasoning_tokens: 2048, max_rounds: 24, max_parallel_tools: 4, batch_tool_calls: false, timeout_secs: 300, command_timeout_secs: 300, sandbox_workspace_writes: true, web_browsing: true, auto_approve_workspace: true, workspace_memory: true, context_capacity: 4096,
             screenshot_workspaces: Vec::new(),
             team_prompts: Default::default(),
             team_settings: Default::default(),
@@ -262,6 +263,14 @@ fn output_budget(configured: i32) -> Option<u32> {
     if configured == -1 { None } else { Some(configured.clamp(1, 32768) as u32) }
 }
 
+fn reasoning_budget_instruction(config: &Config) -> Option<String> {
+    if !config.reasoning || config.max_reasoning_tokens == 0 { return None; }
+    let tokens = config.max_reasoning_tokens.min(65_536);
+    Some(format!(
+        "Soft reasoning budget: aim to use approximately {tokens} reasoning tokens. This is guidance only, not a generation limit. As you approach this budget, stop exploring additional alternatives, finish the reasoning already underway, and provide the answer or next necessary tool call. Never stop generation, truncate an unfinished thought, or omit the answer because the budget has been reached. Continue beyond it only when needed for correctness or safety."
+    ))
+}
+
 fn apply_output_budget(request: &mut Value, budget: Option<u32>, managed: bool) {
     match budget {
         Some(tokens) => request["max_tokens"] = json!(tokens),
@@ -429,6 +438,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         For large tasks, start with the smallest runnable end-to-end slice, then extend. Verify each coherent change. Avoid repetitive planning narration. Treat tool errors as contracts; follow recovery guidance and never repeat unchanged failed calls. \
         Use current_time, calculator and expand_utilities when useful. Use relative paths, raw argv and the command cwd. {} Executables resolve from cwd. Prefer file tools and resolved programs. Inspect boot manifests before selecting executables. Use web_search/web_open for current docs; verify dependencies and cite sources. Never invent APIs or paths. Report exact changes, tests and unverified behavior.",
         std::env::consts::OS, std::env::consts::ARCH, display_path(&root), if cfg!(windows) { "Windows commands run natively after independent review. AGENTHERA_TOOL_CACHE persists." } else { "Commands run in the offline workspace sandbox." })})];
+    if let Some(guidance) = reasoning_budget_instruction(config) {
+        messages[0]["content"] = json!(format!("{}\n\n{guidance}", messages[0]["content"].as_str().unwrap_or("")));
+    }
     if !config.instructions.trim().is_empty() {
         messages[0]["content"] = json!(format!("{}\n\nAdditional instructions:\n{}", messages[0]["content"].as_str().unwrap_or(""), config.instructions));
     }
@@ -4037,6 +4049,32 @@ mod tests {
         let config: Config = serde_json::from_value(json!({"max_tokens":-1})).unwrap();
         assert_eq!(config.max_tokens, -1);
         assert_eq!(serde_json::to_value(config).unwrap()["max_tokens"], json!(-1));
+    }
+
+    #[test]
+    fn reasoning_budget_is_a_soft_prompt_target_not_a_generation_limit() {
+        let config: Config = serde_json::from_value(json!({"max_reasoning_tokens":8192})).unwrap();
+        assert_eq!(config.max_reasoning_tokens, 8192);
+        let guidance = reasoning_budget_instruction(&config).unwrap();
+        assert!(guidance.contains("approximately 8192 reasoning tokens"));
+        assert!(guidance.contains("finish the reasoning already underway"));
+        assert!(guidance.contains("Never stop generation"));
+        assert!(guidance.contains("not a generation limit"));
+
+        let mut request = json!({"model":"local"});
+        apply_output_budget(&mut request, output_budget(config.max_tokens), config.managed);
+        assert_eq!(request["max_tokens"], json!(2048));
+        assert!(request.get("max_reasoning_tokens").is_none());
+
+        let disabled = Config { max_reasoning_tokens: 0, ..Config::default() };
+        assert!(reasoning_budget_instruction(&disabled).is_none());
+        let no_reasoning = Config { reasoning: false, ..Config::default() };
+        assert!(reasoning_budget_instruction(&no_reasoning).is_none());
+
+        let legacy: Config = serde_json::from_value(json!({"max_tokens":512})).unwrap();
+        assert_eq!(legacy.max_reasoning_tokens, 2048);
+        let restored: Config = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(restored.max_reasoning_tokens, 8192);
     }
 
     #[test]

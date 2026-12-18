@@ -6,7 +6,7 @@ use egui::{pos2, vec2, Rect, Ui, UiBuilder};
 
 const PAGES: [(&str, &str, &str); 8] = [
     ("Models", "Choose a provider and manage your model library.", "gguf vision projector server endpoint api key llama executable scan"),
-    ("Inference", "Tune hardware, context and sampling.", "auto automatic temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens moe mixture experts ornith mtp vram fit microbatch kv"),
+    ("Inference", "Tune hardware, context, reasoning and sampling.", "auto automatic temperature top p k seed min p repeat penalty cache gpu cpu threads memory batch flash attention output tokens reasoning tokens moe mixture experts ornith mtp vram fit microbatch kv"),
     ("Agent", "Set team mode, tool limits and permissions.", "team practicality strategist critic system prompts instructions approval auto review command isolation sandbox trust timeout parallel rounds batch screenshot preview revoke"),
     ("Workspace", "Choose a project folder and manage persistent memory.", "directory files refresh objectives"),
     ("Runtime logs", "Inspect output from the local model server.", "diagnostics errors console filter"),
@@ -898,6 +898,14 @@ impl Agenthera {
                         });
                     });
                 }
+                group(ui, "Reasoning", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Maximum reasoning tokens");
+                        ui.add(egui::DragValue::new(&mut self.config.max_reasoning_tokens)
+                            .range(0..=65_536).speed(128).suffix(" tokens"));
+                    });
+                    muted(ui, "Soft target only. As the model approaches this amount, it is instructed to finish its current reasoning and provide its answer or next necessary tool call. This setting never stops or truncates generation. Set 0 to disable. Maximum output tokens remains a separate limit.");
+                });
                 group(ui, "Sampling", |ui| {
                     ui.add_enabled_ui(!busy, |ui| {
                         sampling_presets(ui, &mut self.config);
