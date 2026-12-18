@@ -320,7 +320,11 @@ impl Agenthera {
     }
 
     fn workspace_tools(&mut self, ui: &mut egui::Ui) {
-        let enabled = |n: &str| self.config.web_browsing || !n.starts_with("web_");
+        let enabled = |n: &str| match n {
+            "computer" => self.config.computer_use_enabled && self.config.vision
+                && (cfg!(windows) || cfg!(target_os = "linux")),
+            _ => self.config.web_browsing || !n.starts_with("web_"),
+        };
         let count = self.ide.tools.iter().filter(|(n, _)| enabled(n)).count();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Agent Tools").strong().color(PURPLE));
@@ -348,7 +352,7 @@ impl Agenthera {
                     8
                 };
                 for (tool, description) in self.ide.tools.iter().take(limit) {
-                    let active = self.config.web_browsing || !tool.starts_with("web_");
+                    let active = enabled(tool);
                     let (label, detail, glyph) = tool_label(tool, description);
                     ui.push_id(tool, |ui| {
                         let response = tool_row(ui, label, detail, glyph, active).on_hover_text(description);
@@ -799,6 +803,7 @@ fn tool_label<'a>(name: &'a str, description: &'a str) -> (&'a str, &'a str, Gly
             Glyph::Terminal,
         ),
         "screenshot" => ("Screenshot", "Review rendered pages", Glyph::Layers),
+        "computer" => ("Computer Use", "Control the desktop", Glyph::Tools),
         "current_time" => ("Current Time", "Read the current time", Glyph::History),
         "calculator" => ("Calculator", "Evaluate expressions", Glyph::Tools),
         "environment_info" => ("Environment Info", "Inspect host tools", Glyph::Cube),

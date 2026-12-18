@@ -328,6 +328,7 @@ impl Default for Workspace {
             "apply_anchored",
             "search_files",
             "run_command",
+            "computer",
             "list_files",
             "write_file",
             "live_edit",

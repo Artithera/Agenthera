@@ -255,12 +255,15 @@ fn tools() -> Vec<Value> {
     }
     #[cfg(not(windows))]
     definitions.retain(|t| t["function"]["name"] != "live_edit");
+    // Keep every native capability in one registry. Per-session policy filters
+    // decide which tools are actually exposed to the model.
+    definitions.push(computer_tool());
     definitions
 }
 
 fn computer_tool() -> Value {
     tool("computer",
-        "Control the native desktop. Start requires explicit user approval and vision enabled. Desktop screenshots and anything visible on screen are sent to the configured inference endpoint. While active, press Esc globally to revoke control and cancel this agent turn; held inputs are released. Actions are sequential and each action returns a fresh screenshot for the next vision request. Start or stop a session, capture, click, move, drag, scroll, type or press keys.",
+        "Control the native desktop. Enable Computer Use in Settings → Agent and enable vision image delivery. Start requires explicit user approval. Desktop screenshots and anything visible on screen are sent to the configured inference endpoint. While active, press Esc globally to revoke control and cancel this agent turn; held inputs are released. Actions are sequential and each action returns a fresh screenshot for the next vision request. Start or stop a session, capture, click, move, drag, scroll, type or press keys.",
         json!({
             "action":{"type":"string","enum":["start","stop","screenshot","click","double_click","right_click","move","drag","scroll","type","keypress","wait"]},
             "x":{"type":"integer","description":"Desktop x coordinate."},"y":{"type":"integer","description":"Desktop y coordinate."},
@@ -278,6 +281,14 @@ pub(crate) fn tool_catalog() -> Vec<(String, String)> {
         let function = &tool["function"];
         Some((function["name"].as_str()?.to_owned(), function["description"].as_str()?.to_owned()))
     }).collect()
+}
+
+fn configured_tools(config: &Config) -> Vec<Value> {
+    let mut definitions = tools();
+    if !config.computer_use_enabled || !config.vision || config.semantic.is_some() {
+        definitions.retain(|tool| tool["function"]["name"] != "computer");
+    }
+    definitions
 }
 
 // The same tool definitions are sent throughout a normal turn to retain the
@@ -512,8 +523,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         }
     }
     messages.extend(history);
-    let mut definitions = tools();
-    if config.computer_use_enabled && config.semantic.is_none() { definitions.push(computer_tool()); }
+    let mut definitions = configured_tools(config);
     // Preserve all tools at small contexts; omit redundant per-property prose.
     if capacity <= 4096 {
         for tool in &mut definitions {
@@ -3865,13 +3875,21 @@ mod tests {
     }
 
     #[test]
-    fn computer_use_is_disabled_by_default_and_schema_is_explicit() {
-        assert!(!Config::default().computer_use_enabled);
-        let schema = computer_tool();
-        assert_eq!(schema["function"]["name"], "computer");
+    fn computer_use_is_registered_and_exposed_only_when_enabled_with_vision() {
+        let schema = tools().into_iter().find(|tool| tool["function"]["name"] == "computer").unwrap();
         assert_eq!(schema["function"]["parameters"]["required"], json!(["action"]));
         assert!(schema["function"]["parameters"]["properties"]["action"]["enum"]
             .as_array().unwrap().iter().any(|action| action.as_str() == Some("start")));
+        assert!(tool_catalog().iter().any(|(name, _)| name == "computer"));
+
+        let mut config = Config::default();
+        assert!(!config.computer_use_enabled);
+        assert!(!configured_tools(&config).iter().any(|tool| tool["function"]["name"] == "computer"));
+
+        config.computer_use_enabled = true;
+        assert!(!configured_tools(&config).iter().any(|tool| tool["function"]["name"] == "computer"));
+        config.vision = true;
+        assert!(configured_tools(&config).iter().any(|tool| tool["function"]["name"] == "computer"));
     }
 
     #[test]
