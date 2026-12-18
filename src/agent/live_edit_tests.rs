@@ -52,7 +52,9 @@ fn run_case(outcome: Outcome) {
         );
         let source = request["messages"][1]["content"].as_str().unwrap();
         assert!(source.contains(if full { "old\nkeep\n" } else { "1|old" }));
-        assert!(request.get("tools").is_none());
+        let names: Vec<_> = request["tools"].as_array().unwrap().iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["current_time", "calculator"]);
         drop(reader);
         socket
             .write_all(

@@ -1,0 +1,255 @@
+use super::*;
+use std::{
+    io::{BufRead, BufReader},
+    net::{TcpListener, TcpStream},
+};
+
+#[test]
+fn utilities_run_in_normal_turns_and_expand_only_when_requested() {
+    let dir =
+        std::env::temp_dir().join(format!("agenthera-utilities-{}", crate::history::new_id()));
+    fs::create_dir(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let config = Config::default();
+    let cancel = AtomicBool::new(false);
+    let gate = Mutex::new(());
+    let (tx, _rx) = mpsc::sync_channel(64);
+    let run = |name, args: Value| execute(&root, name, &args, &config, "", &tx, &cancel, 1, &gate);
+    assert_eq!(
+        run("calculator", json!({"expression":"6 * 7"})).unwrap(),
+        "42"
+    );
+    assert!(run("current_time", json!({"format":"utc"}))
+        .unwrap()
+        .ends_with('Z'));
+    assert!(run("calculator", json!({"expression":"1 / 0"})).is_err());
+
+    run(
+        "write_file",
+        json!({"path":"values.txt","content":"{{agenthera:calculator 6 * 7}}"}),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("values.txt")).unwrap(),
+        "{{agenthera:calculator 6 * 7}}"
+    );
+    let output = run(
+        "write_file",
+        json!({"path":"result.txt","expand_utilities":true,
+        "content":"value={{agenthera:calculator 6 * 7}}\n"}),
+    )
+    .unwrap();
+    assert!(output.contains("calculator 6 * 7 = 42"));
+    let original = "value=42\n";
+    assert_eq!(
+        fs::read_to_string(root.join("result.txt")).unwrap(),
+        original
+    );
+    run("apply_anchored", json!({"path":"result.txt","revision":crate::source::revision(original),
+        "old_text":"value=42","text":"value={{agenthera:calculator 9 * 9}}","expand_utilities":true})).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("result.txt")).unwrap(),
+        "value=81\n"
+    );
+    assert!(run("write_file", json!({"path":"failed.txt","content":"{{agenthera:calculator 1/0}}","expand_utilities":true})).is_err());
+    assert!(!root.join("failed.txt").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn request(socket: &mut TcpStream) -> Value {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+            length = n.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn respond(socket: &mut TcpStream, events: &[Value]) {
+    socket
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    for event in events {
+        write!(socket, "data: {event}\n\n").unwrap();
+    }
+    socket.write_all(b"data: [DONE]\n\n").unwrap();
+}
+
+#[test]
+fn live_edit_can_call_a_utility_mid_draft() {
+    for strategy in ["full", "incremental"] {
+        live_edit_with_utilities(strategy);
+    }
+}
+
+fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = Config {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        context_capacity: 8192,
+        ..Config::default()
+    };
+    let model = thread::spawn(move || {
+        let prefix = if strategy == "full" {
+            "value = "
+        } else {
+            r#"{"start":1,"end":2,"text":"value = "#
+        };
+        let suffix = if strategy == "full" {
+            "42\n"
+        } else {
+            "42\\n\"}"
+        };
+        for round in 0..3 {
+            let started = Instant::now();
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && started.elapsed() < Duration::from_secs(5) =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("Model request did not arrive: {e}"),
+                }
+            };
+            let body = request(&mut socket);
+            let names: Vec<_> = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["current_time", "calculator"]);
+            if round == 0 {
+                respond(
+                    &mut socket,
+                    &[
+                        json!({"choices":[{"index":0,"delta":{"content":prefix}}]}),
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"calc1",
+                        "function":{"name":"calculator","arguments":"{\"expression\":\"6 * 7\"}"}}]}}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                    ],
+                );
+            } else if round == 1 {
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages[2]["content"], prefix);
+                assert_eq!(messages[3]["tool_call_id"], "calc1");
+                assert_eq!(messages[3]["content"], "42");
+                respond(
+                    &mut socket,
+                    &[
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"time1",
+                        "function":{"name":"current_time","arguments":"{\"format\":\"utc_date\"}"}}]}}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                    ],
+                );
+            } else {
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages[5]["tool_call_id"], "time1");
+                let date = messages[5]["content"].as_str().unwrap();
+                assert_eq!(date.len(), 10);
+                assert_eq!(&date[4..5], "-");
+                respond(
+                    &mut socket,
+                    &[
+                        json!({"choices":[{"index":0,"delta":{"content":suffix}}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    ],
+                );
+            }
+        }
+    });
+    (config, model)
+}
+
+fn live_edit_with_utilities(strategy: &'static str) {
+    let (config, model) = utility_model(strategy);
+    let original = "value = 0\n";
+    let plan = live_edit::Plan::new(original, strategy, 8192, "Update value", None, None).unwrap();
+    let mut buffer = live_edit::Buffer::new(
+        1,
+        PathBuf::from("value.txt"),
+        original.into(),
+        &plan,
+        WRITE_LIMIT,
+    );
+    let (tx, rx) = mpsc::sync_channel(128);
+    generate_live(
+        &mut buffer,
+        &plan,
+        "Update value",
+        "Update value",
+        &config,
+        &tx,
+        &AtomicBool::new(false),
+        true,
+    )
+    .unwrap();
+    model.join().unwrap();
+    assert_eq!(buffer.working, "value = 42\n");
+    assert!(rx.try_iter().any(
+        |event| matches!(event, Event::ToolFinished { detail, success: true, .. } if detail == "42")
+    ));
+}
+
+#[test]
+fn new_file_draft_can_call_utilities_before_writing() {
+    let dir = std::env::temp_dir().join(format!("agenthera-draft-{}", crate::history::new_id()));
+    fs::create_dir(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let (config, model) = utility_model("full");
+    let cancel = AtomicBool::new(false);
+    let gate = Mutex::new(());
+    let (tx, rx) = mpsc::sync_channel(128);
+    let result = execute(
+        &root,
+        "write_file",
+        &json!({"path":"value.txt","language":"text","instruction":"Write the calculated value."}),
+        &config,
+        "Create a value file",
+        &tx,
+        &cancel,
+        u64::MAX,
+        &gate,
+    );
+    model.join().unwrap();
+    result.unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("value.txt")).unwrap(),
+        "value = 42\n"
+    );
+    assert!(rx
+        .try_iter()
+        .any(|event| matches!(event, Event::ToolOutput { id: u64::MAX, .. })));
+    assert!(execute(
+        &root,
+        "write_file",
+        &json!({"path":"invalid.txt","content":"x","instruction":"y"}),
+        &config,
+        "",
+        &tx,
+        &cancel,
+        u64::MAX,
+        &gate,
+    )
+    .is_err());
+    assert!(!root.join("invalid.txt").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

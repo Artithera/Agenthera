@@ -25,6 +25,7 @@ mod live_commit;
 mod source;
 mod screenshot;
 mod web_browse;
+mod utilities;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

@@ -31,6 +31,16 @@ Run GGUF models through the managed llama.cpp runtime or connect an OpenAI compa
 
 Live edit commits require a volume that supports [Transactional NTFS](https://learn.microsoft.com/en-us/windows/win32/fileio/transactional-ntfs-portal). Agenthera refuses to commit a live edit when a filesystem transaction cannot be established. On Linux the agent uses the existing `apply_anchored` tool. Existing file tools retain their previous behavior.
 
+## Time and calculations
+
+The agent can call `current_time` and `calculator` during a normal turn, a live edit, or a new file draft. Drafts can continue after receiving a utility result and can make up to eight utility calls. For a new file, `write_file` accepts either complete `content` or an `instruction` describing what to draft. Include any context the draft needs in the instruction.
+
+`current_time` accepts `format` values `local`, `date`, `utc`, `utc_date` and `unix`. The default is `local`. Local formats require the system time zone. The Unix format returns seconds since the Unix epoch.
+
+`calculator` accepts an `expression` string such as `(12 + 3) * 4` or `sqrt(81)`. It supports `+ - * / % ^`, parentheses, the constants `pi`, `e` and `tau`, and common functions including `sin`, `ln`, `log`, `min`, `max` and `pow`. Trigonometric functions use radians. Integer arithmetic uses signed 128 bit values. Decimal and scientific results use double precision. Conversions that would lose integer precision return an error.
+
+For values needed directly in a file, `write_file` and `apply_anchored` accept `expand_utilities=true`. In the content or replacement text, use `{{agenthera:current_time date}}` or `{{agenthera:calculator 6 * 7}}`. Expansion is disabled by default. The tool result includes the values used. An invalid expression or time format prevents the write.
+
 ## Getting started
 
 Install Git and [stable Rust](https://rustup.rs/), then clone the repository:
