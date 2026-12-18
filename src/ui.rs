@@ -546,22 +546,31 @@ fn primary(ui: &mut egui::Ui, s: &str) -> egui::Response {
         .fill(BUTTON).min_size(Vec2::new(0.0, 32.0)))
 }
 
+pub(crate) fn app_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("Roboto".into(), Arc::new(egui::FontData::from_static(
+        include_bytes!("../assets/fonts/Roboto-Regular.ttf"),
+    )));
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "Roboto".into());
+    fonts.font_data.insert("Noto Sans Symbols 2".into(), Arc::new(egui::FontData::from_static(
+        include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf"),
+    )));
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(1, "Noto Sans Symbols 2".into());
+    fonts.font_data.insert("Roboto Bold".into(), Arc::new(egui::FontData::from_static(
+        include_bytes!("../assets/fonts/Roboto-Bold.ttf"),
+    )));
+    let mut bold_fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    bold_fallback.insert(0, "Roboto Bold".into());
+    fonts.families.insert(crate::composer::bold_family(), bold_fallback);
+    // Keep the fixed width font for source code and terminal output.
+    fonts.families.entry(FontFamily::Monospace).or_default().push("Roboto".into());
+    fonts.families.entry(FontFamily::Monospace).or_default().push("Noto Sans Symbols 2".into());
+    fonts
+}
+
 impl Agenthera {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("Roboto".into(), Arc::new(egui::FontData::from_static(
-            include_bytes!("../assets/fonts/Roboto-Regular.ttf"),
-        )));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "Roboto".into());
-        fonts.font_data.insert("Roboto Bold".into(), Arc::new(egui::FontData::from_static(
-            include_bytes!("../assets/fonts/Roboto-Bold.ttf"),
-        )));
-        let mut bold_fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-        bold_fallback.insert(0, "Roboto Bold".into());
-        fonts.families.insert(crate::composer::bold_family(), bold_fallback);
-        // Keep the fixed width font for source code and terminal output.
-        fonts.families.entry(FontFamily::Monospace).or_default().push("Roboto".into());
-        cc.egui_ctx.set_fonts(fonts);
+        cc.egui_ctx.set_fonts(app_fonts());
 
         let mut style = (*cc.egui_ctx.global_style()).clone();
         style.visuals = egui::Visuals::dark();
@@ -1282,8 +1291,10 @@ impl Agenthera {
                         if ui.button("Agent settings").clicked() { self.settings_tab = 2; self.settings = true; ui.close(); }
                     }).response.on_hover_text("Task options");
                     let capacity = self.runtime.connection.as_ref().filter(|_| self.config.managed).map(|c| u64::from(c.context))
-                        .unwrap_or(if self.context_capacity > 0 { self.context_capacity } else if self.config.managed { self.runtime_settings.context as u64 } else { self.config.context_capacity as u64 });
-                    let count = if self.config.managed && self.runtime_settings.auto_inference && self.runtime.connection.is_none() { "Auto context".into() }
+                        .unwrap_or(if self.config.managed { u64::from(self.runtime_settings.context) } else { u64::from(self.config.context_capacity) });
+                    let count = if self.config.managed && self.runtime_settings.auto_inference && self.runtime.connection.is_none() {
+                        self.runtime_settings.auto_context.map_or_else(|| "Auto context".into(), |tokens| format!("{tokens} ctx on load"))
+                    }
                         else { format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity) };
                     ui.label(RichText::new(count).size(11.0).color(MUTED)).on_hover_text("Latest inference request context usage.");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1297,7 +1308,7 @@ impl Agenthera {
 
     fn team_toggle(&mut self, ui: &mut egui::Ui, busy: bool) {
         if ui.add_enabled(!busy, Self::composer_button("Team", self.config.team_mode))
-            .on_hover_text("Enable team advice. Choose full team, Critic only or on demand in Settings → Agent.")
+            .on_hover_text("Enable team advice. Choose full team, Critic only or on demand in Settings, then Agent.")
             .clicked() {
             self.config.team_mode = !self.config.team_mode;
         }
@@ -1567,7 +1578,7 @@ impl Agenthera {
                             }
                             if let Some(root) = &a.screenshot_root {
                                 approval_section(ui,"Persistent permission");
-                                ui.label("Always allow applies to every HTML preview in this workspace, including future chats. Revoke it in Settings → Agent.");
+                                ui.label("Always allow applies to every HTML preview in this workspace, including future chats. Revoke it in Settings, then Agent.");
                                 approval_value(ui,"Workspace",&agent::display_path(root),true);
                             }
                             if let Some(error) = &a.save_error { ui.colored_label(RED, error); }
@@ -1736,7 +1747,7 @@ fn tool_step(ui: &mut egui::Ui, message: &mut Message) {
             None => { ui.spinner(); }
         }
         let title = if tool.title.is_empty() { &tool.name } else { &tool.title };
-        if ui.add(egui::Label::new(RichText::new(title).color(TEXT)).sense(egui::Sense::click()))
+        if ui.add(egui::Label::new(RichText::new(title).color(TEXT)).sense(egui::Sense::click()).selectable(false))
             .on_hover_text("Show tool details").clicked() { message.expanded = true; }
     });
 }
@@ -2821,8 +2832,59 @@ impl Drop for Agenthera {
 }
 
 #[cfg(test)]
+pub(crate) mod ui_test_support {
+    use eframe::egui::{self, Event, Pos2};
+
+    pub(crate) fn frame<T>(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        mut draw: impl FnMut(&mut egui::Ui) -> T,
+    ) -> T {
+        let mut result = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| result = Some(draw(ui)),
+        );
+        output.textures_delta.clear();
+        result.unwrap()
+    }
+
+    pub(crate) fn pointer_button(pos: Pos2, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+}
+
+#[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn interface_symbols_have_glyphs() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(app_fonts());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                let missing: String = "…·×●▾▴★✓✗⌘⌥«»“”’−—é".chars()
+                    .filter(|&c| !fonts.has_glyph(&FontId::proportional(14.0), c))
+                    .collect();
+                assert!(missing.is_empty(), "Missing interface glyphs: {missing}");
+                assert!(fonts.has_glyph(&FontId::monospace(13.0), '│'));
+            });
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn team_mentions_highlight_only_known_names_in_prose() {
@@ -3144,7 +3206,7 @@ mod activity_tests {
         card.success = true;
         let saved: Session = serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
         let artifact = saved.messages[0].tool.as_ref().unwrap().screenshot_artifact.as_ref().unwrap();
-        assert_eq!(artifact.color_image().unwrap().size(), [2, 2]);
+        assert_eq!(artifact.color_image().unwrap().resolution(), [2, 2]);
         assert!(saved.messages[0].expanded);
         chat.start_tool(8, "Read index.html".into(), "{}".into());
         assert!(chat.messages[0].expanded);

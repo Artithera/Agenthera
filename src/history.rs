@@ -187,7 +187,7 @@ impl Store {
         let dir = path.canonicalize().map_err(|e| e.to_string())?;
         let lock_path = dir.join("history.lock");
         regular_or_missing(&lock_path)?;
-        let lock = fs::OpenOptions::new().read(true).write(true).create(true).open(lock_path).map_err(|e| e.to_string())?;
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path).map_err(|e| e.to_string())?;
         lock.try_lock().map_err(|_| "Another Agenthera instance owns conversation storage.")?;
         let index_path = dir.join("index.json");
         let index: Index = if regular_or_missing(&index_path)? { read_json(&index_path)? } else { Index::default() };

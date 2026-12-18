@@ -41,8 +41,8 @@ impl Text {
             match self.phase {
                 Phase::Start => {
                     let trimmed = self.pending.trim_start();
-                    if trimmed.starts_with(OPEN) {
-                        self.pending = trimmed[OPEN.len()..].to_owned();
+                    if let Some(rest) = trimmed.strip_prefix(OPEN) {
+                        self.pending = rest.to_owned();
                         self.phase = Phase::Think;
                     } else if !end && OPEN.starts_with(trimmed) {
                         return;
@@ -192,7 +192,7 @@ pub struct TokenProbability {
 
 fn probability(value: &Value) -> Option<f32> {
     let log = value.as_f64()?;
-    (log.is_finite() && log <= 0.0 && log >= -100.0).then(|| log.exp() as f32)
+    (log.is_finite() && (-100.0..=0.0).contains(&log)).then(|| log.exp() as f32)
 }
 
 fn token_text(value: &Value) -> Option<String> {

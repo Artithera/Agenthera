@@ -10,6 +10,10 @@ description = "A native Rust workspace for agentic programming"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Artithera/Agenthera"
 
+[features]
+browser-tests = []
+local-model-tests = []
+
 [dependencies]
 rfd = "0.16"
 base64 = "0.22"

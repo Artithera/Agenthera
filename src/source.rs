@@ -106,7 +106,7 @@ fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args[key].as_str().ok_or_else(|| format!("Missing string field {key}."))
 }
 
-fn range_lines<'a>(range: &'a Value, resolve: impl Fn(&Value) -> Result<usize, String>) -> Result<(usize, usize, &'a str), String> {
+fn range_lines(range: &Value, resolve: impl Fn(&Value) -> Result<usize, String>) -> Result<(usize, usize, &str), String> {
     let first = resolve(&range["start"])?;
     let last = match range.get("end") {
         None | Some(Value::Null) => first,

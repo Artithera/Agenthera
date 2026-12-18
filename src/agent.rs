@@ -564,7 +564,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let mut reminder = recovery_hint.clone();
         reminder.push_str(&advice);
         if !work.recovery.is_empty() {
-            reminder.push_str("\n");
+            reminder.push('\n');
             reminder.push_str(&work.recovery);
         }
         if verification.reminded {
@@ -1529,7 +1529,7 @@ fn execute_job(
         }
         Err(error) => { status(tx, format!("{name}: {error}")); (format!("Error: {error}"), false) }
     };
-    if let Some(note) = correction { result.push_str("\n"); result.push_str(&note); }
+    if let Some(note) = correction { result.push('\n'); result.push_str(&note); }
     let display = if name == "run_command" { command_preview(&result, 32_768) } else if name=="web_open" && success {crate::web_browse::page_excerpt(&result,job.activity_id,1,None,32768).unwrap_or_else(|_|crate::context::excerpt(&result,4096))} else { result.clone() };
     let _ = tx.send(Event::ToolFinished { id: job.activity_id, detail: display, success });
     JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":result}), success, image }
@@ -2577,14 +2577,13 @@ fn validate_command_arguments(program: &str, args: &[String]) -> Result<(), Stri
     }) {
         return Err("ISO images are not ZIP archives. Use an ISO-aware extractor such as 7z x or inspect with Windows tar -tf.".into());
     }
-    if name.eq_ignore_ascii_case("node") || name.eq_ignore_ascii_case("node.exe") {
-        if args.iter().any(|arg| arg == "--check-html")
+    if (name.eq_ignore_ascii_case("node") || name.eq_ignore_ascii_case("node.exe")) &&
+        (args.iter().any(|arg| arg == "--check-html")
             || (args.iter().any(|arg| matches!(arg.as_str(), "--check" | "-c"))
                 && args.iter().any(|arg| Path::new(arg).extension().and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))))
-        {
-            return Err("Node.js has no HTML syntax or rendering check. Use screenshot with the HTML path and optional expect_text. Node --check is for JavaScript only.".into());
-        }
+                    .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")))))
+    {
+        return Err("Node.js has no HTML syntax or rendering check. Use screenshot with the HTML path and optional expect_text. Node --check is for JavaScript only.".into());
     }
     Ok(())
 }
@@ -3636,14 +3635,14 @@ mod tests {
         assert!(validate_command_arguments("powershell", &["-Command".into(), "ZipFile::ExtractToDirectory('game.iso','extract')".into()]).is_err());
     }
 
+    #[cfg(feature = "browser-tests")]
     #[test]
-    #[ignore = "Runs a local model fixture and a real headless browser"]
     fn screenshot_turn_smoke() {
         use std::io::{BufRead, BufReader};
         let dir = std::env::temp_dir().join(format!("agenthera-turn-{}", crate::history::new_id()));
         fs::create_dir(&dir).unwrap();
         let listener = std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
-        let config = Config { workspace: dir.display().to_string(), vision: true, workspace_memory: false,
+        let config = Config { workspace: dir.display().to_string(), vision: true, workspace_memory: false, context_capacity: 16384,
             endpoint: format!("http://{}",listener.local_addr().unwrap()), max_rounds: 5, ..Default::default() };
         let model = thread::spawn(move || {
             let call = |name: &str,args: Value| json!({"tool_calls":[{"type":"function","id":name,
@@ -3691,7 +3690,7 @@ mod tests {
                         reply.send(true).unwrap();
                     }
                     Event::Screenshot { artifact, .. } => { assert!(artifact.color_image().is_ok()); image_received = true; }
-                    Event::ScreenshotVision { detail, .. } => { if detail.starts_with("Inference completed with screenshot") { inference_completed = true; } }
+                    Event::ScreenshotVision { detail, .. } if detail.starts_with("Inference completed with screenshot") => { inference_completed = true; }
                     _ => {}
                 }
             }
@@ -3699,9 +3698,9 @@ mod tests {
         });
         let result = run(&config, vec![json!({"role":"user","content":"Create a welcome page"})], &tx, &AtomicBool::new(false));
         drop(tx);
+        assert_eq!(result.as_deref(), Ok("Verified"));
         approvals.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
-        assert_eq!(result.unwrap(), "Verified");
         model.join().unwrap();
     }
 

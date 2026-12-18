@@ -78,7 +78,7 @@ impl Memory {
         match fs::create_dir(&dir) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}, Err(e) => return Err(e.to_string()) }
         let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
         if redirected(&meta) || !meta.is_dir() || dir.canonicalize().ok().as_deref() != Some(dir.as_path()) { return Err("Agent memory directory is redirected.".into()); }
-        let lock = fs::OpenOptions::new().read(true).write(true).create(true).open(safe_file(&dir, "agent-memory.lock")?).map_err(|e| e.to_string())?;
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(safe_file(&dir, "agent-memory.lock")?).map_err(|e| e.to_string())?;
         lock.try_lock().map_err(|_| "Workspace agent memory is in use by another process.")?;
         let path = safe_file(&dir, "agent.toml")?;
         let profile = match read(&path)? {

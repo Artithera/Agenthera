@@ -774,7 +774,8 @@ impl Editor {
                                                     egui::Label::new(RichText::new(label).color(
                                                         if selected { TEXT } else { MUTED },
                                                     ))
-                                                    .sense(egui::Sense::click()),
+                                                    .sense(egui::Sense::click())
+                                                    .selectable(false),
                                                 )
                                                 .clicked()
                                             {

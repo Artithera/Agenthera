@@ -683,7 +683,7 @@ impl Agenthera {
                     ui.add_enabled(!busy && !active, egui::Checkbox::new(
                         &mut self.runtime_settings.auto_inference, "Auto · Choose inference settings for me"));
                     if self.config.managed {
-                        muted(ui, "Auto checks the model and available memory at each load. It chooses context, placement, acceleration and sampling. Turn Auto off to restore your manual values.");
+                        muted(ui, "Auto checks the model and available memory at each load. It chooses placement, acceleration and sampling. Context can be automatic or set below.");
                         if active {
                             if ui.add_enabled(!busy && !self.runtime.stopping(), egui::Button::new("Unload to change mode")).clicked() {
                                 self.runtime.unload();
@@ -716,6 +716,44 @@ impl Agenthera {
                     });
                 }
                 if self.runtime_settings.auto_inference {
+                    if self.config.managed {
+                        let loaded_context = self.runtime.connection.as_ref().map(|c| c.context);
+                        group(ui, "Context", |ui| {
+                            let settings = &mut self.runtime_settings;
+                            let mut tokens = settings.auto_context.or(loaded_context).unwrap_or(8192).clamp(512, 262144);
+                            let mut automatic = settings.auto_context.is_none();
+                            ui.add_enabled_ui(!busy, |ui| {
+                                if ui.checkbox(&mut automatic, "Choose context automatically").changed() {
+                                    settings.auto_context = if automatic { None } else { Some(tokens) };
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Context tokens");
+                                    if ui.add(egui::DragValue::new(&mut tokens).range(512..=262144).speed(256)).changed() {
+                                        settings.auto_context = Some(tokens);
+                                    }
+                                    for preset in [4096, 8192, 16384, 32768] {
+                                        if ui.button(format!("{}K", preset / 1024)).clicked() {
+                                            settings.auto_context = Some(preset);
+                                        }
+                                    }
+                                });
+                            });
+                            muted(ui, "Editing the value fixes the context size. The model limit still applies. Auto selects a size from available memory when enabled.");
+                            if let Some(context) = loaded_context {
+                                muted(ui, format!("Currently loaded: {context} tokens. Changes apply after unloading and loading the model."));
+                            }
+                        });
+                    } else {
+                        group(ui, "Context", |ui| {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Context tokens");
+                                    ui.add(egui::DragValue::new(&mut self.config.context_capacity).range(512..=262144).speed(256));
+                                });
+                            });
+                            muted(ui, "Match the context window configured on the external server.");
+                        });
+                    }
                     if !self.config.managed {
                         group(ui, "Automatic sampling", |ui| {
                             ui.label(runtime::Automatic::external(self.config.context_capacity).summary(false));

@@ -20,7 +20,7 @@ fn name(path: &str) -> &str {
         .unwrap_or("Workspace")
 }
 
-fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> bool {
+fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), egui::Sense::click());
     if selected || response.hovered() {
@@ -53,12 +53,30 @@ fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> boo
         23.0,
         if selected { PURPLE } else { TEXT },
     );
-    child.label(RichText::new(label).size(13.0).color(if selected {
+    child.add(egui::Label::new(RichText::new(label).size(13.0).color(if selected {
         Color32::WHITE
     } else {
         TEXT
-    }));
-    response.clicked()
+    })).selectable(false));
+    response
+}
+
+fn tool_row(ui: &mut egui::Ui, label: &str, detail: &str, glyph: Glyph, active: bool) -> egui::Response {
+    ui.horizontal(|ui| {
+        icon(ui, glyph, 18.0, MUTED);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(egui::Label::new(RichText::new(label).size(13.0).color(if active {
+                TEXT
+            } else {
+                MUTED
+            })).selectable(false));
+            ui.add(egui::Label::new(RichText::new(detail).size(11.0).color(MUTED)).selectable(false));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            icon(ui, Glyph::Check, 15.0, if active { GREEN } else { MUTED });
+        });
+    }).response.interact(egui::Sense::click())
 }
 
 impl Agenthera {
@@ -79,7 +97,7 @@ impl Agenthera {
             .show(ui, |ui| {
                 let title = egui::Rect::from_min_size(
                     ui.min_rect().min,
-                    Vec2::new(ui.available_width(), 30.0),
+                    Vec2::new(122.0, 30.0),
                 );
                 let drag = ui.interact(
                     title,
@@ -96,7 +114,7 @@ impl Agenthera {
                 }
                 ui.horizontal(|ui| {
                     icon(ui, Glyph::Logo, 30.0, PURPLE);
-                    ui.label(RichText::new("Agenthera").size(18.0).strong());
+                    ui.add(egui::Label::new(RichText::new("Agenthera").size(18.0).strong()).selectable(false));
                     ui.add_space(10.0);
                     let locked = self.busy()
                         || self.rename.is_some()
@@ -227,11 +245,11 @@ impl Agenthera {
                     (Glyph::Bot, "Agents", Section::Agents),
                     (Glyph::Cube, "Models", Section::Models),
                 ] {
-                    if nav_item(ui, glyph, label, self.ide.section == section) {
+                    if nav_item(ui, glyph, label, self.ide.section == section).clicked() {
                         self.ide.section = section;
                     }
                 }
-                if nav_item(ui, Glyph::Settings, "Settings", false) {
+                if nav_item(ui, Glyph::Settings, "Settings", false).clicked() {
                     self.settings = true;
                 }
             });
@@ -333,30 +351,8 @@ impl Agenthera {
                     let active = self.config.web_browsing || !tool.starts_with("web_");
                     let (label, detail, glyph) = tool_label(tool, description);
                     ui.push_id(tool, |ui| {
-                        let response = ui
-                            .horizontal(|ui| {
-                                icon(ui, glyph, 18.0, MUTED);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(RichText::new(label).size(13.0).color(if active {
-                                        TEXT
-                                    } else {
-                                        MUTED
-                                    }));
-                                    ui.label(RichText::new(detail).size(11.0).color(MUTED));
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    icon(
-                                        ui,
-                                        Glyph::Check,
-                                        15.0,
-                                        if active { GREEN } else { MUTED },
-                                    );
-                                });
-                            })
-                            .response
-                            .on_hover_text(description);
-                        if response.interact(egui::Sense::click()).clicked() {
+                        let response = tool_row(ui, label, detail, glyph, active).on_hover_text(description);
+                        if response.clicked() {
                             self.ide.tool_detail = if self.ide.tool_detail.as_deref() == Some(tool)
                             {
                                 None
@@ -815,5 +811,41 @@ fn tool_label<'a>(name: &'a str, description: &'a str) -> (&'a str, &'a str, Gly
             description.split('.').next().unwrap_or(description),
             Glyph::Tools,
         ),
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use crate::ui::ui_test_support::{frame, pointer_button};
+
+    #[test]
+    fn navigation_text_accepts_clicks() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(app_fonts());
+        let draw = |ui: &mut egui::Ui| {
+            ui.set_width(88.0);
+            nav_item(ui, Glyph::Code, "Workspace", false)
+        };
+        let rect = frame(&ctx, vec![], draw).rect;
+        let text = egui::pos2(rect.center().x, rect.bottom() - 12.0);
+        assert!(!frame(&ctx, pointer_button(text, true), draw).clicked());
+        assert!(frame(&ctx, pointer_button(text, false), draw).clicked());
+    }
+
+    #[test]
+    fn tool_title_and_description_accept_clicks() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(app_fonts());
+        let draw = |ui: &mut egui::Ui| {
+            ui.set_width(260.0);
+            tool_row(ui, "Read File", "View file contents", Glyph::File, true)
+        };
+        let rect = frame(&ctx, vec![], draw).rect;
+        for y in [rect.top() + 7.0, rect.bottom() - 6.0] {
+            let text = egui::pos2(rect.left() + 65.0, y);
+            assert!(!frame(&ctx, pointer_button(text, true), draw).clicked());
+            assert!(frame(&ctx, pointer_button(text, false), draw).clicked());
+        }
     }
 }

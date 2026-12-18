@@ -2,7 +2,9 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7.
 
 use super::*;
-use crate::{agent, runtime};
+use crate::agent;
+#[cfg(feature = "local-model-tests")]
+use crate::runtime;
 use std::{fs, io::{BufRead, BufReader, Read, Write}, net::{TcpListener, TcpStream}, sync::Arc, time::Duration};
 
 fn launch(mut config: Config) -> (mpsc::Receiver<Event>, Arc<AtomicBool>, std::path::PathBuf) {
@@ -766,13 +768,13 @@ fn legacy_settings_stay_solo_and_team_preference_round_trips() {
     fs::remove_dir(dir).unwrap();
 }
 
+#[cfg(feature = "local-model-tests")]
 #[test]
-#[ignore = "Loads a local GGUF from AGENTHERA_TEST_MODEL using the managed runtime"]
 fn local_team_smoke() {
     let mut runtime = runtime::Runtime::default();
     runtime.load(runtime::Settings {
         model_path: std::env::var("AGENTHERA_TEST_MODEL").unwrap(),
-        auto_projector: false, mtp: false, gpu_layers: 28, ..Default::default()
+        auto_projector: false, mtp: false, gpu_layers: 28, context: 8192, ..Default::default()
     });
     while runtime.active() && runtime.connection.is_none() {
         thread::sleep(Duration::from_millis(100));

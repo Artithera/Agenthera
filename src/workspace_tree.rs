@@ -183,7 +183,7 @@ impl WorkspaceTree {
             let color = if entry.directory { egui::Color32::from_rgb(155, 164, 186) }
                 else if entry.name.ends_with(".rs") { egui::Color32::from_rgb(248, 145, 86) } else { crate::ui::MUTED };
             icon(&mut row, glyph, 17.0, color);
-            row.add(egui::Label::new(if entry.link { format!("{} [link]", entry.name) } else { entry.name.clone() }).truncate());
+            row.add(egui::Label::new(if entry.link { format!("{} [link]", entry.name) } else { entry.name.clone() }).truncate().selectable(false));
             let response = response.on_hover_text(relative.display().to_string());
             if response.clicked() {
                 if entry.directory {
@@ -211,6 +211,41 @@ impl WorkspaceTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::ui_test_support::{frame, pointer_button};
+
+    #[test]
+    fn file_and_folder_names_accept_clicks() {
+        for directory in [false, true] {
+            let root = PathBuf::from("workspace");
+            let path = root.join(if directory { "example folder" } else { "example.rs" });
+            let mut tree = WorkspaceTree::default();
+            tree.children.insert(root.clone(), Ok(Arc::new(vec![Entry {
+                path: path.clone(),
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                directory,
+                link: false,
+            }])));
+            tree.children.insert(path.clone(), Ok(Arc::new(vec![])));
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::ui::app_fonts());
+            let mut draw = |ui: &mut egui::Ui| {
+                ui.set_width(260.0);
+                let origin = ui.min_rect().min;
+                let mut opened = None;
+                tree.ide_children(ui, &root, &root, None, &mut opened);
+                (origin, opened)
+            };
+            let (origin, _) = frame(&ctx, vec![], &mut draw);
+            let text = origin + egui::vec2(75.0, 13.0);
+            frame(&ctx, pointer_button(text, true), &mut draw);
+            let (_, opened) = frame(&ctx, pointer_button(text, false), &mut draw);
+            if directory {
+                assert!(tree.expanded.contains(&path));
+            } else {
+                assert_eq!(opened.as_ref(), Some(&path));
+            }
+        }
+    }
     #[test]
     fn reveals_file_ancestors() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();

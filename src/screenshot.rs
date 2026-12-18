@@ -839,7 +839,7 @@ mod tests {
     fn screenshot_artifact_roundtrips_and_rejects_bad_dimensions() {
         let artifact = Preview::test_image().artifact().unwrap();
         let mut restored: ScreenshotArtifact = serde_json::from_slice(&serde_json::to_vec(&artifact).unwrap()).unwrap();
-        assert_eq!(restored.color_image().unwrap().size(), [2, 2]);
+        assert_eq!(restored.color_image().unwrap().resolution(), [2, 2]);
         restored.width = 3;
         assert!(restored.color_image().is_err());
         restored.width = 2048;
@@ -969,8 +969,8 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "browser-tests")]
     #[test]
-    #[ignore = "Requires an installed browser"]
     fn browser_matches_delayed_normalized_text_below_viewport() {
         let site = Site::new();
         fs::write(site.file(), r#"<!doctype html><body style="margin:0;height:1600px;background:linear-gradient(white,blue)"><p style="margin-top:1200px" id="message">Loading</p><script>setTimeout(()=>document.getElementById('message').innerText='WELCOME\u00a0\n HOME', 1000)</script></body>"#).unwrap();
@@ -979,8 +979,8 @@ mod tests {
         assert!(capture.report.unwrap().contains("Rendered text assertion passed"));
     }
 
+    #[cfg(feature = "browser-tests")]
     #[test]
-    #[ignore = "Requires an installed browser"]
     fn browser_smoke() {
         let site = Site::new();
         let opts = Options::parse(

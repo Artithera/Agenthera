@@ -133,11 +133,10 @@ fn validate(rules: &Rules) -> Result<(), String> {
             return Err("Rule exceeds size limits.".into());
         }
         for path in &rule.watch { safe_relative(path)?; }
-        if !rule.variable.is_empty() {
-            if rule.propose_edits || !rule.variable.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') ||
-                variables.insert(rule.variable.as_str(), rule).is_some() {
-                return Err("Variables require unique alphanumeric names and a read-only producer.".into());
-            }
+        if !rule.variable.is_empty() && (rule.propose_edits ||
+            !rule.variable.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') ||
+            variables.insert(rule.variable.as_str(), rule).is_some()) {
+            return Err("Variables require unique alphanumeric names and a read-only producer.".into());
         }
     }
     fn visit<'a>(rule: &'a Rule, producers: &HashMap<&'a str, &'a Rule>, active: &mut HashSet<&'a str>, done: &mut HashSet<&'a str>) -> Result<(), String> {
@@ -265,7 +264,7 @@ impl Store {
         if linked(&fs::symlink_metadata(&dir).map_err(|e| e.to_string())?) || dir.canonicalize().ok().as_deref() != Some(dir.as_path()) { return Err("Semantic storage is redirected.".into()); }
         let lock = dir.join("semantic.lock");
         if fs::symlink_metadata(&lock).is_ok_and(|m| linked(&m) || !m.is_file()) { return Err("Invalid semantic lock file.".into()); }
-        let file = fs::OpenOptions::new().read(true).write(true).create(true).open(lock).map_err(|e| e.to_string())?;
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock).map_err(|e| e.to_string())?;
         file.try_lock().map_err(|_| "Another Agenthera instance owns this workspace's Semantic Engine.")?;
         Ok(Self { root, dir, _lock: file })
     }
@@ -842,11 +841,12 @@ impl Engine {
                         ui.weak(format!("{} · {} ms · {}{} output tok · {} total tok", job.reason, job.elapsed_ms, if job.estimated { "~" } else { "" }, job.output_tokens, job.tokens));
                         ui.weak(format!("{} B context · {} B read", job.context_bytes, job.read_bytes));
                         if !job.result.is_empty() { ui.label(&job.result); }
-                        if job.status == Status::Queued || job.status == Status::Running {
-                            if ui.button("Cancel").clicked() { self.send(Command::Cancel(job.id)); }
+                        if (job.status == Status::Queued || job.status == Status::Running) && ui.button("Cancel").clicked() {
+                            self.send(Command::Cancel(job.id));
                         }
-                        if matches!(job.status, Status::Failed | Status::Interrupted | Status::Cancelled | Status::Completed | Status::Rejected) {
-                            if ui.button("Run rule again").clicked() { self.send(Command::Run(job.rule.clone())); }
+                        if matches!(job.status, Status::Failed | Status::Interrupted | Status::Cancelled | Status::Completed | Status::Rejected)
+                            && ui.button("Run rule again").clicked() {
+                            self.send(Command::Run(job.rule.clone()));
                         }
                         if matches!(job.status, Status::Pending | Status::RecoveryRequired | Status::Conflict) {
                             ui.strong(if job.status == Status::Pending { "Review all proposed changes before applying" } else { "Review saved contents before authorizing rollback" });
@@ -972,7 +972,7 @@ mod tests {
         let store = Store::open(root.clone()).unwrap();
         fs::write(root.join("a.rs"), "after").unwrap();
         let edit = Edit { path: "a.rs".into(), before: "before".into(), after: "after".into() };
-        rollback(&store, &[edit.clone()]).unwrap();
+        rollback(&store, std::slice::from_ref(&edit)).unwrap();
         assert_eq!(fs::read_to_string(root.join("a.rs")).unwrap(), "before");
         fs::write(root.join("a.rs"), "foreign").unwrap();
         assert!(rollback(&store, &[edit]).is_err());

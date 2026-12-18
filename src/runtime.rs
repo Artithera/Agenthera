@@ -64,6 +64,8 @@ pub struct Settings {
     pub mtp: bool,
     pub mtp_draft: u32,
     pub context: u32,
+    /// Optional context override while other inference settings remain automatic.
+    pub auto_context: Option<u32>,
     pub gpu_layers: u32,
     pub auto_fit: bool,
     pub fit_margin: u32,
@@ -146,7 +148,7 @@ impl Default for Settings {
             executable: default_executable(), devices: String::new(),
             model_dir: "models".into(), model_path: String::new(), projector_path: String::new(),
             auto_projector: true, projector_cpu: false, mtp: true, mtp_draft: 3,
-            context: 4096, gpu_layers: 99,
+            context: 4096, auto_context: None, gpu_layers: 99,
             auto_fit: false, fit_margin: 1024, experts: ExpertPlacement::Default,
             cpu_expert_layers: 28, expert_cache_mib: 0, expert_cpu_percent: 0,
             cpu_kv: false, micro_batch: 0, prompt_threads: 0,
@@ -288,7 +290,7 @@ fn read_gguf_info(path: &Path, identify_only: bool) -> Result<GgufInfo, String> 
         let mut b = vec![0;n as usize]; r.read_exact(&mut b)?;
         String::from_utf8(b).map_err(std::io::Error::other)
     }
-    fn width(t: u32) -> Option<u64> { match t { 0|1|7 => Some(1), 2|3 => Some(2), 4|5|6 => Some(4), 10|11|12 => Some(8), _ => None } }
+    fn width(t: u32) -> Option<u64> { match t { 0|1|7 => Some(1), 2|3 => Some(2), 4..=6 => Some(4), 10..=12 => Some(8), _ => None } }
     let read = (|| -> std::io::Result<GgufInfo> {
         let mut magic = [0;4]; reader.read_exact(&mut magic)?;
         if &magic != b"GGUF" || !matches!(u32le(&mut reader)?, 2|3) { return Err(std::io::Error::other("Unsupported GGUF header")); }

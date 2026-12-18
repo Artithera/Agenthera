@@ -78,16 +78,15 @@ impl Automatic {
         }
         let size = bytes.div_ceil(1024 * 1024);
         let headroom = free.unwrap_or(0).saturating_sub(size);
-        let target = match headroom {
-            4096.. => 32768,
-            1024.. => 16384,
-            _ => 8192,
+        let recommended = if info.context_length == 0 { 8192 } else {
+            match headroom {
+                4096.. => 32768,
+                1024.. => 16384,
+                _ => 8192,
+            }
         };
-        s.context = if info.context_length == 0 {
-            8192
-        } else {
-            target.min(info.context_length) as u32
-        };
+        let target = s.auto_context.unwrap_or(recommended).clamp(512, 262144);
+        s.context = if info.context_length == 0 { target } else { u64::from(target).min(info.context_length) as u32 };
         let logical = thread::available_parallelism().map_or(4, |n| n.get().min(256) as u32);
         s.threads = logical.div_ceil(2);
         s.prompt_threads = logical;
@@ -279,6 +278,36 @@ mod tests {
     }
 
     #[test]
+    fn automatic_context_override_is_persistent_and_bounded() {
+        let legacy: Settings = serde_json::from_str(r#"{"auto_inference":true,"context":24576}"#).unwrap();
+        assert_eq!(legacy.auto_context, None);
+        let saved = Settings { auto_context: Some(12288), ..legacy };
+        let mut settings: Settings = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let mut info = GgufInfo { context_length: 16384, ..Default::default() };
+        let automatic = Automatic::local(&mut settings, &info, 1024, Some(16384), false).unwrap();
+        assert_eq!(settings.context, 12288);
+        let mut config = Config::default();
+        automatic.apply(&mut config);
+        assert_eq!(config.max_tokens, 3072);
+
+        info.context_length = 8192;
+        Automatic::local(&mut settings, &info, 1024, None, false).unwrap();
+        assert_eq!(settings.context, 8192);
+        assert_eq!(settings.auto_context, Some(12288));
+
+        info.context_length = 0;
+        settings.auto_context = Some(0);
+        Automatic::local(&mut settings, &info, 1024, Some(16384), false).unwrap();
+        assert_eq!(settings.context, 512);
+        settings.auto_context = Some(u32::MAX);
+        Automatic::local(&mut settings, &info, 1024, None, false).unwrap();
+        assert_eq!(settings.context, 262144);
+        settings.auto_context = None;
+        Automatic::local(&mut settings, &info, 1024, Some(16384), false).unwrap();
+        assert_eq!(settings.context, 8192);
+    }
+
+    #[test]
     fn external_sampling_keeps_server_and_agent_settings() {
         let mut c = Config {
             managed: false,
@@ -306,8 +335,8 @@ mod tests {
         assert_eq!(selected_memory(&devices, &["none"]), None);
     }
 
+    #[cfg(feature = "local-model-tests")]
     #[test]
-    #[ignore = "Loads AGENTHERA_TEST_MODEL through the local managed runtime"]
     fn local_auto_inference() {
         let mut runtime = crate::runtime::Runtime::default();
         runtime.load(Settings {

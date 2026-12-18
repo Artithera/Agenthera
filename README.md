@@ -92,6 +92,8 @@ For example:
 
 > Find the application entry point. Explain what runs at startup, cite the files you read, and leave the source unchanged.
 
+In **Settings → Inference**, Auto can choose the managed model context size or use a token count you enter. The model limit still applies. Changes take effect the next time the model loads.
+
 ## Safety and permissions
 
 Agenthera's tools can read and modify project files and execute commands. Understand the execution boundary before approving work:
@@ -122,6 +124,12 @@ The README covers the initial setup and essential safety boundaries. Use the [pr
 | [Rule configuration](https://github.com/Artithera/Agenthera/wiki/Rule-Configuration) | Rule files, triggers, and configuration |
 | [Troubleshooting](https://github.com/Artithera/Agenthera/wiki/Troubleshooting) | Model compatibility, tool calling, runtime failures |
 | [Development](https://github.com/Artithera/Agenthera/wiki/Development) | Architecture, builds, tests, diagnostics |
+
+## Integration tests
+
+The browser tests require an installed supported browser. Run them with `cargo test --locked --features browser-tests`.
+
+The local model tests require the managed runtime and a GGUF path in `AGENTHERA_TEST_MODEL`. Run them with `cargo test --locked --features local-model-tests -- --test-threads=1`. To run both groups, use `--all-features` and the same environment variable.
 
 ## Contributing and licensing
 

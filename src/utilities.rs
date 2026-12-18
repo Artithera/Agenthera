@@ -193,8 +193,7 @@ impl Number {
     fn render(self) -> String {
         match self {
             Self::Int(n) => n.to_string(),
-            Self::Float(n) if n == 0.0 => "0".into(),
-            Self::Float(n) => n.to_string(),
+            Self::Float(n) => if n == 0.0 { "0".into() } else { n.to_string() },
         }
     }
 }
