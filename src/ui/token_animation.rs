@@ -53,7 +53,7 @@ impl Animation {
             if pending { ui.ctx().request_repaint_after(Duration::from_millis(16)); }
             return false;
         }
-        let Some(start) = plain_tail(text) else { return false; };
+        let Some(start) = plain_body(text) else { return false; };
         let paragraph = &text[start..];
         let active: Vec<_> = self.active.iter().filter(|a| a.range.start >= start &&
             text.get(a.range.clone()) == Some(a.token.text.as_str()) &&
@@ -134,35 +134,26 @@ impl Animation {
     }
 }
 
-fn plain_tail(text: &str) -> Option<usize> {
+fn plain_body(text: &str) -> Option<usize> {
     use pulldown_cmark::{Event, Tag, TagEnd};
+    // Keep the custom renderer limited to literal prose, but allow paragraph
+    // breaks and soft wraps so a buffered replay can animate the whole answer.
+    if text.trim_start() != text || text.contains(['\\r', '\\t']) || text.contains("  ")
+        || text.contains(['<', '>', '\\u{60}', '\\\\', '[', ']', '*', '_', '~']) {
+        return None;
+    }
     let mut depth = 0usize;
-    let mut current = None;
-    let mut last = None;
+    let mut saw_text = false;
     for (event, span) in super::team_markdown_parser(text).into_offset_iter() {
         match event {
-            Event::Start(tag) => {
-                if depth == 0 && matches!(tag, Tag::Paragraph) { current = Some(span.start); }
-                else { current = None; }
-                depth += 1;
-            }
-            Event::End(tag) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    last = if matches!(tag, TagEnd::Paragraph) { current.take() } else { None };
-                }
-            }
-            Event::Text(value) if depth == 1 && current.is_some() && text.get(span.clone()) == Some(value.as_ref()) => {}
-            _ => { current = None; last = None; }
+            Event::Start(Tag::Paragraph) if depth == 0 => depth = 1,
+            Event::End(TagEnd::Paragraph) if depth == 1 => depth = 0,
+            Event::Text(value) if depth == 1 && text.get(span.clone()) == Some(value.as_ref()) => saw_text = true,
+            Event::SoftBreak if depth == 1 => {}
+            _ => return None,
         }
     }
-    let start = last?;
-    let tail = &text[start..];
-    // Markdown collapses some whitespace. Avoid a raw-text view when the
-    // literal layout may differ from the normal viewer.
-    if tail.trim_start() != tail || tail.contains(['\n', '\r', '\t']) ||
-        tail.contains("  ") || tail.contains(['<', '>', '\u{60}', '\\', '[', ']', '*', '_', '~']) { return None; }
-    Some(start)
+    (depth == 0 && saw_text).then_some(0)
 }
 
 #[cfg(test)]
@@ -172,11 +163,12 @@ mod tests {
 
     #[test]
     fn prose_only_and_no_unclosed_code() {
-        assert_eq!(plain_tail("Hello world."), Some(0));
+        assert_eq!(plain_body("Hello world."), Some(0));
+        assert_eq!(plain_body("First paragraph.\\n\\nSecond paragraph."), Some(0));
         assert_eq!(plain_tail("# Title\n\nHello world."), Some(9));
-        assert_eq!(plain_tail("Hello **world**."), None);
+        assert_eq!(plain_body("Hello **world**."), None);
         assert_eq!(plain_tail("~~~rust\n\nHello world."), None);
-        assert_eq!(plain_tail("- Hello world."), None);
+        assert_eq!(plain_body("- Hello world."), None);
     }
 
     #[test]
