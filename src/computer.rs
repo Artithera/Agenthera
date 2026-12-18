@@ -356,7 +356,8 @@ fn key_code(name: &str) -> Result<u32,String> {
 
 #[cfg(target_os = "linux")]
 fn key_code(name: &str) -> Result<u32,String> {
-    let n = match name.to_ascii_lowercase().as_str() {
+    let lower = name.to_ascii_lowercase();
+    let n = match lower.as_str() {
         "ctrl"|"control"=>"Control_L","shift"=>"Shift_L","alt"=>"Alt_L","win"|"meta"=>"Super_L",
         "enter"|"return"=>"Return","esc"|"escape"=>"Escape","backspace"=>"BackSpace","delete"|"del"=>"Delete",
         "pageup"=>"Page_Up","pagedown"=>"Page_Down","left"=>"Left","right"=>"Right","up"=>"Up","down"=>"Down",
@@ -365,10 +366,10 @@ fn key_code(name: &str) -> Result<u32,String> {
         "f7"=>"F7","f8"=>"F8","f9"=>"F9","f10"=>"F10","f11"=>"F11","f12"=>"F12",
         other=>other,
     };
-    let name = CString::new(n).map_err(|_| "Invalid key name.")?;
+    let key_name = CString::new(n).map_err(|_| "Invalid key name.")?;
     unsafe {
         let d = open_x11()?;
-        let sym = XStringToKeysym(name.as_ptr());
+        let sym = XStringToKeysym(key_name.as_ptr());
         let code = if sym == 0 { 0 } else { XKeysymToKeycode(d,sym) };
         XCloseDisplay(d);
         if code == 0 { Err(format!("Unsupported X11 key: {n}.")) } else { Ok(code as u32) }
