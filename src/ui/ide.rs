@@ -1149,8 +1149,8 @@ mod tests {
         let mut live = LiveFile::new(begin);
         live.change(Change { range: 0..3, text: "ONE".into(), revision: 2 });
         assert!(live.invalid);
-        assert_eq!(live.file.text, "one\\ntwo\\n");
-        assert_eq!(live.raw, "one\\ntwo\\n");
+        assert_eq!(live.file.text, "one\ntwo\n");
+        assert_eq!(live.raw, "one\ntwo\n");
     }
 
     #[test]
