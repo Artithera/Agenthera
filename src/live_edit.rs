@@ -538,12 +538,17 @@ impl Buffer {
     }
 }
 
-fn code_source(path: &Path) -> bool {
+pub(crate) fn code_source(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-        "rs" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "py" | "go" | "java"
-            | "kt" | "kts" | "cs" | "c" | "h" | "cc" | "cpp" | "hpp" | "swift"
-            | "php" | "rb" | "scala" | "ex" | "exs" | "vue" | "svelte"
+        "rs" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts"
+            | "py" | "pyi" | "go" | "java" | "kt" | "kts" | "cs"
+            | "c" | "h" | "cc" | "hh" | "cpp" | "hpp" | "cxx" | "hxx"
+            | "swift" | "php" | "rb" | "scala" | "ex" | "exs" | "vue" | "svelte"
+            | "sh" | "bash" | "zsh" | "ps1" | "psm1" | "lua" | "dart" | "sql"
+            | "erl" | "hrl" | "hs" | "lhs" | "ml" | "mli" | "pl" | "pm" | "jl"
+            | "clj" | "cljs" | "cljc" | "vb" | "sol" | "wgsl" | "glsl"
+            | "vert" | "frag" | "geom" | "tesc" | "tese" | "comp" | "fs" | "fsx"
     )
 }
 

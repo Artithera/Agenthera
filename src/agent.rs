@@ -245,8 +245,8 @@ fn tools() -> Vec<Value> {
                 "strategy":{"type":"string","enum":["auto","full","incremental"],"description":"Default auto. Incremental emits strict JSON objects with start, end and text, one per line. Use full only when the complete file fits."},
                 "start_line":{"type":"integer","minimum":1,"description":"Optional first original source line to include."},
                 "end_line":{"type":"integer","minimum":1,"description":"Optional last original source line to include, inclusive."}}), &["path","instruction"]),
-        tool("write_file", "Create a new file and missing parent directories (512 KiB max). This tool never overwrites. For substantive source-code files, ALWAYS use instruction, not content, to spawn a coding subagent automatically using the main model by default or a configured coding-profile override. Use content only for small static text, simple assets or non-code files. Before creating, use list_files when existence is uncertain. If the target exists, read_file it and use apply_anchored for a small exact change or live_edit for a substantial source-code change; never retry write_file for an existing path. Provide path, language, and exactly one of content or instruction.",
-            json!({"path":path,"language":language,"expand_utilities":{"type":"boolean","description":"Expand inline utility calls before writing. Default false."},"instruction":{"type":"string","description":"Describe a substantive new source file to generate. This automatically spawns a coding subagent using the main model by default; configured coding profiles override it. Prefer this over content for source code."},"content":{"type":"string","description":"Complete contents for a new file only; existing files are never overwritten."}}), &["path","language"]),
+        tool("write_file", "Create a new file and missing parent directories (512 KiB max). This tool never overwrites. Put path first: Agenthera checks the target as soon as the filename is complete and rejects existing files before accepting generated contents. For substantive source-code files, use instruction to spawn a general-purpose coding subagent; content is reserved for small static text, simple assets and non-code files. Existing files must be read and edited with apply_anchored or live_edit. Provide path and exactly one of content or instruction; language is optional metadata.",
+            json!({"path":path,"language":language,"expand_utilities":{"type":"boolean","description":"Optional source-language metadata; never required for coding subagent dispatch."},"instruction":{"type":"string","description":"Describe substantive new source code to generate. A general-purpose coding subagent is always spawned; the configured main model is used by default."},"content":{"type":"string","description":"Complete contents for a new static or non-code file only; existing files are never overwritten."}}), &["path"]),
         tool("run_command", if cfg!(windows) { r#"Run native Windows command after independent review. Bash example: program="bash", args=["-c","pwd"]."# } else { r#"Run offline sandbox command after independent review. Bash example: program="bash", args=["-c","pwd"]."# },
             json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Arguments ONLY, never repeat program. Raw strings; quote inside scripts only."},"cwd":{"type":"string","description":"Workspace-relative cwd. Defaults to active project root, else workspace root. Use . for workspace root."},"allow_reextract":{"type":"boolean","description":"Top-level boolean for intentional fresh extraction only (purpose=change); never a CLI argument or guard bypass."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
         tool("web_search","Search public web for current information. Returns URLs and snippets; open sources.",json!({"query":{"type":"string"}}),&["query"]),
@@ -634,14 +634,10 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         if token_probabilities {
             set_token_probability_options(&mut request, config.managed);
             if config.managed {
-                // llama.cpp stores probability output for streamed generation, but
-                // omits it from streamed Chat Completions chunks. Request the final
-                // non-streaming payload, then replay its real token probabilities.
-                request["stream"] = json!(false);
-                if let Some(fields) = request.as_object_mut() {
-                    fields.remove("stream_options");
-                }
-                status(tx, "Generating response for token playback; visual replay starts after generation completes.");
+                // Keep tool calls streamed so write_file can reject an existing
+                // target as soon as its path is complete. Managed llama.cpp does
+                // not include token probabilities in streamed chat chunks.
+                status(tx, "Keeping streamed tool validation active; managed token probability playback is unavailable for tool-enabled requests.");
             }
         }
         let request_started = Instant::now();
@@ -705,6 +701,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let mut tool_ids = [0u64; 16];
         let preview_ids: [std::cell::Cell<u64>; 16] = std::array::from_fn(|_| std::cell::Cell::new(0));
         let mut file_previews = FilePreviews::new(tx);
+        let mut write_preflights = WriteFilePreflights::default();
         let mut preflights: [crate::source::Preflight; 16] = std::array::from_fn(|_| Default::default());
         let decoded = stream::read_agent_with_probabilities(response.into_reader(), is_sse, cancel, !batching, |reasoning, text| {
             if !text.is_empty() && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
@@ -715,6 +712,11 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             preview_ids[index].set(tool_ids[index]);
             let _ = tx.send(Event::ToolDraft { id: tool_ids[index], name: name.to_owned(), arguments: arguments.to_owned(), at: Instant::now() });
         }, |index, name, raw| {
+            if name == "write_file" {
+                if let Some(rejection) = write_preflights.scan(index, raw, &root)? {
+                    return Ok(Some(rejection));
+                }
+            }
             // Geometry is validated for every stream. Only sequential chat
             // calls can attest the current on-disk snapshot before execution.
             if name == "apply_anchored" {
@@ -729,7 +731,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             if config.semantic.is_none() && matches!(name, "apply_anchored" | "write_file") {
                 file_previews.scan(index, preview_ids[index].get(), name, raw, &root);
             }
-            Ok(())
+            Ok(None)
         }, |tokens| {
             if token_probabilities && !tokens.is_empty() {
                 let _ = tx.send(Event::TokenProbabilities { tokens, at: Instant::now() });
@@ -800,8 +802,18 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             budget = configured_budget;
             recovery_hint.clear();
         }
+        for index in &completion.discarded_call_indices {
+            if let Some(id) = tool_ids.get(*index).copied().filter(|id| *id != 0) {
+                let _ = tx.send(Event::ToolFinished {
+                    id,
+                    detail: "Tool call discarded because an earlier write_file target already exists; no action was executed.".into(),
+                    success: false,
+                });
+            }
+        }
         let answer = completion.answer;
         let calls = completion.calls;
+        let call_indices = completion.call_indices;
         if calls.is_empty() {
             if !answer.trim().is_empty() {
                 if let Some(missing) = verification.missing() {
@@ -832,7 +844,8 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let _ = tx.send(Event::RoundTools);
         messages.push(json!({"role":"assistant","content":if answer.is_empty() { Value::Null } else { json!(answer) },"tool_calls":calls}));
         let jobs = calls.into_iter().enumerate().map(|(index, call)| {
-            let activity_id = if tool_ids[index] == 0 { NEXT_TOOL.fetch_add(1, Ordering::Relaxed) } else { tool_ids[index] };
+            let tool_index = call_indices.get(index).copied().unwrap_or(index);
+            let activity_id = if tool_ids[tool_index] == 0 { NEXT_TOOL.fetch_add(1, Ordering::Relaxed) } else { tool_ids[tool_index] };
             let id = call["id"].as_str().ok_or("Tool call has no ID.")?.to_owned();
             let name = call["function"]["name"].as_str().ok_or("Tool call has no name.")?.to_owned();
             let args = if !definitions.iter().any(|t| t["function"]["name"].as_str() == Some(name.as_str())) {
@@ -2148,6 +2161,37 @@ impl FilePreview {
     }
 }
 
+
+#[derive(Default)]
+struct WriteFilePreflights {
+    drafts: [crate::live_draft::Draft; 16],
+}
+
+impl WriteFilePreflights {
+    fn scan(&mut self, index: usize, raw: &str, root: &Path) -> Result<Option<Value>, String> {
+        loop {
+            let parts = self.drafts[index].scan(raw, "content")?;
+            for part in parts {
+                if let crate::live_draft::Part::Path(path) = part {
+                    let target = match writable(root, &path) {
+                        Ok(target) => target,
+                        Err(error) if error.starts_with("Refusing to write a ") => {
+                            return Ok(Some(json!({"path": path})));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    match fs::symlink_metadata(&target) {
+                        Ok(_) => return Ok(Some(json!({"path": path}))),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(format!("Cannot inspect write target {}: {error}", display_path(&target))),
+                    }
+                }
+            }
+            if !self.drafts[index].has_pending(raw) { return Ok(None); }
+        }
+    }
+}
+
 // Tool arguments are previews only. The completed call is validated again and
 // the final document replaces this draft before the user can approve it.
 struct FilePreviews<'a> {
@@ -2198,28 +2242,32 @@ impl<'a> FilePreviews<'a> {
     fn scan(&mut self, index: usize, id: u64, name: &str, raw: &str, root: &Path) {
         if self.disabled[index] { return; }
         let field = if name == "apply_anchored" { "text" } else { "content" };
-        let Ok(parts) = self.drafts[index].scan(raw, field) else { self.disabled[index] = true; return; };
-        for part in parts {
-            match part {
-                crate::live_draft::Part::Start(fields) => {
-                    self.sessions[index] = self.open(id, name, fields, root);
-                    if self.sessions[index].is_none() { self.disabled[index] = true; }
-                }
-                crate::live_draft::Part::Text(text) => {
-                    if let Some(session) = &mut self.sessions[index] {
-                        session.size = session.size.saturating_add(text.len());
-                        if session.size > WRITE_LIMIT { self.disabled[index] = true; return; }
-                        session.pending.push_str(&text);
-                        // Publish every decoded argument fragment. The center
-                        // editor is the live working document, not a delayed
-                        // 2 KiB preview of the eventual patch.
-                        session.flush(self.tx);
+        loop {
+            let Ok(parts) = self.drafts[index].scan(raw, field) else { self.disabled[index] = true; return; };
+            for part in parts {
+                match part {
+                    crate::live_draft::Part::Path(_) => {}
+                    crate::live_draft::Part::Start(fields) => {
+                        self.sessions[index] = self.open(id, name, fields, root);
+                        if self.sessions[index].is_none() { self.disabled[index] = true; }
+                    }
+                    crate::live_draft::Part::Text(text) => {
+                        if let Some(session) = &mut self.sessions[index] {
+                            session.size = session.size.saturating_add(text.len());
+                            if session.size > WRITE_LIMIT { self.disabled[index] = true; return; }
+                            session.pending.push_str(&text);
+                            // Publish every decoded argument fragment. The center
+                            // editor is the live working document, not a delayed
+                            // 2 KiB preview of the eventual patch.
+                            session.flush(self.tx);
+                        }
+                    }
+                    crate::live_draft::Part::End => {
+                        if let Some(session) = &mut self.sessions[index] { session.flush(self.tx); }
                     }
                 }
-                crate::live_draft::Part::End => {
-                    if let Some(session) = &mut self.sessions[index] { session.flush(self.tx); }
-                }
             }
+            if !self.drafts[index].has_pending(raw) { break; }
         }
     }
 }
@@ -2312,43 +2360,32 @@ impl Drop for CodingPermit {
     }
 }
 
-fn coding_model_for_path(config: &Config, path: &Path) -> Option<(Config, String, String, bool)> {
-    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (language, specific) = match extension.as_str() {
-        "rs" => ("Rust", Some(&config.coding_rust)),
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => ("JavaScript / TypeScript", Some(&config.coding_javascript)),
-        "py" | "pyi" => ("Python", Some(&config.coding_python)),
-        "go" => ("Go", None),
-        "java" => ("Java", None),
-        "kt" | "kts" => ("Kotlin", None),
-        "swift" => ("Swift", None),
-        "c" | "h" | "cc" | "hh" | "cpp" | "hpp" | "cxx" | "hxx" => ("C / C++", None),
-        "cs" => ("C#", None),
-        "fs" | "fsx" => ("F#", None),
-        "rb" => ("Ruby", None),
-        "php" => ("PHP", None),
-        "scala" => ("Scala", None),
-        "sh" | "bash" | "zsh" => ("Shell", None),
-        "ps1" | "psm1" => ("PowerShell", None),
-        "lua" => ("Lua", None),
-        "dart" => ("Dart", None),
-        "sql" => ("SQL", None),
-        "ex" | "exs" => ("Elixir", None),
-        "erl" | "hrl" => ("Erlang", None),
-        "hs" | "lhs" => ("Haskell", None),
-        "ml" | "mli" => ("OCaml", None),
-        "pl" | "pm" => ("Perl", None),
-        "r" => ("R", None),
-        "jl" => ("Julia", None),
-        "clj" | "cljs" | "cljc" => ("Clojure", None),
-        "vb" => ("Visual Basic", None),
-        "sol" => ("Solidity", None),
-        "wgsl" | "glsl" | "vert" | "frag" | "geom" | "tesc" | "tese" | "comp" => ("Shader", None),
-        "tf" | "nix" => ("Infrastructure", None),
-        _ => return None,
-    };
 
-    let profile = specific
+fn source_language(language: &str) -> bool {
+    matches!(language.trim().to_ascii_lowercase().as_str(),
+        "rust" | "rs" | "javascript" | "js" | "jsx" | "typescript" | "ts" | "tsx"
+        | "python" | "py" | "go" | "java" | "kotlin" | "kt" | "swift" | "c" | "c++"
+        | "cpp" | "c#" | "csharp" | "ruby" | "rb" | "php" | "scala" | "shell" | "bash"
+        | "powershell" | "ps1" | "lua" | "dart" | "sql" | "elixir" | "haskell" | "ocaml"
+        | "perl" | "r" | "julia" | "clojure" | "solidity" | "wgsl" | "glsl" | "vue" | "svelte")
+}
+
+fn write_file_requires_instruction(path: &Path, args: &Value) -> bool {
+    crate::live_edit::code_source(path)
+        || args["language"].as_str().is_some_and(source_language)
+}
+
+fn coding_model_for_path(config: &Config, path: &Path) -> Result<(Config, String, bool), String> {
+    // Coding agents are general-purpose. A language profile only selects a
+    // compatible model endpoint; it never controls whether a subagent exists.
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let legacy_profile = match extension.as_str() {
+        "rs" => Some(&config.coding_rust),
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Some(&config.coding_javascript),
+        "py" | "pyi" => Some(&config.coding_python),
+        _ => None,
+    };
+    let profile = legacy_profile
         .filter(|profile| !profile.model.trim().is_empty())
         .or_else(|| (!config.coding_default.model.trim().is_empty()).then_some(&config.coding_default));
     let (specialist, model, uses_main_model) = if let Some(profile) = profile {
@@ -2364,26 +2401,21 @@ fn coding_model_for_path(config: &Config, path: &Path) -> Option<(Config, String
         let model = profile.model.trim().to_owned();
         specialist.model = model.clone();
         if let Ok(key) = std::env::var("AGENTHERA_CODING_API_KEY") {
-            if !key.trim().is_empty() {
-                specialist.api_key = Some(key);
-            }
+            if !key.trim().is_empty() { specialist.api_key = Some(key); }
         }
         (specialist, model, false)
     } else {
         let model = config.model.trim();
         if model.is_empty() {
-            return None;
+            return Err("Cannot start coding subagent: configure a main model ID or a general-purpose coding model override.".into());
         }
-        let mut specialist = config.clone();
-        specialist.model = model.to_owned();
-        (specialist, model.to_owned(), true)
+        (config.clone(), model.to_owned(), true)
     };
     if specialist.endpoint.trim().is_empty() || model.is_empty() {
-        return None;
+        return Err("Cannot start coding subagent: configure a valid model endpoint and model ID.".into());
     }
-    Some((specialist, model, language.to_owned(), uses_main_model))
+    Ok((specialist, model, uses_main_model))
 }
-
 fn should_fallback_to_main_model(uses_main_model: bool, output_revision: u64, error: &str) -> bool {
     !uses_main_model && output_revision == 0 && specialist_unavailable_before_output(error)
 }
@@ -2497,26 +2529,20 @@ fn generate_live_proposal(
 ) -> Result<Option<(Option<live_edit::Change>, Arc<live_edit::Diff>)>, String> {
     let original = buffer.begin.original.to_string();
     let path = buffer.begin.path.clone();
-    let selection = coding_model_for_path(config, &path);
-    let uses_main_model = selection.as_ref().is_some_and(|selection| selection.3);
-    let specialist_id = selection.as_ref().map(|_| NEXT_SUBAGENT.fetch_add(1, Ordering::Relaxed));
+    let (specialist, model, uses_main_model) = coding_model_for_path(config, &path)?;
+    let specialist_id = Some(NEXT_SUBAGENT.fetch_add(1, Ordering::Relaxed));
     let specialist_started = Instant::now();
-    let mut permit = if selection.is_some() {
-        Some(CodingPermit::acquire(config.coding_max_parallel, cancel)?)
-    } else {
-        None
-    };
-    if let (Some((_specialist, model, language, uses_main_model)), Some(id)) = (&selection, specialist_id) {
-        let model_source = if *uses_main_model { "main model (default)" } else { "configured coding profile" };
-        tx.send(Event::SubagentStarted {
-            id,
-            title: format!("Coding subagent · {model}"),
-            detail: format!("{language} coding subagent assigned to {} using the {model_source}. It generates only a proposal in the live review buffer; disk writes remain under Agenthera's approval workflow.", display_path(&path)),
-            advisor: false,
-            parent_tool: Some(activity_id),
-        }).map_err(|_| "UI closed.")?;
-    }
-    let mut using_specialist = selection.is_some();
+    let mut permit = Some(CodingPermit::acquire(config.coding_max_parallel, cancel)?);
+    let model_source = if uses_main_model { "main model (default)" } else { "configured coding model" };
+    let id = specialist_id.unwrap();
+    tx.send(Event::SubagentStarted {
+        id,
+        title: format!("Coding subagent · {model}"),
+        detail: format!("General-purpose coding subagent assigned to {} using the {model_source}. It generates only a proposal in the live review buffer; disk writes remain under Agenthera's approval workflow.", display_path(&path)),
+        advisor: false,
+        parent_tool: Some(activity_id),
+    }).map_err(|_| "UI closed.")?;
+    let mut using_specialist = true;
     let mut specialist_finished = false;
     let mut format_retry = false;
     let result = loop {
@@ -2524,7 +2550,7 @@ fn generate_live_proposal(
         if preview {
             tx.send(Event::LiveBegin(buffer.begin.clone())).map_err(|_| "UI closed.")?;
         }
-        let model_config = if using_specialist { &selection.as_ref().unwrap().0 } else { config };
+        let model_config = if using_specialist { &specialist } else { config };
         let child_id = if using_specialist { specialist_id } else { None };
         let generated = generate_live(
             buffer, plan, instruction, objective, model_config, tx, cancel, preview,
@@ -3208,6 +3234,9 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             }
             let has_content = args.get("content").is_some_and(|v| !v.is_null());
             let has_instruction = args.get("instruction").is_some_and(|v| !v.is_null());
+            if has_content && !has_instruction && write_file_requires_instruction(&target, args) {
+                return Err("Source-code files must be created through instruction so the general-purpose coding subagent can generate and review the proposal. Do not provide content; retry with a concrete instruction.".into());
+            }
             let mut _generated_preview = None;
             let generated = match (has_content, has_instruction) {
                 (true, false) => None,
@@ -5244,7 +5273,7 @@ mod tests {
     }
 
     #[test]
-    fn write_file_schema_emits_language_before_content() {
+    fn write_file_schema_keeps_language_optional() {
         let write = tools()
             .into_iter()
             .find(|tool| tool["function"]["name"] == "write_file")
@@ -5259,8 +5288,103 @@ mod tests {
         assert!(serialized.find("\"language\"").unwrap() < serialized.find("\"content\"").unwrap());
         assert_eq!(
             write["function"]["parameters"]["required"],
-            json!(["path", "language"])
+            json!(["path"])
         );
+    }
+
+
+    #[test]
+    fn general_purpose_coding_dispatch_does_not_depend_on_file_extension() {
+        let config = Config::default();
+        for path in ["src/lib.rs", "src/App.vue", "src/component.svelte", "extensionless", "README.md", "asset.unknown"] {
+            let (selected, model, uses_main) = coding_model_for_path(&config, Path::new(path)).unwrap();
+            assert_eq!(model, config.model, "{path}");
+            assert_eq!(selected.endpoint, config.endpoint, "{path}");
+            assert!(uses_main, "{path}");
+        }
+
+        let mut custom = config.clone();
+        custom.coding_default = CodingModelProfile {
+            endpoint: "http://127.0.0.1:9000/v1".into(),
+            model: "general-coder".into(),
+        };
+        for path in ["src/lib.rs", "src/App.vue", "extensionless", "README.md"] {
+            let (selected, model, uses_main) = coding_model_for_path(&custom, Path::new(path)).unwrap();
+            assert_eq!(model, "general-coder", "{path}");
+            assert_eq!(selected.endpoint, "http://127.0.0.1:9000/v1", "{path}");
+            assert!(!uses_main, "{path}");
+        }
+
+        let mut legacy = config;
+        legacy.coding_rust.model = "legacy-rust-profile".into();
+        legacy.coding_rust.endpoint = "http://127.0.0.1:9001/v1".into();
+        let (selected, model, uses_main) = coding_model_for_path(&legacy, Path::new("src/lib.rs")).unwrap();
+        assert_eq!(model, "legacy-rust-profile");
+        assert_eq!(selected.endpoint, "http://127.0.0.1:9001/v1");
+        assert!(!uses_main);
+        let (_, model, uses_main) = coding_model_for_path(&legacy, Path::new("src/unknown.xyz")).unwrap();
+        assert_eq!(model, legacy.model);
+        assert!(uses_main);
+    }
+
+    #[test]
+    fn source_file_creation_requires_coding_instruction() {
+        assert!(write_file_requires_instruction(Path::new("src/lib.rs"), &json!({})));
+        assert!(write_file_requires_instruction(Path::new("src/component.vue"), &json!({})));
+        assert!(write_file_requires_instruction(Path::new("module"), &json!({"language":"rust"})));
+        assert!(write_file_requires_instruction(Path::new("module"), &json!({"language":"typescript"})));
+        assert!(!write_file_requires_instruction(Path::new("logo.svg"), &json!({})));
+        assert!(!write_file_requires_instruction(Path::new("README.md"), &json!({"language":"markdown"})));
+    }
+
+    #[test]
+    fn write_file_existing_target_is_preflighted_at_path_completion() {
+        let dir = std::env::temp_dir().join(format!("agenthera-write-preflight-{}", crate::history::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        fs::write(root.join("existing.rs"), "fn existing() {}").unwrap();
+        fs::create_dir(root.join("existing-dir")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("existing.rs"), root.join("existing-link.rs")).unwrap();
+        }
+        let mut preflight = WriteFilePreflights::default();
+        let raw = r#"{"path":"existing.rs","instruction":"generate a very large file"}"#;
+        let rejected = preflight.scan(0, raw, &root).unwrap().unwrap();
+        assert_eq!(rejected, json!({"path":"existing.rs"}));
+        let mut directory_preflight = WriteFilePreflights::default();
+        let rejected = directory_preflight.scan(0, r#"{"path":"existing-dir","content":"x"}"#, &root).unwrap().unwrap();
+        assert_eq!(rejected, json!({"path":"existing-dir"}));
+        #[cfg(unix)]
+        {
+            let mut link_preflight = WriteFilePreflights::default();
+            let rejected = link_preflight.scan(0, r#"{"path":"existing-link.rs","instruction":"generate"}"#, &root).unwrap().unwrap();
+            assert_eq!(rejected, json!({"path":"existing-link.rs"}));
+        }
+        let mut new_path_preflight = WriteFilePreflights::default();
+        assert!(new_path_preflight.scan(0, r#"{"path":"new.rs","instruction":"generate"}"#, &root).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_write_file_content_is_rejected_before_subagent_or_approval() {
+        let dir = std::env::temp_dir().join(format!("agenthera-write-content-{}", crate::history::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let config = Config::default();
+        let (tx, rx) = mpsc::sync_channel(32);
+        let error = execute(
+            &root, "write_file",
+            &json!({"path":"new.rs","content":"fn main() {}"}),
+            &config, "", &tx, &AtomicBool::new(false), 1, &Mutex::new(()),
+        ).unwrap_err();
+        assert!(error.contains("general-purpose coding subagent"));
+        assert!(!root.join("new.rs").exists());
+        assert!(!rx.try_iter().any(|event| matches!(
+            event, Event::SubagentStarted { .. } | Event::LiveBegin(_) | Event::Approval { .. }
+        )));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

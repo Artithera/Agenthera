@@ -165,6 +165,10 @@ impl InferenceTotals {
 pub struct Completion {
     pub answer: String,
     pub calls: Vec<Value>,
+    /// Original streamed tool-call indexes for synthetic early rejections.
+    pub call_indices: Vec<usize>,
+    /// Other partial calls discarded when an early file rejection stops the response.
+    pub discarded_call_indices: Vec<usize>,
     pub usage: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
@@ -336,6 +340,39 @@ impl Decoder {
         prefix
     }
 
+    fn early_write_rejection(
+        mut self, index: usize, arguments: Value, publish: &mut impl FnMut(bool, &str),
+    ) -> Result<Completion, String> {
+        let (call_id, call_name) = self.calls.get(index).and_then(Option::as_ref)
+            .map(|call| (call.id.clone(), call.name.clone()))
+            .ok_or("Early write rejection had no complete tool-call identity.")?;
+        if call_id.trim().is_empty() || call_name != "write_file" {
+            return Err("Early file rejection did not identify a write_file call.".into());
+        }
+        let discarded_call_indices = self.calls.iter().enumerate()
+            .filter_map(|(call_index, call)| (call_index != index && call.is_some()).then_some(call_index))
+            .collect();
+        self.text.content("", true, publish);
+        let tool_call = json!({
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "write_file", "arguments": arguments.to_string()}
+        });
+        Ok(Completion {
+            answer: self.text.answer,
+            calls: vec![tool_call],
+            call_indices: vec![index],
+            discarded_call_indices,
+            usage: self.usage,
+            completion_tokens: self.completion_tokens,
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            stats: self.stats,
+            finished_normally: true,
+            ..Default::default()
+        })
+    }
+
     fn interrupted(mut self, reason: String, publish: &mut impl FnMut(bool, &str)) -> Result<Completion, String> {
         let calls = self.completed_write_prefix();
         if calls.is_empty() { return Err(reason); }
@@ -425,13 +462,17 @@ pub fn read_agent_checked(
     publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
     preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
 ) -> Result<Completion, String> {
-    read_agent_with_probabilities(reader, event_stream, cancel, sequential_writes, publish, tool_delta, preflight, |_| {})
+    read_agent_with_probabilities(
+        reader, event_stream, cancel, sequential_writes, publish, tool_delta,
+        |index, name, arguments| { preflight(index, name, arguments)?; Ok(None) },
+        |_| {},
+    )
 }
 
 pub(crate) fn read_agent_with_probabilities(
     reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
     mut publish: impl FnMut(bool, &str), mut tool_delta: impl FnMut(usize, &str, &str),
-    mut preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
+    mut preflight: impl FnMut(usize, &str, &str) -> Result<Option<Value>, String>,
     mut probabilities: impl FnMut(Vec<TokenProbability>),
 ) -> Result<Completion, String> {
     let mut reader = BufReader::new(reader.take(LIMIT + 1));
@@ -469,7 +510,29 @@ pub(crate) fn read_agent_with_probabilities(
             let name = call["function"]["name"].as_str().ok_or("Tool call has no name")?;
             let arguments = call["function"]["arguments"].as_str().ok_or("Tool call has no arguments")?;
             tool_delta(index, name, arguments);
-            preflight(index, name, arguments)?;
+            if let Some(early_args) = preflight(index, name, arguments)? {
+                let discarded_call_indices = (0..calls.len())
+                    .filter(|call_index| *call_index != index)
+                    .collect();
+                let tool_call = json!({
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {"name": "write_file", "arguments": early_args.to_string()}
+                });
+                return Ok(Completion {
+                    answer: text.answer,
+                    calls: vec![tool_call],
+                    call_indices: vec![index],
+                    discarded_call_indices,
+                    usage: v["usage"]["total_tokens"].as_u64(),
+                    completion_tokens: v["usage"]["completion_tokens"].as_u64(),
+                    prompt_tokens: v["usage"]["prompt_tokens"].as_u64(),
+                    cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                    stats: GenerationStats::parse(&v),
+                    finished_normally: true,
+                    ..Default::default()
+                });
+            }
         }
         return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: false, finished_normally: choice["finish_reason"].as_str() == Some("stop"), ..Default::default() });
     }
@@ -507,10 +570,13 @@ pub(crate) fn read_agent_with_probabilities(
                     cancelled(cancel)?;
                     return Ok(decoder.deferred(&mut publish));
                 }
-                for (index, call) in decoder.calls.iter().enumerate() {
+                for index in 0..decoder.calls.len() {
                     if !std::mem::take(&mut decoder.changed[index]) { continue; }
-                    if let Some(call) = call {
-                        preflight(index, &call.name, &call.arguments)?;
+                    let early_args = decoder.calls[index].as_ref()
+                        .map(|call| preflight(index, &call.name, &call.arguments))
+                        .transpose()?.flatten();
+                    if let Some(early_args) = early_args {
+                        return decoder.early_write_rejection(index, early_args, &mut publish);
                     }
                 }
             }
@@ -569,7 +635,7 @@ mod tests {
             response.as_bytes(), false, &AtomicBool::new(false), false,
             |_, text| visible.push_str(text),
             |_, _, _| {},
-            |_, _, _| Ok(()),
+            |_, _, _| Ok(None),
             |tokens| received.extend(tokens),
         ).unwrap();
         assert_eq!(result.answer, "Hello world");
@@ -577,6 +643,42 @@ mod tests {
         assert_eq!(received.len(), 2);
         assert_eq!(received[0].alternatives[0].text, "Hallo");
         assert_eq!(received[1].alternatives[0].text, " there");
+    }
+
+
+    #[test]
+    fn existing_write_file_path_stops_stream_before_payload() {
+        let first = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"call_existing","type":"function",
+            "function":{"name":"write_file","arguments":"{\"path\":\"already.rs\""}
+        }]}}]});
+        let later = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"function":{"arguments":",\"instruction\":\"generate a very large file\"}"}
+        }]}}]});
+        let source = stream(&[first, later], true);
+        let mut preflight_calls = 0;
+        let completion = read_agent_with_probabilities(
+            source.as_bytes(), true, &AtomicBool::new(false), false,
+            |_, _| {},
+            |_, _, _| {},
+            |_, name, args| {
+                preflight_calls += 1;
+                if name == "write_file" && args.contains(r#""path":"already.rs""#) {
+                    Ok(Some(json!({"path":"already.rs"})))
+                } else {
+                    Ok(None)
+                }
+            },
+            |_| {},
+        ).unwrap();
+        assert_eq!(preflight_calls, 1);
+        assert_eq!(completion.calls.len(), 1);
+        assert_eq!(completion.call_indices, vec![0]);
+        assert_eq!(completion.calls[0]["function"]["name"], "write_file");
+        let args: Value = serde_json::from_str(
+            completion.calls[0]["function"]["arguments"].as_str().unwrap()
+        ).unwrap();
+        assert_eq!(args, json!({"path":"already.rs"}));
     }
 
     #[test]
@@ -606,7 +708,7 @@ mod tests {
                 assert_eq!(name, "read_file");
                 assert_eq!(args, r#"{"path":"Cargo.toml"}"#);
                 checked += 1;
-                Ok(())
+                Ok(None)
             },
             |_| {},
         ).unwrap();

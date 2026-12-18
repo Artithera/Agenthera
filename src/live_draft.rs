@@ -30,6 +30,7 @@ struct Quoted {
 }
 
 pub(crate) enum Part {
+    Path(String),
     Start(Value),
     Text(String),
     End,
@@ -47,13 +48,17 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
+    pub(crate) fn has_pending(&self, raw: &str) -> bool {
+        self.offset < raw.len()
+    }
+
     pub(crate) fn scan(&mut self, raw: &str, stream_field: &str) -> Result<Vec<Part>, String> {
         let rest = raw
             .get(self.offset..)
             .ok_or("Tool arguments changed during preview.")?;
         let mut parts = Vec::new();
         let mut delta = String::new();
-        for c in rest.chars() {
+        for (offset, c) in rest.char_indices() {
             if let Some(quoted) = &mut self.quoted {
                 if c == '"' && quoted.decoder.complete() {
                     let quoted = self.quoted.take().unwrap();
@@ -63,6 +68,14 @@ impl Draft {
                             self.phase = Phase::Colon;
                         }
                         Role::Field(key) => {
+                            if key == "path" {
+                                let path = quoted.value.clone();
+                                self.fields.insert(key, Value::String(quoted.value));
+                                self.phase = Phase::Separator;
+                                self.offset += offset + c.len_utf8();
+                                parts.push(Part::Path(path));
+                                return Ok(parts);
+                            }
                             self.fields.insert(key, Value::String(quoted.value));
                             self.phase = Phase::Separator;
                         }
@@ -114,6 +127,9 @@ impl Draft {
                 (Phase::Colon, ':') => self.phase = Phase::Value,
                 (Phase::Value, '"') => {
                     let key = self.key.take().ok_or("Missing preview field.")?;
+                    if !self.fields.contains_key("path") && matches!(key.as_str(), "content" | "instruction") {
+                        return Err("write_file must provide path before file content or instructions.".into());
+                    }
                     let role = if key == stream_field && !self.started {
                         self.started = true;
                         parts.push(Part::Start(Value::Object(self.fields.clone())));
@@ -156,6 +172,9 @@ mod tests {
         for end in (1..=raw.len()).filter(|&n| raw.is_char_boundary(n)) {
             for part in draft.scan(&raw[..end], "text").unwrap() {
                 match part {
+                    Part::Path(path) => {
+                        assert_eq!(path, "a.rs");
+                    }
                     Part::Start(fields) => {
                         starts += 1;
                         assert_eq!(fields["path"], "a.rs");
@@ -176,5 +195,28 @@ mod tests {
         assert!(Draft::default()
             .scan(r#"{"ranges":[{"start":1}]}"#, "text")
             .is_err());
+    }
+
+    #[test]
+    fn exposes_completed_path_before_reading_file_payload() {
+        let mut draft = Draft::default();
+        let raw = r#"{"path":"already.rs","instruction":"generate a large source file"}"#;
+        let first = draft.scan(raw, "content").unwrap();
+        assert_eq!(first.len(), 1);
+        match &first[0] {
+            Part::Path(path) => assert_eq!(path, "already.rs"),
+            _ => panic!("filename must be reported as soon as its closing quote arrives"),
+        }
+        assert!(draft.has_pending(raw));
+        let rest = draft.scan(raw, "content").unwrap();
+        assert!(!rest.iter().any(|part| matches!(part, Part::Path(_))));
+        assert!(!draft.has_pending(raw));
+    }
+
+    #[test]
+    fn rejects_payload_before_filename() {
+        let mut draft = Draft::default();
+        assert!(draft.scan(r#"{"instruction":"generate","path":"new.rs"}"#, "content")
+            .unwrap_err().contains("path before file content"));
     }
 }

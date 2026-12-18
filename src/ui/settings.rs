@@ -999,10 +999,10 @@ impl Agenthera {
                         muted(ui, "Advisors independently inspect workspace files and, when enabled, public documentation. Maximum 18 investigation calls per user turn. Zero disables advisor tools. Only Agenthera executes changes.");
                         muted(ui, "Strategist coordinates useful specialist investigations and may mention an advisor in openings, consultations or automatic reviews. The recipient speaks next within the reply budget. Set peer replies to zero to disable mentions.");
                     });
-                    group(ui, "Coding specialists", |ui| {
-                        muted(ui, "Coding subagents are enabled automatically for substantive source-code generation. By default they use the currently configured main endpoint and model, so no separate model setup is required. The main model reviews each proposal before the normal user approval step. Optional profiles below override the model for matching languages.");
+                    group(ui, "General-purpose coding subagent", |ui| {
+                        muted(ui, "A general-purpose coding subagent is always spawned for substantive live_edit operations and source-code creation through write_file instructions, regardless of file extension. It uses the main model by default. The main model reviews each proposal before the normal user approval step. Optional model profiles only route requests to a different backend; they do not create language-specific agents.");
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Maximum concurrent coding specialists");
+                            ui.label("Maximum concurrent coding subagents");
                             ui.add(egui::DragValue::new(&mut self.config.coding_max_parallel).range(1..=4));
                         });
                         for (label, profile) in [
@@ -1030,8 +1030,8 @@ impl Agenthera {
                             .desired_rows(6)
                             .desired_width(f32::INFINITY)
                             .hint_text("Additional coding guidelines, preferred patterns, testing expectations, and implementation conventions..."));
-                        muted(ui, "Applied only when a coding specialist is spawned. These instructions supplement the file task; Agenthera's required source / JSON output format and source boundaries take precedence.");
-                        muted(ui, "Profiles are optional. Leave them blank to use the main model. A configured language profile overrides Default; Default overrides the main model for other supported source languages. Profile models must already be available from their HTTP servers. Set AGENTHERA_CODING_API_KEY only when a separate profile API key is needed; otherwise profile requests reuse the main provider key. Coding subagents run one at a time by default (up to four). An unavailable optional profile falls back to the main model before producing output.");
+                        muted(ui, "Applied only when a coding subagent is spawned. These instructions supplement the file task; Agenthera's required source / JSON output format and source boundaries take precedence.");
+                        muted(ui, "Profiles are optional model-routing overrides retained for compatibility. Rust, JavaScript / TypeScript and Python profiles override Default for matching extensions; Default applies to all other paths. Leave all profiles blank to use the main model. Profile models must already be available from their HTTP servers. Set AGENTHERA_CODING_API_KEY only when a separate profile API key is needed; otherwise profiles reuse the main provider key. Coding subagents run one at a time by default (up to four). An unavailable optional profile falls back to the main model before producing output.");
                     });
                     group(ui, "Team system prompts", |ui| {
                         muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and should be reserved for important decisions or uncertainties. Replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
