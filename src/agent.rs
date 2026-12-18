@@ -2358,7 +2358,8 @@ fn generate_live(
                         return Err("Live edit continuation stream did not match its completed response.".into());
                     }
                     let overlap = continuation_overlap(&answer, &continuation_text);
-                    if sender.send(continuation_text[overlap..].to_owned()).is_err() {
+                    let tail = &continuation_text[overlap..];
+                    if !tail.is_empty() && sender.send(tail.to_owned()).is_err() {
                         return Err("Live edit preview closed.".into());
                     }
                 }
