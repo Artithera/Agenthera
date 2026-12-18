@@ -2170,7 +2170,7 @@ fn live_edit_file(
                 .lock()
                 .map_err(|_| "Approval gate poisoned.")?;
             wait_approval(tx, cancel, None, format!("Review live edit of {path}"),
-                format!("{} added and {} removed lines. Review the complete diff in the Live Edit Buffer before approving.",
+                format!("{} added and {} removed lines. Review the live document in the center workspace editor before approving.",
                     diff.added, diff.removed), None, Some(id))?;
         }
         check_cancel(cancel)?;
