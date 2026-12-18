@@ -1000,7 +1000,7 @@ impl Agenthera {
                         muted(ui, "Strategist coordinates useful specialist investigations and may mention an advisor in openings, consultations or automatic reviews. The recipient speaks next within the reply budget. Set peer replies to zero to disable mentions.");
                     });
                     group(ui, "Coding specialists", |ui| {
-                        muted(ui, "Optional OpenAI-compatible coding models. When configured, substantial live edits and instruction-based new files are delegated to the matching specialist. The main model reviews the proposal before the normal user approval step. Blank profiles fall back to the default coding profile, then to the main model.");
+                        muted(ui, "Coding subagents are enabled automatically for substantive source-code generation. By default they use the currently configured main endpoint and model, so no separate model setup is required. The main model reviews each proposal before the normal user approval step. Optional profiles below override the model for matching languages.");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Maximum concurrent coding specialists");
                             ui.add(egui::DragValue::new(&mut self.config.coding_max_parallel).range(1..=4));
@@ -1031,7 +1031,7 @@ impl Agenthera {
                             .desired_width(f32::INFINITY)
                             .hint_text("Additional coding guidelines, preferred patterns, testing expectations, and implementation conventions..."));
                         muted(ui, "Applied only when a coding specialist is spawned. These instructions supplement the file task; Agenthera's required source / JSON output format and source boundaries take precedence.");
-                        muted(ui, "Each profile can use its own endpoint and model ID. Language profiles inherit the default coding endpoint when their endpoint is blank. The model must already be available from that HTTP server; Agenthera selects it by model ID but does not load separate server models. File contents are sent to the configured endpoint, so use trusted providers. Set AGENTHERA_CODING_API_KEY for a separate specialist API key; otherwise Agenthera reuses the main provider key. Specialists run one at a time by default (up to four when increased). A failed specialist connection falls back to the main model before any output is produced.");
+                        muted(ui, "Profiles are optional. Leave them blank to use the main model. A configured language profile overrides Default; Default overrides the main model for other supported source languages. Profile models must already be available from their HTTP servers. Set AGENTHERA_CODING_API_KEY only when a separate profile API key is needed; otherwise profile requests reuse the main provider key. Coding subagents run one at a time by default (up to four). An unavailable optional profile falls back to the main model before producing output.");
                     });
                     group(ui, "Team system prompts", |ui| {
                         muted(ui, "Agenthera adds a mandatory independent recommendation contract to each prompt. Peer questions are optional and should be reserved for important decisions or uncertainties. Replies stream live; only recommendations enter the lead context. Select Save settings to keep changes after restart.");
