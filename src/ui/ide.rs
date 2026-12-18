@@ -421,7 +421,6 @@ impl LiveFile {
         let raw = if begin.strategy == Strategy::Full {
             file.text.clear();
             file.numbers = line_numbers(&file.text);
-            file.last_edit = Some(Instant::now());
             String::new()
         } else {
             original
@@ -474,7 +473,6 @@ impl LiveFile {
         if line_count_changed {
             self.file.numbers = line_numbers(&self.file.text);
         }
-        self.file.last_edit = Some(Instant::now());
         self.file.dirty = false;
         self.revision = change.revision;
     }
@@ -497,7 +495,6 @@ struct File {
     crlf: bool,
     job: egui::text::LayoutJob,
     numbers: String,
-    last_edit: Option<Instant>,
     dirty: bool,
 }
 
@@ -511,8 +508,14 @@ fn line_numbers(text: &str) -> String {
         .join("\n")
 }
 
+fn refresh_editor_job(file: &mut File) {
+    if file.job.text != file.text {
+        file.job = editor_job(&file.text, &file.path);
+    }
+}
+
 fn editor_job(text: &str, path: &Path) -> egui::text::LayoutJob {
-    if text.is_empty() || text.len() > 128 * 1024 {
+    if text.is_empty() || text.len() > FILE_LIMIT {
         return egui::text::LayoutJob::simple(
             text.into(),
             FontId::monospace(17.0),
@@ -573,7 +576,6 @@ impl File {
             crlf,
             job,
             numbers,
-            last_edit: None,
             dirty: false,
         }
     }
@@ -1084,16 +1086,7 @@ impl Editor {
             });
         }
         ui.separator();
-        if file.job.text != file.text {
-            let recent = file
-                .last_edit
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(100));
-            if recent {
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-            } else {
-                file.job = editor_job(&file.text, &file.path);
-            }
-        }
+        refresh_editor_job(file);
         let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, _: f32| {
             let mut job = if file.job.text == buffer.as_str() {
                 file.job.clone()
@@ -1158,7 +1151,6 @@ impl Editor {
                 };
                 if response.changed() {
                     file.numbers = line_numbers(&file.text);
-                    file.last_edit = Some(Instant::now());
                     file.dirty = file.text != file.baseline;
                 }
                 if response.has_focus() && save_key {
@@ -1237,6 +1229,35 @@ mod tests {
         assert!(live.invalid);
         assert_eq!(live.file.text, "one\ntwo\n");
         assert_eq!(live.raw, "one\ntwo\n");
+    }
+
+    #[test]
+    fn live_rust_source_is_rehighlighted_after_each_streamed_update() {
+        let begin = Begin {
+            id: 31,
+            path: PathBuf::from("example.rs"),
+            original: std::sync::Arc::from(""),
+            original_revision: "revision".into(),
+            strategy: Strategy::Full,
+        };
+        let mut live = LiveFile::new(begin);
+        let source = "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}\n";
+        live.change(Change { range: 0..0, text: source.into(), revision: 1 });
+        assert_eq!(live.file.text, source);
+
+        refresh_editor_job(&mut live.file);
+        assert_eq!(live.file.job.text, source);
+        assert!(live.file.job.sections.len() > 1);
+
+        let updated = format!("{source}// streamed\n");
+        live.change(Change {
+            range: source.len()..source.len(),
+            text: "// streamed\n".into(),
+            revision: 2,
+        });
+        refresh_editor_job(&mut live.file);
+        assert_eq!(live.file.job.text, updated);
+        assert!(live.file.job.sections.len() > 1);
     }
 
     #[test]
