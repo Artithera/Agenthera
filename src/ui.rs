@@ -1088,7 +1088,19 @@ impl Agenthera {
                 }
                 Event::LiveProgress { id, progress } => self.ide.editor.live_progress(id, progress),
                 Event::LiveDraftClosed { id } => self.ide.editor.close_live_draft(id),
-                Event::LiveChange { id, change } => self.ide.editor.live_change(id, change),
+                Event::LiveChange { id, change } => { self.ide.editor.live_change(id, change); }
+                Event::SubagentLiveChange { id, specialist_id, change, applied_bytes, report } => {
+                    let revision = change.revision;
+                    let applied = self.ide.editor.live_change(id, change);
+                    if !applied || report {
+                        let detail = if applied {
+                            format!("Center editor applied {applied_bytes} source bytes (revision {revision}).\n")
+                        } else {
+                            format!("Center editor rejected source update at revision {revision}; inspect the workspace editor error before retrying.\n")
+                        };
+                        self.sessions[self.selected].subagent_delta(specialist_id, false, &detail, Instant::now());
+                    }
+                }
                 Event::LiveReady { id, diff } => self.ide.editor.live_ready(id, diff.added, diff.removed),
                 Event::LiveEnded { id, status, detail } => {
                     self.ide.editor.end_live(id, status, detail);

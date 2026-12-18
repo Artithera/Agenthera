@@ -224,14 +224,20 @@ fn live_edit_with_utilities(strategy: &'static str) {
         &AtomicBool::new(false),
         true,
         false,
-        None,
+        Some(77),
     )
     .unwrap();
     model.join().unwrap();
     assert_eq!(buffer.working, "value = 42\n");
-    assert!(rx.try_iter().any(
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(
         |event| matches!(event, Event::ToolFinished { detail, success: true, .. } if detail == "42")
     ));
+    let streamed: String = events.iter().filter_map(|event| match event {
+        Event::SubagentLiveChange { id: 1, specialist_id: 77, change, .. } => Some(change.text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(streamed, "value = 42\n");
 }
 
 #[test]
@@ -260,8 +266,13 @@ fn new_file_draft_can_call_utilities_before_writing() {
         "value = 42\n"
     );
     assert!(events.iter().any(|event| matches!(event, Event::LiveChange { id: u64::MAX, .. })));
+    let streamed: String = events.iter().filter_map(|event| match event {
+        Event::SubagentLiveChange { id: u64::MAX, specialist_id, change, .. } if *specialist_id > 0 => Some(change.text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(streamed, "value = 42\n");
     assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: u64::MAX, .. })));
-    assert!(with_approved_file_edits(|tx| execute(
+    let invalid = with_approved_file_edits(|tx| execute(
         &root,
         "write_file",
         &json!({"path":"invalid.txt","content":"x","instruction":"y"}),
@@ -271,7 +282,8 @@ fn new_file_draft_can_call_utilities_before_writing() {
         &cancel,
         u64::MAX,
         &gate,
-    )).0.is_err());
+    )).0.unwrap_err();
+    assert_eq!(invalid, "Provide exactly one of content or instruction.");
     assert!(!root.join("invalid.txt").exists());
     fs::remove_dir_all(dir).unwrap();
 }

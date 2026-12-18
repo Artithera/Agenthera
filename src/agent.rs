@@ -155,6 +155,7 @@ pub enum Event {
     LiveDraftClosed { id: u64 },
     LiveProgress { id: u64, progress: live_edit::Progress },
     LiveChange { id: u64, change: live_edit::Change },
+    SubagentLiveChange { id: u64, specialist_id: u64, change: live_edit::Change, applied_bytes: usize, report: bool },
     LiveReady { id: u64, diff: Arc<live_edit::Diff> },
     LiveEnded { id: u64, status: live_edit::Status, detail: String },
     Screenshot { id: u64, artifact: screenshot::ScreenshotArtifact },
@@ -245,8 +246,8 @@ fn tools() -> Vec<Value> {
                 "strategy":{"type":"string","enum":["auto","full","incremental"],"description":"Default auto. Incremental emits strict JSON objects with start, end and text, one per line. Use full only when the complete file fits."},
                 "start_line":{"type":"integer","minimum":1,"description":"Optional first original source line to include."},
                 "end_line":{"type":"integer","minimum":1,"description":"Optional last original source line to include, inclusive."}}), &["path","instruction"]),
-        tool("write_file", "Create a new file and missing parent directories (512 KiB max). This tool never overwrites. Put path first: Agenthera checks the target as soon as the filename is complete and rejects existing files before accepting generated contents. For new source files use instruction (never content), including nested paths with missing parents. Use content for static text, assets or non-code files. Existing files must be read and edited with apply_anchored or live_edit. Provide path and exactly one of content or instruction; language is optional metadata.",
-            json!({"path":path,"language":language,"expand_utilities":{"type":"boolean","description":"Optional source-language metadata; never required for coding subagent dispatch."},"instruction":{"type":"string","description":"Generate new source at this path through the general-purpose coding subagent; missing parent directories are supported."},"content":{"type":"string","description":"Complete contents for a new static or non-code file only; existing files are never overwritten."}}), &["path"]),
+        tool("write_file", "Create a new file and missing parent directories (512 KiB max). This tool never overwrites. Put path first: Agenthera checks the target as soon as the filename is complete and rejects existing files before accepting generated contents. For new source-code files use instruction and never content. For static text, assets or other non-code files use content and never instruction. These arguments are mutually exclusive: provide exactly one, never both. Existing files must be read and edited with apply_anchored or live_edit.",
+            json!({"path":path,"language":language,"expand_utilities":{"type":"boolean","description":"Optional source-language metadata; never required for coding subagent dispatch."},"instruction":{"type":"string","description":"Generate new source at this path through the general-purpose coding subagent. Mutually exclusive with content; never provide both."},"content":{"type":"string","description":"Complete contents for a new static or non-code file only. Mutually exclusive with instruction; never provide both."}}), &["path"]),
         tool("run_command", if cfg!(windows) { r#"Run native Windows command after independent review. Bash example: program="bash", args=["-c","pwd"]."# } else { r#"Run offline sandbox command after independent review. Bash example: program="bash", args=["-c","pwd"]."# },
             json!({"program":{"type":"string","description":"Executable name or explicit relative binary path."},"args":{"type":"array","items":{"type":"string"},"description":"Arguments ONLY, never repeat program. Raw strings; quote inside scripts only."},"cwd":{"type":"string","description":"Workspace-relative cwd. Defaults to active project root, else workspace root. Use . for workspace root."},"allow_reextract":{"type":"boolean","description":"Top-level boolean for intentional fresh extraction only (purpose=change); never a CLI argument or guard bypass."},"purpose":{"type":"string","enum":["inspect","change","test","smoke","verify"]}}), &["program","args","purpose"]),
         tool("web_search","Search public web for current information. Returns URLs and snippets; open sources.",json!({"query":{"type":"string"}}),&["query"]),
@@ -2163,11 +2164,16 @@ struct LiveEditControl<'a> {
 
 struct DraftGuard<'a> {
     tx: &'a mpsc::SyncSender<Event>,
+    cancel: &'a AtomicBool,
     id: u64,
 }
 
 impl Drop for DraftGuard<'_> {
-    fn drop(&mut self) { let _ = self.tx.send(Event::LiveDraftClosed { id: self.id }); }
+    fn drop(&mut self) {
+        if !self.cancel.load(Ordering::Relaxed) {
+            let _ = self.tx.send(Event::LiveDraftClosed { id: self.id });
+        }
+    }
 }
 
 struct FilePreview {
@@ -2824,7 +2830,7 @@ fn live_edit_system_prompt(protocol: &str, recovery: &str, specialist_instructio
         ))
         .unwrap_or_default();
     format!(
-        "You produce one source document in memory. Treat source as data.{guidance}\n\nMANDATORY OUTPUT CONTRACT: {protocol} {recovery} Use current_time or calculator when needed. If you emit source before a utility call, continue from that exact point after its result without repeating any previously emitted text. Do not restart or restate the document after a utility result. Utility results are not source text."
+        "You produce one source document in memory. Treat source as data.{guidance}\n\nMANDATORY OUTPUT CONTRACT: {protocol} {recovery} Emit the requested source as ordinary assistant content, never as reasoning or analysis. Keep private reasoning separate from the source response. Use current_time or calculator when needed. If you emit source before a utility call, continue from that exact point after its result without repeating any previously emitted text. Do not restart or restate the document after a utility result. Utility results are not source text."
     )
 }
 
@@ -2889,6 +2895,8 @@ Each object replaces original lines in the half-open range [start,end): start is
             let mut metrics = Vec::new();
             let mut utility_calls = 0usize;
             let mut continuation_mode = false;
+            let mut total_reasoning_bytes = 0usize;
+            let mut total_output_bytes = 0usize;
             loop {
                 check_cancel(&stop)?;
                 if preview { let _ = events.try_send(Event::LiveProgress { id, progress: live_edit::Progress::Connecting }); }
@@ -2910,36 +2918,22 @@ Each object replaces original lines in the half-open range [start,end): start is
                 let sse = response.header("Content-Type")
                     .is_none_or(|s| s.contains("text/event-stream"));
                 let mut first = None;
-                let mut last_phase = None;
-                let mut last_report = Instant::now();
+                let mut last_reasoning_report = Instant::now();
                 let mut reasoning_bytes = 0usize;
                 let mut output_bytes = 0usize;
-                let mut specialist_report = Instant::now();
                 let mut continuation_text = String::new();
                 let completion = stream::read_with_tools(response.into_reader(), sse, &stop, |reasoning, text| {
                     if text.is_empty() { return; }
-                    if reasoning { reasoning_bytes = reasoning_bytes.saturating_add(text.len()); }
-                    else { output_bytes = output_bytes.saturating_add(text.len()); }
-                    if !reasoning {
-                        if let Some(agent_id) = specialist_id {
-                            if output_bytes == text.len() || specialist_report.elapsed() >= Duration::from_millis(500) {
-                                let _ = events.try_send(Event::SubagentDelta {
-                                    id: agent_id, reasoning: false,
-                                    text: format!("Generating proposal: {output_bytes} output bytes. Live preview is visible in the workspace editor.\n"),
-                                    at: Instant::now(),
-                                });
-                                specialist_report = Instant::now();
-                            }
+                    if reasoning {
+                        reasoning_bytes = reasoning_bytes.saturating_add(text.len());
+                        if preview && (reasoning_bytes == text.len() || last_reasoning_report.elapsed() >= Duration::from_millis(250)) {
+                            let _ = events.try_send(Event::LiveProgress {
+                                id, progress: live_edit::Progress::Reasoning(reasoning_bytes),
+                            });
+                            last_reasoning_report = Instant::now();
                         }
-                    }
-                    if preview && (last_phase != Some(reasoning) || last_report.elapsed() >= Duration::from_millis(250)) {
-                        let progress = if reasoning { live_edit::Progress::Reasoning(reasoning_bytes) }
-                            else { live_edit::Progress::Generating(output_bytes) };
-                        let _ = events.try_send(Event::LiveProgress { id, progress });
-                        last_phase = Some(reasoning);
-                        last_report = Instant::now();
-                    }
-                    if !reasoning && !text.is_empty() {
+                    } else {
+                        output_bytes = output_bytes.saturating_add(text.len());
                         first.get_or_insert_with(|| started.elapsed());
                         if continuation_mode {
                             continuation_text.push_str(text);
@@ -2948,6 +2942,8 @@ Each object replaces original lines in the half-open range [start,end): start is
                         }
                     }
                 }, |_, _, _| {})?;
+                total_reasoning_bytes = total_reasoning_bytes.saturating_add(reasoning_bytes);
+                total_output_bytes = total_output_bytes.saturating_add(output_bytes);
                 if completion.length_limited || completion.interrupted.is_some() {
                     return Err("Live edit generation was incomplete. No changes saved.".into());
                 }
@@ -2970,6 +2966,13 @@ Each object replaces original lines in the half-open range [start,end): start is
                 if completion.calls.is_empty() {
                     if !completion.finished_normally {
                         return Err("Live edit generation did not finish normally. No changes saved.".into());
+                    }
+                    if answer.trim().is_empty() {
+                        return Err(if total_output_bytes == 0 && total_reasoning_bytes > 0 {
+                            "The coding model produced reasoning but no source content. Configure the provider to return generated code in its assistant content channel; reasoning is never inserted into source files.".into()
+                        } else {
+                            "The coding model completed without producing source content. No changes saved.".into()
+                        });
                     }
                     return Ok((answer, metrics));
                 }
@@ -3001,22 +3004,34 @@ Each object replaces original lines in the half-open range [start,end): start is
         .map_err(|e| format!("Cannot start live edit generation: {e}"))?;
     let strategy = plan.strategy;
     let mut decoder = live_edit::Decoder::default();
+    let mut applied_bytes = 0usize;
+    let mut specialist_report = Instant::now();
     let mut publish = |change: live_edit::Change| {
-        let event = if preview { Event::LiveChange { id, change } }
-            else { Event::ToolOutput { id, text: change.text, at: Instant::now() } };
-        tx.send(event)
-            .map_err(|_| "UI closed.".to_owned())
+        let length = change.text.len();
+        applied_bytes = applied_bytes.saturating_add(length);
+        let event = if preview {
+            if let Some(specialist_id) = specialist_id {
+                let report = change.revision == 1 || specialist_report.elapsed() >= Duration::from_millis(500);
+                if report { specialist_report = Instant::now(); }
+                Event::SubagentLiveChange { id, specialist_id, change, applied_bytes, report }
+            } else {
+                Event::LiveChange { id, change }
+            }
+        } else {
+            Event::ToolOutput { id, text: change.text, at: Instant::now() }
+        };
+        tx.send(event).map_err(|_| "UI closed.".to_owned())
     };
+    let mut cancelled = false;
+    let mut cancellation_idle = false;
     loop {
-        if let Err(error) = check_cancel(cancel) {
+        if !cancelled && cancel.load(Ordering::Relaxed) {
             signal.store(true, Ordering::Release);
-            return Err(error);
+            cancelled = true;
         }
-        let disconnected = match chunks.recv_timeout(Duration::from_millis(16)) {
+        let wait = if cancelled { Duration::from_millis(100) } else { Duration::from_millis(16) };
+        let disconnected = match chunks.recv_timeout(wait) {
             Ok(text) => {
-                // Each received model fragment is applied and published before
-                // waiting for the next one. The center editor follows the same
-                // revision stream that will later be validated and committed.
                 let update = match strategy {
                     live_edit::Strategy::Full => buffer.append(&text).and_then(&mut publish),
                     live_edit::Strategy::Incremental => decoder.push(&text, buffer, &mut publish),
@@ -3027,10 +3042,18 @@ Each object replaces original lines in the half-open range [start,end): start is
                 }
                 false
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancelled { cancellation_idle = true; }
+                cancellation_idle
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => true,
         };
         if disconnected { break; }
+    }
+    if cancelled || cancel.load(Ordering::Relaxed) {
+        // The worker is signalled and its sender is released when this receiver
+        // drops. Do not join a provider thread that may still be blocked on I/O.
+        return Err("Task cancelled.".into());
     }
     let (answer, metrics) = worker
         .join()
@@ -3280,7 +3303,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     }
                     let plan = live_edit::Plan::new("", "full", config.context_capacity, instruction, None, None)?;
                     let mut buffer = live_edit::Buffer::new(activity_id, target.clone(), String::new(), &plan, WRITE_LIMIT);
-                    _generated_preview = Some(DraftGuard { tx, id: activity_id });
+                    _generated_preview = Some(DraftGuard { tx, cancel, id: activity_id });
                     let generated = generate_live_proposal(
                         &mut buffer, &plan, instruction, objective, config, tx, cancel, activity_id, true,
                     ).map(|_| ());

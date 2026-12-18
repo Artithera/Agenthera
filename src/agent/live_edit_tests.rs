@@ -152,6 +152,7 @@ fn run_case(outcome: Outcome) {
     let mut ready = false;
     let mut approved_prompt = false;
     let mut changes = 0;
+    let mut specialist_changes = 0;
     let mut ended = None;
     for event in rx {
         match event {
@@ -161,6 +162,15 @@ fn run_case(outcome: Outcome) {
                 assert_eq!(fs::read_to_string(&file).unwrap(), original);
             }
             Event::LiveChange { change, .. } => {
+                assert_eq!(change.revision, changes + 1);
+                changes += 1;
+                assert_eq!(fs::read_to_string(&file).unwrap(), original);
+                if matches!(outcome, Outcome::Cancel) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Event::SubagentLiveChange { change, .. } => {
+                specialist_changes += 1;
                 assert_eq!(change.revision, changes + 1);
                 changes += 1;
                 assert_eq!(fs::read_to_string(&file).unwrap(), original);
@@ -192,6 +202,7 @@ fn run_case(outcome: Outcome) {
     }
     let result = worker.join().unwrap();
     model.join().unwrap();
+    assert!(specialist_changes >= 1);
     let disk = fs::read_to_string(&file).unwrap();
     match outcome {
         Outcome::Approve | Outcome::FullApprove => {
@@ -211,6 +222,7 @@ fn run_case(outcome: Outcome) {
         }
         Outcome::Cancel => {
             assert!(result.is_err());
+            assert!(changes >= 1);
             assert_eq!(ended, Some(live_edit::Status::Cancelled));
             assert_eq!(disk, original);
         }

@@ -412,6 +412,7 @@ struct LiveFile {
     follow_reanchor: bool,
     follow_offset: f32,
     progress: Progress,
+    applied_bytes: usize,
     added: usize,
     removed: usize,
 }
@@ -439,6 +440,7 @@ impl LiveFile {
             follow_reanchor: true,
             follow_offset: 0.0,
             progress: Progress::Connecting,
+            applied_bytes: 0,
             added: 0,
             removed: 0,
         }
@@ -449,12 +451,12 @@ impl LiveFile {
         self.detail = "The center editor lost synchronization with the streamed edit. The file was not changed on disk.".into();
     }
 
-    fn change(&mut self, change: Change) {
+    fn change(&mut self, change: Change) -> bool {
         if self.invalid || self.status != Status::Generating || change.revision != self.revision + 1
             || self.raw.get(change.range.clone()).is_none()
         {
             self.invalidate();
-            return;
+            return false;
         }
 
         let normalize = self.file.crlf;
@@ -479,6 +481,9 @@ impl LiveFile {
         }
         self.file.dirty = false;
         self.revision = change.revision;
+        self.applied_bytes = self.applied_bytes.saturating_add(inserted.len());
+        self.progress = Progress::Generating(self.applied_bytes);
+        true
     }
 }
 
@@ -756,13 +761,29 @@ impl Editor {
 
     pub fn live_progress(&mut self, id: u64, progress: Progress) {
         if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
+            if live.applied_bytes > 0 && matches!(progress, Progress::Connecting | Progress::Reasoning(_)) {
+                return;
+            }
             live.progress = progress;
         }
     }
 
-    pub fn live_change(&mut self, id: u64, change: Change) {
-        if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
-            live.change(change);
+    pub fn live_change(&mut self, id: u64, change: Change) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) else {
+            self.notice = format!("A streamed update for live edit {id} had no matching center editor buffer. The update was rejected.");
+            return false;
+        };
+        let detail = match &mut self.tabs[index] {
+            Tab::Live(live) => {
+                if live.change(change) { None } else { Some(live.detail.clone()) }
+            }
+            Tab::File(_) => Some("The center editor is no longer displaying the live document. The update was rejected.".into()),
+        };
+        if let Some(detail) = detail {
+            self.notice = detail;
+            false
+        } else {
+            true
         }
     }
 
@@ -791,6 +812,15 @@ impl Editor {
         let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) else {
             return;
         };
+        if status == Status::Cancelled {
+            if let Tab::Live(live) = &mut self.tabs[index] {
+                live.status = Status::Cancelled;
+                live.detail = format!("Generation cancelled. This partial preview is retained in memory only and cannot be approved or saved. {detail}");
+                live.follow = false;
+                self.selected = Some(index);
+            }
+            return;
+        }
         let path = self.tabs[index].path().to_owned();
         match File::read(path) {
             Ok(file) => {
@@ -919,7 +949,11 @@ impl Editor {
                                             {
                                                 self.selected = Some(i);
                                             }
-                                            if !matches!(tab, Tab::Live(_)) && icon_button(
+                                            let can_close = match tab {
+                                                Tab::File(_) => true,
+                                                Tab::Live(live) => live.status == Status::Cancelled,
+                                            };
+                                            if can_close && icon_button(
                                                 ui,
                                                 Glyph::Close,
                                                 12.0,
@@ -1066,7 +1100,7 @@ impl Editor {
                     let progress = match live_progress.unwrap_or(Progress::Connecting) {
                         Progress::Connecting => "Connecting to model".to_owned(),
                         Progress::Reasoning(bytes) => format!("Reasoning · {bytes} bytes"),
-                        Progress::Generating(bytes) => format!("Editing · {bytes} bytes"),
+                        Progress::Generating(bytes) => format!("Preview updated · {bytes} bytes"),
                         Progress::Utility => "Running utility".to_owned(),
                     };
                     ui.label(RichText::new(progress).size(12.0).color(MUTED));
@@ -1342,6 +1376,38 @@ mod tests {
             assert_eq!(job.text, text);
         }
         assert_eq!(line_numbers("one\ntwo\n"), "1\n2\n3");
+    }
+
+    #[test]
+    fn cancelled_generation_retains_a_read_only_unsaved_preview() {
+        let root = std::env::temp_dir().join(format!("agenthera-cancel-preview-{}", crate::history::new_id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("new.rs");
+        let mut editor = Editor { root: root.clone(), ..Default::default() };
+        editor.begin_live(Begin {
+            id: 88,
+            path: path.clone(),
+            original: std::sync::Arc::from(""),
+            original_revision: "empty".into(),
+            strategy: Strategy::Full,
+        });
+        let source = "fn main() { println!(\"partial\"); }\n";
+        assert!(editor.live_change(88, Change { range: 0..0, text: source.into(), revision: 1 }));
+        editor.end_live(88, Status::Cancelled, "Task cancelled.".into());
+        let Some(Tab::Live(live)) = editor.tabs.get(editor.selected.unwrap()) else { panic!("cancelled preview was closed"); };
+        assert_eq!(live.status, Status::Cancelled);
+        assert_eq!(live.file.text, source);
+        assert!(live.detail.contains("cannot be approved or saved"));
+        assert_ne!(live.status, Status::Ready);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn editor_rejects_live_updates_without_a_matching_preview() {
+        let mut editor = Editor::default();
+        assert!(!editor.live_change(404, Change { range: 0..0, text: "source".into(), revision: 1 }));
+        assert!(editor.notice.contains("no matching center editor buffer"));
     }
 
     #[test]

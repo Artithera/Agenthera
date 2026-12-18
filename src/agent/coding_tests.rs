@@ -107,6 +107,30 @@ fn main_model_is_the_default_general_purpose_coding_subagent_for_any_path() {
 }
 
 #[test]
+fn write_file_guidance_makes_content_and_instruction_mutually_exclusive() {
+    let definition = tools().into_iter().find(|tool| tool["function"]["name"] == "write_file").unwrap();
+    let description = definition["function"]["description"].as_str().unwrap();
+    assert!(description.contains("mutually exclusive"));
+    assert!(description.contains("never both"));
+    let properties = &definition["function"]["parameters"]["properties"];
+    assert!(properties["instruction"]["description"].as_str().unwrap().contains("never provide both"));
+    assert!(properties["content"]["description"].as_str().unwrap().contains("never provide both"));
+}
+
+#[test]
+fn draft_guard_closes_successful_previews_but_preserves_cancelled_previews() {
+    let (tx, rx) = mpsc::sync_channel(2);
+    let cancel = AtomicBool::new(false);
+    drop(DraftGuard { tx: &tx, cancel: &cancel, id: 9 });
+    assert!(matches!(rx.try_recv(), Ok(Event::LiveDraftClosed { id: 9 })));
+
+    let (tx, rx) = mpsc::sync_channel(2);
+    let cancel = AtomicBool::new(true);
+    drop(DraftGuard { tx: &tx, cancel: &cancel, id: 10 });
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn coding_subagent_fallback_does_not_retry_the_same_main_model() {
     let connection_error = "Live edit model request failed: connection refused";
     assert!(!should_fallback_to_main_model(true, 0, connection_error));
@@ -143,6 +167,8 @@ fn coding_system_instructions_are_only_added_to_spawned_specialist_prompts() {
     let main_model = live_edit_system_prompt(protocol, "", None);
     assert!(!main_model.contains(configured));
     assert!(main_model.contains(protocol));
+    assert!(main_model.contains("ordinary assistant content"));
+    assert!(main_model.contains("never as reasoning or analysis"));
 }
 
 #[test]
