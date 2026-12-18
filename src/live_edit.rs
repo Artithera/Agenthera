@@ -1103,21 +1103,26 @@ mod tests {
     }
 
     #[test]
-    fn full_buffer_finish_validates_after_a_cleaned_preview_correction() {
+    fn full_generation_reconciles_cleaned_source_before_validation() {
         let mut b = buffer("old\n", "full");
         b.begin.path = PathBuf::from("example.rs");
         let wrapped = "```rust\npub fn main() {}\n```\n";
         b.append(wrapped).unwrap();
-        let (correction, diff) = b.finish().unwrap();
+        let cleaned = strip_balanced_outer_markdown_fence(wrapped).unwrap();
+        let correction = b.reconcile_full(&cleaned).unwrap().expect("normalization must return a center-editor correction");
         assert_eq!(b.working, "pub fn main() {}\n");
-        let correction = correction.expect("normalization must return a center-editor correction");
         assert_eq!(correction.range, 0..wrapped.len());
         assert_eq!(correction.text, "pub fn main() {}\n");
+        let (_, diff) = b.finish().unwrap();
         assert_eq!((diff.added, diff.removed), (1, 1));
 
         let mut invalid = buffer("old\n", "full");
         invalid.begin.path = PathBuf::from("example.rs");
-        invalid.append("```rust\npub fn broken( {\n```\n").unwrap();
+        let invalid_wrapped = "```rust\npub fn broken( {\n```\n";
+        invalid.append(invalid_wrapped).unwrap();
+        let cleaned = strip_balanced_outer_markdown_fence(invalid_wrapped).unwrap();
+        let correction = invalid.reconcile_full(&cleaned).unwrap().expect("invalid source must still be cleaned in the preview");
+        assert_eq!(correction.text, "pub fn broken( {\n");
         assert!(invalid.finish().unwrap_err().contains("Rust source has a syntax error"));
     }
     #[test]
