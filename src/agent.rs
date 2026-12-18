@@ -516,8 +516,8 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 Some("read_file") => Some("Read numbered source text by default. start_line/end_line are source lines. offset is bytes and requires binary=true."),
                 Some("search_files") => Some("Find literal text across files. Read matches before editing."),
                 Some("apply_anchored") => Some("Replace exact complete lines using the latest revision. Copy old_text with indentation and no labels. Use start to disambiguate."),
-                Some("live_edit") => Some("Substantial source edits spawn coding subagents using the main model by default. Natural-language instruction only. Incremental output must be strict JSON objects. Approval required."),
-                Some("write_file") => Some("Create-only. For substantive source code, use instruction (not content) to spawn a coding subagent using the main model by default. Existing target: read_file, then apply_anchored or live_edit."),
+                Some("live_edit") => Some("Existing source file. Substantial code edits spawn a main-model subagent. Natural-language instruction only; strict JSON for incremental. User approval required."),
+                Some("write_file") => Some("Create-only. For source code, use instruction (not content) to spawn a main-model subagent. Existing paths: read_file, then apply_anchored/live_edit."),
                 Some("screenshot") => Some("Render existing HTML and inspect pixels and layout checks. Separate expect_text phrases with newlines."),
                 _ => None,
             };
@@ -2235,9 +2235,9 @@ fn should_fallback_to_main_model(uses_main_model: bool, output_revision: u64, er
 
 fn coding_delegation_guidance(windows: bool) -> &'static str {
     if windows {
-        "For substantive source-code generation, ALWAYS delegate through the coding subagent pipeline. For a new source file, call write_file with instruction, never content; this spawns a coding subagent. For a substantial change to an existing source file, call live_edit with a concrete natural-language instruction. Agenthera uses the main endpoint and model for coding subagents by default; configured Default or language profiles are optional overrides. Use apply_anchored only for small exact edits. Keep documentation and non-code files on the normal direct editing path."
+        "Delegate substantive code: new source files via write_file instruction (not content), existing files via live_edit. Coding subagents use the main model by default; optional profiles override. Use apply_anchored only for small exact edits. Edit documentation directly."
     } else {
-        "For substantive source-code generation, ALWAYS delegate new source files through write_file with instruction, never content; this spawns a coding subagent. Agenthera uses the main endpoint and model by default; configured Default or language profiles are optional overrides. For existing source files, use apply_anchored because live commits are unavailable on this platform. Use direct edits only for small exact changes. Keep documentation and non-code files on the normal editing path."
+        "Delegate substantive new source files via write_file instruction (not content); subagents use the main model by default and optional profiles override. For existing files, use apply_anchored because live commits are unavailable. Edit documentation directly."
     }
 }
 
