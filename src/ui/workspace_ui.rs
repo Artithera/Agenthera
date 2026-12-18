@@ -1,0 +1,819 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
+use super::{
+    ide::{icon, icon_button, Glyph, Section},
+    *,
+};
+
+fn chrome() -> Frame {
+    Frame::default()
+        .fill(SIDE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .inner_margin(egui::Margin::symmetric(12, 7))
+}
+
+fn name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Workspace")
+}
+
+fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), egui::Sense::click());
+    if selected || response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            5,
+            if selected {
+                Color32::from_rgb(47, 34, 75)
+            } else {
+                CARD
+            },
+        );
+    }
+    if selected {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + 3.0, rect.bottom())),
+            2,
+            PURPLE,
+        );
+    }
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Center)),
+    );
+    child.add_space(9.0);
+    icon(
+        &mut child,
+        glyph,
+        23.0,
+        if selected { PURPLE } else { TEXT },
+    );
+    child.label(RichText::new(label).size(13.0).color(if selected {
+        Color32::WHITE
+    } else {
+        TEXT
+    }));
+    response.clicked()
+}
+
+impl Agenthera {
+    fn project_dialog(&self, frame: &eframe::Frame) -> Option<String> {
+        let mut dialog = rfd::FileDialog::new()
+            .set_parent(frame)
+            .set_title("Open project folder");
+        if Path::new(&self.config.workspace).is_dir() {
+            dialog = dialog.set_directory(&self.config.workspace);
+        }
+        dialog.pick_folder().map(|p| p.display().to_string())
+    }
+
+    pub(super) fn workspace_header(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        egui::Panel::top("workspace_header")
+            .resizable(false)
+            .frame(chrome())
+            .show(ui, |ui| {
+                let title = egui::Rect::from_min_size(
+                    ui.min_rect().min,
+                    Vec2::new(ui.available_width(), 30.0),
+                );
+                let drag = ui.interact(
+                    title,
+                    ui.scope_id().with("window_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                ui.horizontal(|ui| {
+                    icon(ui, Glyph::Logo, 30.0, PURPLE);
+                    ui.label(RichText::new("Agenthera").size(18.0).strong());
+                    ui.add_space(10.0);
+                    let locked = self.busy()
+                        || self.rename.is_some()
+                        || self.delete.is_some()
+                        || self.semantic.active()
+                        || self.inference_gate.load(Ordering::Acquire);
+                    let mut chosen = None;
+                    ui.add_enabled_ui(!locked, |ui| {
+                        icon(ui, Glyph::Folder, 18.0, MUTED);
+                        ui.menu_button(format!("{}  ▾", name(&self.config.workspace)), |ui| {
+                            ui.set_min_width(210.0);
+                            ui.label(RichText::new("Projects").strong().color(MUTED));
+                            for (_, workspace) in &self.projects {
+                                if ui
+                                    .selectable_label(
+                                        workspace == &self.config.workspace,
+                                        name(workspace),
+                                    )
+                                    .on_hover_text(workspace)
+                                    .clicked()
+                                {
+                                    chosen = Some(workspace.clone());
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Open project folder…").clicked() {
+                                chosen = self.project_dialog(frame);
+                                ui.close();
+                            }
+                        });
+                    });
+                    if let Some(path) = chosen {
+                        if let Err(error) = self.switch_project(&path) {
+                            self.history_notice = error;
+                            self.ide.section = Section::History;
+                        }
+                    }
+                    ide::icon(ui, Glyph::Cube, 18.0, PURPLE);
+                    self.composer_model(
+                        ui,
+                        !self.busy()
+                            && !self.semantic.active()
+                            && !self.inference_gate.load(Ordering::Acquire),
+                    );
+                    if ui.available_width() > 240.0 {
+                        let local = self.config.managed;
+                        let label = if local {
+                            "llama.cpp"
+                        } else {
+                            "External inference"
+                        };
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                if self.runtime.connection.is_some() || !local {
+                                    GREEN
+                                } else {
+                                    MUTED
+                                },
+                                "●",
+                            );
+                            if ui
+                                .button(label)
+                                .on_hover_text(&self.runtime.status)
+                                .clicked()
+                            {
+                                self.settings_tab = 1;
+                                self.settings = true;
+                            }
+                        });
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, Glyph::Close, 16.0, TEXT, "Close window").clicked() {
+                            self.request_window_close(ui.ctx());
+                        }
+                        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                        if icon_button(
+                            ui,
+                            if maximized {
+                                Glyph::Restore
+                            } else {
+                                Glyph::Stop
+                            },
+                            15.0,
+                            TEXT,
+                            "Maximize or restore",
+                        )
+                        .clicked()
+                        {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        }
+                        if icon_button(ui, Glyph::Minimize, 16.0, TEXT, "Minimize window").clicked()
+                        {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Settings").clicked() {
+                            self.settings = true;
+                        }
+                        icon(ui, Glyph::Settings, 19.0, MUTED);
+                    });
+                });
+            });
+    }
+
+    pub(super) fn workspace_navigation(&mut self, ui: &mut egui::Ui) {
+        let width = if ui.ctx().content_rect().width() < 1150.0 {
+            76.0
+        } else {
+            88.0
+        };
+        egui::Panel::left("activity_bar")
+            .resizable(false)
+            .exact_size(width)
+            .frame(
+                Frame::default()
+                    .fill(SIDE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(egui::Margin::same(2)),
+            )
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for (glyph, label, section) in [
+                    (Glyph::Code, "Workspace", Section::Workspace),
+                    (Glyph::History, "History", Section::History),
+                    (Glyph::Bot, "Agents", Section::Agents),
+                    (Glyph::Cube, "Models", Section::Models),
+                ] {
+                    if nav_item(ui, glyph, label, self.ide.section == section) {
+                        self.ide.section = section;
+                    }
+                }
+                if nav_item(ui, Glyph::Settings, "Settings", false) {
+                    self.settings = true;
+                }
+            });
+    }
+
+    pub(super) fn workspace_sidebar(&mut self, ui: &mut egui::Ui) {
+        let width = if ui.ctx().content_rect().width() < 1150.0 {
+            205.0
+        } else {
+            285.0
+        };
+        egui::Panel::left("workspace_sidebar")
+            .default_size(width)
+            .size_range(195.0..=340.0)
+            .frame(
+                Frame::default()
+                    .fill(SIDE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(egui::Margin::same(9)),
+            )
+            .show(ui, |ui| match self.ide.section {
+                Section::Workspace => self.workspace_files(ui),
+                Section::History => self.workspace_history(ui),
+                Section::Agents => self.workspace_agents(ui),
+                Section::Models => self.workspace_models(ui),
+            });
+    }
+
+    fn workspace_files(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let root = ui.label(
+                RichText::new(name(&self.config.workspace).to_uppercase())
+                    .strong()
+                    .size(13.0),
+            );
+            root.context_menu(|ui| {
+                if ui.button("Semantic rules…").clicked() {
+                    self.semantic.edit_scope(Path::new("."), true);
+                    self.ide.section = Section::Agents;
+                    self.right_tab = 2;
+                    ui.close();
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, Glyph::Refresh, 15.0, MUTED, "Refresh workspace").clicked() {
+                    self.refresh_files();
+                    self.ide.editor.disk_changed(None);
+                }
+            });
+        });
+        let height = (ui.available_height() * 0.51).max(130.0);
+        egui::ScrollArea::vertical()
+            .id_salt("ide_tree")
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(path) = self.files.show(ui, self.ide.editor.selected_path()) {
+                    self.ide.editor.open_file(&path);
+                }
+            });
+        if let Some((path, directory)) = self.files.take_semantic_selection() {
+            self.semantic.edit_scope(&path, directory);
+            self.ide.section = Section::Agents;
+            self.right_tab = 2;
+        }
+        ui.separator();
+        self.workspace_tools(ui);
+    }
+
+    fn workspace_tools(&mut self, ui: &mut egui::Ui) {
+        let enabled = |n: &str| self.config.web_browsing || !n.starts_with("web_");
+        let count = self.ide.tools.iter().filter(|(n, _)| enabled(n)).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Agent Tools").strong().color(PURPLE));
+            Frame::default()
+                .fill(Color32::from_rgb(24, 54, 42))
+                .corner_radius(9)
+                .inner_margin(egui::Margin::symmetric(5, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("●  {count} enabled"))
+                            .size(11.0)
+                            .color(GREEN),
+                    );
+                });
+        });
+        let height = (ui.available_height() - 34.0).max(40.0);
+        egui::ScrollArea::vertical()
+            .id_salt("tool_list")
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let limit = if self.ide.tools_expanded {
+                    usize::MAX
+                } else {
+                    8
+                };
+                for (tool, description) in self.ide.tools.iter().take(limit) {
+                    let active = self.config.web_browsing || !tool.starts_with("web_");
+                    let (label, detail, glyph) = tool_label(tool, description);
+                    ui.push_id(tool, |ui| {
+                        let response = ui
+                            .horizontal(|ui| {
+                                icon(ui, glyph, 18.0, MUTED);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(RichText::new(label).size(13.0).color(if active {
+                                        TEXT
+                                    } else {
+                                        MUTED
+                                    }));
+                                    ui.label(RichText::new(detail).size(11.0).color(MUTED));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    icon(
+                                        ui,
+                                        Glyph::Check,
+                                        15.0,
+                                        if active { GREEN } else { MUTED },
+                                    );
+                                });
+                            })
+                            .response
+                            .on_hover_text(description);
+                        if response.interact(egui::Sense::click()).clicked() {
+                            self.ide.tool_detail = if self.ide.tool_detail.as_deref() == Some(tool)
+                            {
+                                None
+                            } else {
+                                Some(tool.clone())
+                            };
+                        }
+                        if self.ide.tool_detail.as_deref() == Some(tool) {
+                            ui.label(RichText::new(description).size(12.0).color(MUTED));
+                        }
+                    });
+                }
+            });
+        if self.ide.tools.len() > 8
+            && ui
+                .add_sized(
+                    [ui.available_width(), 25.0],
+                    egui::Button::new(if self.ide.tools_expanded {
+                        "Show fewer tools  ▴"
+                    } else {
+                        "View all tools  ▾"
+                    }),
+                )
+                .clicked()
+        {
+            self.ide.tools_expanded = !self.ide.tools_expanded;
+        }
+    }
+
+    fn workspace_history(&mut self, ui: &mut egui::Ui) {
+        ui.heading("History");
+        if ui
+            .add_enabled(!self.busy(), egui::Button::new("+  New conversation"))
+            .clicked()
+        {
+            self.new_session();
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.history_search)
+                .hint_text("Search conversations…")
+                .desired_width(f32::INFINITY),
+        );
+        if !self.history_notice.is_empty() {
+            ui.colored_label(RED, &self.history_notice);
+        }
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("history_list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut action = None;
+                let mut copy = None;
+                let locked = self.busy() || self.rename.is_some() || self.delete.is_some();
+                let mut order: Vec<_> = (0..self.sessions.len()).collect();
+                order.sort_by_key(|&i| {
+                    (
+                        !self.sessions[i].pinned,
+                        std::cmp::Reverse(self.sessions[i].updated),
+                    )
+                });
+                let query = self.history_search.trim().to_lowercase();
+                for i in order {
+                    let session = &self.sessions[i];
+                    if !query.is_empty() && !session.title.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let title = if session.pinned {
+                        format!("★  {}", session.title)
+                    } else {
+                        session.title.clone()
+                    };
+                    ui.push_id(&session.id, |ui| {
+                        let response = ui.add_enabled(
+                            !locked,
+                            egui::Button::new(title)
+                                .selected(i == self.selected)
+                                .min_size(Vec2::new(ui.available_width(), 29.0)),
+                        );
+                        if response.clicked() {
+                            action = Some(ConversationAction::Select(i));
+                        }
+                        response.context_menu(|ui| {
+                            if ui.button("Rename").clicked() {
+                                action = Some(ConversationAction::Rename(i));
+                                ui.close();
+                            }
+                            if ui
+                                .button(if session.pinned { "Unpin" } else { "Pin" })
+                                .clicked()
+                            {
+                                action = Some(ConversationAction::Pin(i));
+                                ui.close();
+                            }
+                            if ui.button("Duplicate").clicked() {
+                                action = Some(ConversationAction::Duplicate(i));
+                                ui.close();
+                            }
+                            if ui.button("Copy full chat").clicked() {
+                                copy = Some(i);
+                                ui.close();
+                            }
+                            if ui
+                                .button(RichText::new("Delete conversation").color(RED))
+                                .clicked()
+                            {
+                                action = Some(ConversationAction::Delete(
+                                    i,
+                                    response.rect.right_top() + egui::vec2(8.0, 0.0),
+                                ));
+                                ui.close();
+                            }
+                        });
+                    });
+                }
+                if let Some(i) = copy {
+                    self.copy_full_chat(ui.ctx(), i);
+                }
+                if let Some(action) = action {
+                    self.conversation_action(action);
+                }
+            });
+    }
+
+    fn workspace_agents(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Agents");
+        self.team_toggle(ui, self.busy());
+        if self.config.team_mode {
+            team_roster(ui, true);
+        }
+        if ui.button("Agent settings").clicked() {
+            self.settings_tab = 2;
+            self.settings = true;
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.right_tab != 2, "Run log")
+                .clicked()
+            {
+                self.right_tab = 1;
+            }
+            if ui
+                .selectable_label(self.right_tab == 2, "Semantic")
+                .clicked()
+            {
+                self.right_tab = 2;
+            }
+        });
+        ui.separator();
+        if self.right_tab == 2 {
+            self.semantic.show(ui);
+            return;
+        }
+        let elapsed = self
+            .started
+            .map(|t| t.elapsed())
+            .unwrap_or(self.elapsed)
+            .as_secs();
+        ui.label(
+            RichText::new(&self.status)
+                .strong()
+                .color(if self.failed { RED } else { GREEN }),
+        );
+        muted(
+            ui,
+            format!("Elapsed {}m {:02}s", elapsed / 60, elapsed % 60),
+        );
+        if self.inference_totals.requests > 0 {
+            muted(ui, self.inference_totals.label());
+        }
+        if let Some(stats) = self.generation_stats {
+            muted(ui, stats.label());
+        }
+        if self.busy() && ui.button("Stop task").clicked() {
+            self.stop();
+        }
+        if self.live_editors.has_views() && ui.button("Open live edit review").clicked() {
+            self.live_editors.open();
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("agent_run_log")
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                if self.activities.is_empty() {
+                    muted(ui, "Run logs appear when a task runs.");
+                }
+                for item in &self.activities {
+                    ui.label(RichText::new(item).monospace().size(12.0));
+                }
+            });
+    }
+
+    fn workspace_models(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Models");
+        self.composer_model(
+            ui,
+            !self.busy() && !self.semantic.active() && !self.inference_gate.load(Ordering::Acquire),
+        );
+        if ui.button("Model settings").clicked() {
+            self.settings_tab = 0;
+            self.settings = true;
+        }
+        ui.separator();
+        muted(
+            ui,
+            if self.config.managed {
+                &self.runtime.status
+            } else {
+                &self.config.model
+            },
+        );
+        if self.config.managed
+            && self.runtime.active()
+            && ui.button("Unload model").clicked()
+            && !self.busy()
+        {
+            self.runtime.unload();
+        }
+    }
+
+    pub(super) fn workspace_status(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("workspace_status")
+            .resizable(false)
+            .frame(chrome())
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icon(ui, Glyph::Branch, 16.0, MUTED);
+                    ui.label(self.ide.branch.as_deref().unwrap_or("No Git repository"));
+                    ui.separator();
+                    icon(ui, Glyph::File, 15.0, MUTED);
+                    ui.label(format!("{} open tabs", self.ide.editor.tab_count()));
+                    ui.separator();
+                    ui.colored_label(GREEN, "●");
+                    ui.label(if self.config.managed {
+                        "Local inference"
+                    } else {
+                        "External inference"
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let pending = self.approval.is_some();
+                        ui.label(
+                            RichText::new(if pending {
+                                "Approval pending"
+                            } else {
+                                "No pending approvals"
+                            })
+                            .color(if pending {
+                                PURPLE
+                            } else {
+                                TEXT
+                            }),
+                        );
+                        icon(ui, Glyph::Check, 16.0, if pending { PURPLE } else { GREEN });
+                    });
+                });
+            });
+    }
+
+    pub(super) fn workspace_editor(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        let previous = self.ide.editor.selected_path().map(Path::to_path_buf);
+        egui::CentralPanel::default()
+            .frame(
+                Frame::default()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::same(7)),
+            )
+            .show(ui, |ui| {
+                self.ide.editor.show(ui, &mut self.live_editors, busy);
+            });
+        if self.ide.editor.selected_path() != previous.as_deref() {
+            if let Some(path) = self.ide.editor.selected_path() {
+                self.files.reveal(path);
+            }
+        }
+    }
+
+    fn request_window_close(&mut self, ctx: &egui::Context) {
+        if self.ide.editor.dirty() && !self.ide.allow_close {
+            self.ide.close_pending = true;
+        } else {
+            self.ide.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    pub(super) fn workspace_window_controls(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.ide.editor.dirty()
+            && !self.ide.allow_close
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.ide.close_pending = true;
+        }
+        if self.ide.close_pending {
+            let mut cancel = false;
+            let mut discard = false;
+            let mut save = false;
+            egui::Modal::new(egui::Id::unique("close_workspace"))
+                .frame(
+                    Frame::default()
+                        .fill(SIDE)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(8)
+                        .inner_margin(18),
+                )
+                .show(ctx, |ui| {
+                    ui.heading("Unsaved files");
+                    ui.label("Save your changes before closing Agenthera?");
+                    if !self.ide.close_error.is_empty() {
+                        ui.colored_label(RED, &self.ide.close_error);
+                    }
+                    ui.horizontal(|ui| {
+                        cancel = ui.button("Cancel").clicked();
+                        discard = ui.button("Discard and close").clicked();
+                        save = ui
+                            .add_enabled(!self.busy(), egui::Button::new("Save and close"))
+                            .clicked();
+                    });
+                });
+            if cancel {
+                self.ide.close_pending = false;
+                self.ide.close_error.clear();
+            }
+            if save {
+                match self.ide.editor.save_all() {
+                    Ok(()) => discard = true,
+                    Err(error) => self.ide.close_error = error,
+                }
+            }
+            if discard {
+                self.ide.allow_close = true;
+                self.ide.close_pending = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if ctx.input(|i| {
+            i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)
+        }) {
+            return;
+        }
+        let r = ctx.content_rect();
+        let edge = 4.0;
+        let corner = 8.0;
+        let areas = [
+            (
+                egui::Rect::from_min_max(r.min, egui::pos2(r.left() + corner, r.top() + corner)),
+                egui::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNwSe,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(r.right() - corner, r.top()),
+                    egui::pos2(r.right(), r.top() + corner),
+                ),
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left(), r.bottom() - corner),
+                    egui::pos2(r.left() + corner, r.bottom()),
+                ),
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (
+                egui::Rect::from_min_max(r.max - Vec2::splat(corner), r.max),
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeNwSe,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() + corner, r.top()),
+                    egui::pos2(r.right() - corner, r.top() + edge),
+                ),
+                egui::ResizeDirection::North,
+                egui::CursorIcon::ResizeVertical,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() + corner, r.bottom() - edge),
+                    egui::pos2(r.right() - corner, r.bottom()),
+                ),
+                egui::ResizeDirection::South,
+                egui::CursorIcon::ResizeVertical,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left(), r.top() + corner),
+                    egui::pos2(r.left() + edge, r.bottom() - corner),
+                ),
+                egui::ResizeDirection::West,
+                egui::CursorIcon::ResizeHorizontal,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(r.right() - edge, r.top() + corner),
+                    egui::pos2(r.right(), r.bottom() - corner),
+                ),
+                egui::ResizeDirection::East,
+                egui::CursorIcon::ResizeHorizontal,
+            ),
+        ];
+        for (i, (rect, direction, cursor)) in areas.into_iter().enumerate() {
+            let response = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with(("window_resize", i)),
+                    egui::Sense::drag(),
+                )
+                .on_hover_cursor(cursor);
+            if response.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+            }
+        }
+    }
+}
+
+fn tool_label<'a>(name: &'a str, description: &'a str) -> (&'a str, &'a str, Glyph) {
+    match name {
+        "read_file" => ("Read File", "View file contents", Glyph::File),
+        "apply_anchored" => ("Edit File", "Change existing lines", Glyph::Edit),
+        "search_files" => ("Search Files", "Find text in workspace", Glyph::Search),
+        "run_command" => ("Run Command", "Execute a command", Glyph::Terminal),
+        "list_files" => ("List Files", "Explore workspace entries", Glyph::Folder),
+        "write_file" => ("Write File", "Create a file", Glyph::Edit),
+        "live_edit" => ("Live Edit", "Preview changes for review", Glyph::Layers),
+        "chat_history" => ("Chat History", "Read saved conversations", Glyph::History),
+        "web_search" => ("Web Search", "Find public web pages", Glyph::Search),
+        "web_open" => ("Open Web Page", "Read a public page", Glyph::File),
+        "web_find" => ("Find in Page", "Search an open page", Glyph::Search),
+        "search_repositories" => (
+            "Search Repositories",
+            "Find public repositories",
+            Glyph::Search,
+        ),
+        "discover_tools" => ("Discover Tools", "Find installed programs", Glyph::Tools),
+        "read_command_output" => (
+            "Read Command Output",
+            "Inspect retained output",
+            Glyph::Terminal,
+        ),
+        "screenshot" => ("Screenshot", "Review rendered pages", Glyph::Layers),
+        "current_time" => ("Current Time", "Read the current time", Glyph::History),
+        "calculator" => ("Calculator", "Evaluate expressions", Glyph::Tools),
+        "environment_info" => ("Environment Info", "Inspect host tools", Glyph::Cube),
+        "discover_releases" => ("Discover Releases", "List public releases", Glyph::Search),
+        "register_tool_path" => (
+            "Register Tool Path",
+            "Register a tool directory",
+            Glyph::Folder,
+        ),
+        _ => (
+            name,
+            description.split('.').next().unwrap_or(description),
+            Glyph::Tools,
+        ),
+    }
+}

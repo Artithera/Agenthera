@@ -4,6 +4,8 @@
 mod settings;
 mod token_animation;
 mod live_editor;
+pub(crate) mod ide;
+mod workspace_ui;
 
 use crate::agent::{self, Config, Event};
 use crate::runtime::{self, Runtime};
@@ -15,20 +17,20 @@ use serde_json::json;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use std::{path::Path, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::{Duration, Instant}};
 
-const BG: Color32 = Color32::from_rgb(14, 15, 19);
-const SIDE: Color32 = Color32::from_rgb(19, 20, 25);
-const CARD: Color32 = Color32::from_rgb(28, 29, 35);
+const BG: Color32 = Color32::from_rgb(16, 18, 22);
+const SIDE: Color32 = Color32::from_rgb(20, 22, 27);
+pub(crate) const CARD: Color32 = Color32::from_rgb(34, 38, 47);
 const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
 const ACTIVITY_MAX_HEIGHT: f32 = 1200.0;
 const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 300.0;
 const READ_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const CLI_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const REASONING_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
-const BORDER: Color32 = Color32::from_rgb(42, 44, 54);
+const BORDER: Color32 = Color32::from_rgb(48, 52, 63);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
-const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
-const PURPLE: Color32 = Color32::from_rgb(153, 126, 255);
-const BUTTON: Color32 = Color32::from_rgb(89, 63, 181);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(147, 152, 169);
+const PURPLE: Color32 = Color32::from_rgb(158, 91, 255);
+const BUTTON: Color32 = Color32::from_rgb(104, 54, 199);
 const GREEN: Color32 = Color32::from_rgb(83, 211, 147);
 const RED: Color32 = Color32::from_rgb(244, 118, 128);
 
@@ -455,6 +457,7 @@ impl Approval {
 }
 
 pub struct Agenthera {
+    ide: ide::Workspace,
     live_editors: live_editor::Editors,
     config: Config,
     runtime: Runtime,
@@ -514,7 +517,6 @@ pub(crate) fn session() -> Session {
     Session { id: history::new_id(), title: "New conversation".into(), messages: Vec::new(),
         pinned: false, custom_title: false, created: now, updated: now, draft: String::new(), run: RunHistory::default(), archived: false }
 }
-fn panel(color: Color32) -> Frame { Frame::default().fill(color).inner_margin(14) }
 fn card() -> Frame {
     Frame::default().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(8).inner_margin(12)
@@ -538,11 +540,6 @@ fn activity_card(ui: &mut egui::Ui, above: bool, below: bool, body: impl FnOnce(
 }
 fn muted(ui: &mut egui::Ui, s: impl Into<String>) {
     ui.label(RichText::new(s.into()).color(MUTED).size(12.0));
-}
-fn section(ui: &mut egui::Ui, s: &str) {
-    ui.add_space(14.0);
-    ui.label(RichText::new(s).size(11.0).strong().color(MUTED));
-    ui.add_space(5.0);
 }
 fn primary(ui: &mut egui::Ui, s: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(s).strong().color(Color32::WHITE))
@@ -582,8 +579,8 @@ impl Agenthera {
         style.visuals.selection.stroke = Stroke::new(1.0_f32, TEXT);
         style.spacing.item_spacing = Vec2::new(8.0, 7.0);
         style.spacing.button_padding = Vec2::new(10.0, 6.0);
-        style.text_styles.insert(egui::TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
-        style.text_styles.insert(egui::TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
+        style.text_styles.insert(egui::TextStyle::Body, FontId::new(15.0, FontFamily::Proportional));
+        style.text_styles.insert(egui::TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
         cc.egui_ctx.set_global_style(style);
         let (mut prefs, notice) = match runtime::load_preferences() {
             Ok(prefs) => (prefs, String::new()),
@@ -614,6 +611,7 @@ impl Agenthera {
         }
         let selected = selected_id.as_ref().and_then(|id| sessions.iter().position(|s| &s.id == id)).unwrap_or(0);
         let mut app = Self {
+            ide: Default::default(),
             live_editors: Default::default(),
             config: prefs.agent,
             runtime_settings: prefs.runtime,
@@ -639,6 +637,8 @@ impl Agenthera {
         app.projects = history::projects().unwrap_or_default();
         app.restore_current();
         app.refresh_files();
+        app.ide.reset(Path::new(&app.config.workspace));
+        if let Some(path) = app.ide.editor.selected_path() { app.files.reveal(path); }
         app
     }
 
@@ -742,6 +742,7 @@ impl Agenthera {
             self.workspace_input = workspace;
             return Ok(());
         }
+        if self.ide.editor.dirty() { return Err("Save or close unsaved editor tabs before switching projects.".into()); }
         // Open the destination first. A bad or locked project never replaces
         // the active conversation. Flush the old project's complete state.
         if self.history.is_none() && self.sessions.iter().any(|s| !s.messages.is_empty() || !s.draft.is_empty()) || self.history.is_none() && !self.draft.is_empty() {
@@ -782,6 +783,8 @@ impl Agenthera {
         self.projects = history::projects().unwrap_or_default();
         self.restore_current();
         self.refresh_files();
+        self.ide.reset(Path::new(&self.config.workspace));
+        if let Some(path) = self.ide.editor.selected_path() { self.files.reveal(path); }
         self.checkpoint_history();
         // Remember the selected project across application restarts.
         if let Err(error) = runtime::save_preferences(&self.config, &self.runtime_settings, self.chat_settings) {
@@ -969,7 +972,10 @@ impl Agenthera {
                     self.activities.push(s);
                     if self.activities.len() > 2048 { self.activities.drain(..1024); }
                 }
-                Event::WorkspaceChanged(path) => self.files.tool_changed(path.as_deref()),
+                Event::WorkspaceChanged(path) => {
+                    self.files.tool_changed(path.as_deref());
+                    self.ide.editor.disk_changed(path.as_deref());
+                }
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
                 Event::GenerationStats(stats) => { self.generation_stats = Some(stats); }
                 Event::InferenceMetrics(metrics) => { self.inference_totals.add(metrics); self.last_inference = Some(metrics); }
@@ -1069,10 +1075,18 @@ impl Agenthera {
                         if success { tool.live_output = String::new(); }
                     }
                 }
-                Event::LiveBegin(begin) => self.live_editors.begin(begin),
+                Event::LiveBegin(begin) => {
+                    self.files.reveal(&begin.path);
+                    self.ide.editor.open_live(begin.id, begin.path.clone());
+                    self.live_editors.begin(begin);
+                }
                 Event::LiveChange { id, change } => self.live_editors.change(id, change),
                 Event::LiveReady { id, diff } => self.live_editors.ready(id, diff),
-                Event::LiveEnded { id, status, detail } => self.live_editors.end(id, status, detail),
+                Event::LiveEnded { id, status, detail } => {
+                    self.ide.editor.finish_live(id);
+                    if status == crate::live_edit::Status::Committed { self.ide.editor.disk_changed(None); }
+                    self.live_editors.end(id, status, detail);
+                }
                 Event::Approval { title, detail, screenshot_root, command, live_edit, reply } => {
                     let request = Approval { title, detail, screenshot_root, reply, save_error: None, command, live_edit };
                     if self.cancel.load(Ordering::Relaxed) { let _ = request.reply.send(false); }
@@ -1086,124 +1100,6 @@ impl Agenthera {
             }
         }
         if received { self.mark_history(self.selected, false); }
-    }
-
-    fn header(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("header").resizable(false).frame(panel(SIDE)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("A").size(22.0).strong().color(PURPLE));
-                ui.label(RichText::new("Agenthera").size(19.0).strong());
-                ui.separator();
-                muted(ui, "Programming workspace");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(if self.inference_totals.requests > 0 { self.inference_totals.label() } else { format!("{} reported tokens", self.tokens) }).color(MUTED).size(12.0))
-                        .on_hover_text("Cumulative input (including cached input), cached input subset, and generated tokens across reported inference requests. Not current context occupancy. n/a means the server did not report a value.");
-                    ui.label(RichText::new(if self.busy() { "Active" } else { "Idle" })
-                        .color(if self.busy() { GREEN } else { MUTED }).size(12.0));
-                });
-            });
-        });
-    }
-
-    fn sidebar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        egui::Panel::left("sidebar").default_size(224.0).size_range(180.0..=300.0)
-            .frame(panel(SIDE)).show(ui, |ui| {
-                ui.add_enabled_ui(!self.busy(), |ui| {
-                    if ui.add_sized([ui.available_width(), 36.0],
-                        egui::Button::new(RichText::new("+   New agent task").strong()).fill(BUTTON)).clicked() {
-                        self.new_session();
-                    }
-                });
-                section(ui, "PROJECTS");
-                let locked = self.busy() || self.rename.is_some() || self.delete.is_some() || self.semantic.active() || self.inference_gate.load(Ordering::Acquire);
-                let mut chosen = None;
-                ui.add_enabled_ui(!locked, |ui| {
-                    egui::ComboBox::from_id_salt("project_picker").width(ui.available_width()).truncate()
-                        .selected_text(Path::new(&self.config.workspace).file_name().and_then(|n| n.to_str()).unwrap_or("Workspace"))
-                        .show_ui(ui, |ui| {
-                            for (_, workspace) in &self.projects {
-                                let name = Path::new(workspace).file_name().and_then(|n| n.to_str()).unwrap_or(workspace);
-                                if ui.selectable_label(workspace == &self.config.workspace, name).on_hover_text(workspace).clicked() {
-                                    chosen = Some(workspace.clone());
-                                }
-                            }
-                        });
-                    if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("+ Open project folder")).clicked() {
-                        let mut dialog = rfd::FileDialog::new().set_parent(frame).set_title("Open project folder");
-                        if Path::new(&self.config.workspace).is_dir() { dialog = dialog.set_directory(&self.config.workspace); }
-                        if let Some(path) = dialog.pick_folder() { chosen = Some(path.display().to_string()); }
-                    }
-                });
-                if let Some(workspace) = chosen {
-                    if let Err(error) = self.switch_project(&workspace) { self.history_notice = error; }
-                }
-                ui.label(RichText::new(&self.config.workspace).color(MUTED).size(11.0)).on_hover_text(&self.config.workspace);
-                section(ui, "PROJECT CONVERSATIONS");
-                ui.add(egui::TextEdit::singleline(&mut self.history_search).hint_text("Search conversations…").desired_width(f32::INFINITY));
-                if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("Copy full chat"))
-                    .on_hover_text("Copy all recorded messages, reasoning, tool arguments and results, reviews and run diagnostics as JSON. Review for sensitive content before sharing. Screenshot dimensions are included; private screenshot pixels are excluded.").clicked() {
-                    self.copy_full_chat(ui.ctx(), self.selected);
-                }
-                if !self.history_notice.is_empty() { ui.label(RichText::new(&self.history_notice).color(RED).size(11.0)); }
-                egui::ScrollArea::vertical().id_salt("sessions").max_height((ui.ctx().content_rect().height() * 0.46).clamp(180.0, 520.0)).show(ui, |ui| {
-                    let mut action = None;
-                    let mut copy_chat = None;
-                    let locked = self.busy() || self.rename.is_some() || self.delete.is_some();
-                    let mut order: Vec<usize> = (0..self.sessions.len()).rev().collect();
-                    order.sort_by_key(|&i| (!self.sessions[i].pinned, std::cmp::Reverse(self.sessions[i].updated)));
-                    let query = self.history_search.trim().to_lowercase();
-                    for i in order {
-                        let session = &self.sessions[i];
-                        if !query.is_empty() && !session.title.to_lowercase().contains(&query) { continue; }
-                        let title = if session.pinned { format!("★  {}", session.title) } else { session.title.clone() };
-                        ui.push_id(&session.id, |ui| {
-                            let response = ui.add_enabled(!locked, egui::Button::new(title)
-                                .selected(i == self.selected).min_size(Vec2::new(ui.available_width(), 29.0)));
-                            if response.clicked() { action = Some(ConversationAction::Select(i)); }
-                            response.context_menu(|ui| {
-                                ui.add_enabled_ui(!locked, |ui| {
-                                    if ui.button("Rename").clicked() {
-                                        action = Some(ConversationAction::Rename(i)); ui.close();
-                                    }
-                                    if ui.button(if session.pinned { "Unpin" } else { "Pin" }).clicked() {
-                                        action = Some(ConversationAction::Pin(i)); ui.close();
-                                    }
-                                    if ui.button("Duplicate").clicked() {
-                                        action = Some(ConversationAction::Duplicate(i)); ui.close();
-                                    }
-                                    if ui.button("Copy full chat").on_hover_text("Complete recorded debugging data as JSON; review sensitive content before sharing.").clicked() {
-                                        copy_chat = Some(i);
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui.button(RichText::new("Delete conversation").color(RED)).clicked() {
-                                        action = Some(ConversationAction::Delete(i, response.rect.right_top() + egui::vec2(8.0, 0.0))); ui.close();
-                                    }
-                                });
-                            });
-                        });
-                    }
-                    if let Some(index) = copy_chat { self.copy_full_chat(ui.ctx(), index); }
-                    if let Some(action) = action { self.conversation_action(action); }
-                });
-                section(ui, "AGENT TOOLS");
-                for (name, info) in [
-                    ("File explorer", "List workspace entries"),
-                    ("Read files", "Inspect source files"),
-                    ("Write files", "Reviewed by approval policy"),
-                    ("Terminal", "Reviewed by approval policy"),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("•").color(PURPLE));
-                        ui.label(name).on_hover_text(info);
-                    });
-                }
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    muted(ui, "Agenthera  /  0.2.0");
-                    ui.separator();
-                    if ui.add_sized([ui.available_width(), 34.], egui::Button::new("Settings")).clicked() { self.settings = true; }
-                });
-            });
     }
 
     fn conversation_action(&mut self, action: ConversationAction) {
@@ -1320,57 +1216,6 @@ impl Agenthera {
         }
     }
 
-    fn inspector(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::right("inspector").default_size(310.0).size_range(245.0..=460.0)
-            .frame(panel(SIDE)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.right_tab, 0, "Files");
-                    ui.selectable_value(&mut self.right_tab, 1, "Logs");
-                    ui.selectable_value(&mut self.right_tab, 2, "Semantic");
-                });
-                if self.live_editors.has_views() && ui.button("Live edits").clicked() { self.live_editors.open(); }
-                ui.separator();
-                if self.right_tab == 0 {
-                    if ui.button("Refresh workspace").clicked() { self.refresh_files(); }
-                    egui::ScrollArea::both().id_salt("workspace_tree").auto_shrink([false, false]).show(ui, |ui| {
-                        self.files.show(ui);
-                    });
-                    if let Some((path, directory)) = self.files.take_semantic_selection() {
-                        self.semantic.edit_scope(&path, directory);
-                        self.right_tab = 2;
-                    }
-                    return;
-                }
-                if self.right_tab == 2 { self.semantic.show(ui); return; }
-                let elapsed = self.started.map(|t| t.elapsed()).unwrap_or(self.elapsed).as_secs();
-                card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if self.busy() { ui.spinner(); }
-                        else { ui.label(RichText::new(if self.failed { "Error" } else { "Ready" }).color(if self.failed { RED } else { GREEN })); }
-                        ui.label(RichText::new(&self.status).strong());
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        muted(ui, format!("Elapsed  {}m {:02}s", elapsed / 60, elapsed % 60));
-                        muted(ui, format!("Requests  {}", self.inference_totals.requests));
-                    });
-                    if self.inference_totals.requests > 0 { muted(ui, self.inference_totals.label()); }
-                    else if self.tokens > 0 { muted(ui, format!("Legacy reported tokens: {}", self.tokens)); }
-                    if let Some(metrics) = self.last_inference { muted(ui, format!("Last request: {}", metrics.label())); }
-                    if let Some(stats) = self.generation_stats { muted(ui, format!("Last generation: {}", stats.label())); }
-                    else if self.runtime.connection.as_ref().is_some_and(|c| c.mtp) { muted(ui, "MTP enabled; waiting for server timing data."); }
-                    if self.busy() && ui.button("Stop task").clicked() { self.stop(); }
-                });
-                section(ui, "RUN LOG");
-                egui::ScrollArea::vertical().id_salt("run_log").stick_to_bottom(true).show(ui, |ui| {
-                    if self.activities.is_empty() { muted(ui, "Run logs appear here when a task runs."); }
-                    for (i, item) in self.activities.iter().enumerate() {
-                        ui.label(RichText::new(format!("{:02}  {item}", i + 1)).monospace().size(12.0));
-                    }
-                });
-            });
-    }
-
     fn composer_model(&mut self, ui: &mut egui::Ui, enabled: bool) {
         let width = (ui.available_width() - 12.0).clamp(65.0, 210.0);
         if !self.config.managed {
@@ -1388,9 +1233,10 @@ impl Agenthera {
         }
         let previous = self.runtime_settings.model_path.clone();
         let label = Path::new(&previous).file_name().and_then(|n| n.to_str()).unwrap_or("Select model");
+        let short_label = if label.chars().count() > 25 { format!("{}…", label.chars().take(24).collect::<String>()) } else { label.to_owned() };
         ui.add_enabled_ui(enabled, |ui| {
             egui::ComboBox::from_id_salt("composer_model").width(width).truncate()
-                .selected_text(label).show_ui(ui, |ui| {
+                .selected_text(&short_label).show_ui(ui, |ui| {
                     for path in &self.models {
                         let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
                         ui.selectable_value(&mut self.runtime_settings.model_path, path.clone(), name).on_hover_text(path);
@@ -1403,7 +1249,7 @@ impl Agenthera {
                         self.settings_tab = 0;
                         self.settings = true;
                     }
-                }).response.on_hover_text(if self.runtime.active() { self.runtime.status.as_str() } else { "Select a model; it loads when you send." });
+                }).response.on_hover_text(format!("{label}\n{}", if self.runtime.active() { self.runtime.status.as_str() } else { "Select a model; it loads when you send." }));
         });
         if previous != self.runtime_settings.model_path {
             self.runtime_settings.projector_path.clear();
@@ -1421,53 +1267,31 @@ impl Agenthera {
         let semantic_busy = self.semantic.active() || (!busy && self.inference_gate.load(Ordering::Acquire));
         let can_send = !busy && !semantic_busy && !self.draft.trim().is_empty();
         let mut send = false;
-        Frame::default().fill(Color32::from_rgb(14, 15, 17)).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
+        Frame::default().fill(TEXT_BLOCK).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
             .inner_margin(8).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let compact = ui.available_width() < 545.0;
-            let capacity = if let Some(c) = self.runtime.connection.as_ref().filter(|_| self.config.managed) { u64::from(c.context) }
-                else if self.context_capacity > 0 { self.context_capacity }
-                else if self.config.managed { self.runtime_settings.context as u64 }
-                else { self.config.context_capacity as u64 };
-            let count = if self.config.managed && self.runtime_settings.auto_inference && self.runtime.connection.is_none() {
-                "Auto context".into()
-            } else { format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity) };
-            let hint = format!("Latest inference request: {} of {} context tokens; {} compactions this turn. Not cumulative task usage.", self.context_used, capacity, self.compactions);
-            let context_label = |ui: &mut egui::Ui| {
-                ui.label(RichText::new(&count).color(Color32::WHITE).size(12.0)).on_hover_text(&hint);
-            };
-            if compact {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    context_label(ui);
-                    self.team_toggle(ui, busy);
-                    self.composer_model(ui, !busy && !semantic_busy);
-                });
-                ui.add_space(5.0);
-            }
-            ui.horizontal(|ui| {
-                if !compact { context_label(ui); }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    send = ui.add_enabled(can_send, Self::composer_button(if self.chat_settings.ctrl_enter { "Send" } else { "Enter" }, can_send))
-                        .on_hover_text(if self.chat_settings.ctrl_enter { "Ctrl + Enter to send. Enter adds a line." } else { "Enter to send. Shift + Enter adds a line." }).clicked() || (can_send && send_key);
-                    let can_eject = self.config.managed && self.runtime.active() && !semantic_busy;
-                    if ui.add_enabled(can_eject, Self::composer_button("Eject", can_eject))
-                        .on_hover_text("Stop the task and unload the local model").clicked() {
-                        self.stop();
-                        self.runtime.unload();
-                    }
-                    if ui.add_enabled(busy, Self::composer_button("Stop", busy)).on_hover_text("Stop generation or cancel model loading").clicked() {
-                        self.stop();
-                    }
-                    if ui.add_enabled(!busy && self.config.managed, Self::composer_button("Reasoning", !busy && self.config.managed && self.config.reasoning))
-                        .on_hover_text(if self.config.managed { "Toggle thinking for compatible model templates" } else { "Reasoning control requires a compatible managed model" })
-                        .clicked() { self.config.reasoning = !self.config.reasoning; }
-                    if !compact {
+                    ui.menu_button("+", |ui| {
                         self.team_toggle(ui, busy);
-                        self.composer_model(ui, !busy && !semantic_busy);
-                    }
+                        if ui.add_enabled(!busy && self.config.managed, egui::Button::new(if self.config.reasoning { "Reasoning enabled" } else { "Reasoning disabled" })).clicked() {
+                            self.config.reasoning = !self.config.reasoning;
+                        }
+                        if ui.add_enabled(self.config.managed && self.runtime.active() && !semantic_busy, egui::Button::new("Unload model")).clicked() {
+                            self.stop(); self.runtime.unload(); ui.close();
+                        }
+                        if ui.button("Agent settings").clicked() { self.settings_tab = 2; self.settings = true; ui.close(); }
+                    }).response.on_hover_text("Task options");
+                    let capacity = self.runtime.connection.as_ref().filter(|_| self.config.managed).map(|c| u64::from(c.context))
+                        .unwrap_or(if self.context_capacity > 0 { self.context_capacity } else if self.config.managed { self.runtime_settings.context as u64 } else { self.config.context_capacity as u64 });
+                    let count = if self.config.managed && self.runtime_settings.auto_inference && self.runtime.connection.is_none() { "Auto context".into() }
+                        else { format!("{}{}/{} ctx", if self.context_estimated && self.context_used > 0 { "~" } else { "" }, self.context_used, capacity) };
+                    ui.label(RichText::new(count).size(11.0).color(MUTED)).on_hover_text("Latest inference request context usage.");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        send = ide::action_icon(ui, ide::Glyph::Send, can_send, if self.chat_settings.ctrl_enter { "Send with Ctrl + Enter" } else { "Send with Enter" }).clicked() || (can_send && send_key);
+                        if busy && ui.button("Stop").clicked() { self.stop(); }
+                    });
                 });
             });
-        });
         if send { self.start(); }
     }
 
@@ -1482,16 +1306,15 @@ impl Agenthera {
     fn conversation(&mut self, ui: &mut egui::Ui) {
         let chat = self.chat_settings;
         let avatar = if chat.avatars { 32.0 } else { 0.0 };
-        egui::CentralPanel::default_margins().frame(panel(BG)).show(ui, |ui| {
+        let width = if ui.ctx().content_rect().width() < 1150.0 { 300.0 } else { 420.0 };
+        egui::Panel::right("agent_chat").default_size(width).size_range(275.0..=520.0)
+            .frame(Frame::default().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::same(12))).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("</>").color(PURPLE).size(20.0).strong());
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&self.sessions[self.selected].title).size(17.0).strong());
-                    if self.config.team_mode {
-                        team_roster(ui, chat.avatars);
-                    } else {
-                        muted(ui, "Autonomous programming agent");
-                    }
+                ide::icon(ui, ide::Glyph::Logo, 26.0, PURPLE);
+                ui.label(RichText::new("Agenthera").size(16.0).strong()).on_hover_text(&self.sessions[self.selected].title);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ide::icon_button(ui, ide::Glyph::Plus, 15.0, MUTED, "New conversation").clicked() { self.new_session(); }
+                    if self.busy() && ide::icon_button(ui, ide::Glyph::Stop, 15.0, PURPLE, "Stop task").clicked() { self.stop(); }
                 });
             });
             ui.separator();
@@ -1509,7 +1332,7 @@ impl Agenthera {
                                     composer.layout(ui, buf.as_str(), width)
                                 };
                                 let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
-                                    .hint_text("Describe what you want the agent to build, debug or improve…")
+                                    .hint_text("Ask Agenthera to inspect or change your project…")
                                     .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE)
                                     .return_key(egui::KeyboardShortcut::new(if chat.ctrl_enter { egui::Modifiers::NONE } else { egui::Modifiers::SHIFT }, egui::Key::Enter))
                                     .layouter(&mut layouter));
@@ -1529,9 +1352,9 @@ impl Agenthera {
                     if self.sessions[self.selected].messages.is_empty() {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("A").size(48.0).color(PURPLE).strong());
-                            ui.heading("What are we building?");
-                            muted(ui, "Give Agenthera a task in your current workspace.");
+                            ide::icon(ui, ide::Glyph::Logo, 40.0, PURPLE);
+                            ui.heading("Agent workspace");
+                            muted(ui, "Give Agenthera a task in this project.");
                         });
                         ui.add_space(24.0);
                         for prompt in ["Inspect this project and explain its architecture.",
@@ -1549,29 +1372,19 @@ impl Agenthera {
                         if message.hidden_advisor_review() { continue; }
                         let is_advisor = message.subagent.as_ref().is_some_and(|agent| agent.advisor);
                         let expanded = message.expanded;
-                        ui.add_space(f32::from(chat.spacing));
+                        let compact_tool = message.role == "tool" && !message.expanded
+                            && message.tool.as_ref().is_some_and(|tool| tool.reviewers.is_empty());
+                        ui.add_space(if compact_tool { 2.0 } else { f32::from(chat.spacing) });
                         ui.push_id(i, |ui| {
                             if message.role == "user" {
-                                let spacing = ui.spacing().item_spacing.x;
-                                let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
-                                let bubble = message_bubble_width(ui, &message.text, max_bubble);
-                                ui.horizontal_top(|ui| {
-                                    ui.add_space((width - bubble - avatar - spacing * 2.0).max(0.0));
-                                    ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                                        ui.set_width(bubble);
-                                        ui.set_max_width(bubble);
-                                        card().inner_margin(10).show(ui, |ui| {
-                                            ui.set_max_width((bubble - 22.0).max(1.0));
-                                            render_message(ui, &mut self.markdown, &message.text);
-                                        });
-                                    });
-                                    if chat.avatars { self.profile.show(ui, avatar); }
-                                });
+                                chat_message(ui, &mut self.markdown, message, Some(&self.profile), chat.avatars);
+                            } else if compact_tool {
+                                tool_step(ui, message);
                             } else if !is_advisor && matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
                                 let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
                                 let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || tool.title.starts_with("Screenshot "));
-                                let card_width = if writing || editing || screenshot { width } else { (width * 0.82).max(width.min(240.0)) };
+                                let card_width = width;
                                 centered(ui, card_width, |ui| {
                                     let review_count = message.tool.as_ref().map_or(0, |t| t.reviewers.len());
                                     activity_card(ui, false, review_count > 0, |ui| {
@@ -1699,6 +1512,8 @@ impl Agenthera {
                                         }
                                     }
                                 });
+                            } else if message.subagent.is_none() {
+                                chat_message(ui, &mut self.markdown, message, None, chat.avatars);
                             } else {
                                 reply_bubble(ui, &mut self.markdown, message, width, avatar);
                             }
@@ -1892,6 +1707,38 @@ fn message_bubble_width(ui: &egui::Ui, text: &str, maximum: f32) -> f32 {
 
 fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     CommonMarkViewer::new().syntax_theme_dark("base16-ocean.dark").show(ui, cache, text);
+}
+
+fn chat_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Message, profile: Option<&crate::profile::Profile>, avatars: bool) {
+    ui.horizontal(|ui| {
+        if avatars {
+            if let Some(profile) = profile { profile.show(ui, 25.0); }
+            else { ide::icon(ui, ide::Glyph::Logo, 25.0, PURPLE); }
+        }
+        let label = if profile.is_some() { "You" } else if message.role == "error" { "Task error" } else { "Agenthera" };
+        ui.label(RichText::new(label).strong().color(if message.role == "error" { RED } else { TEXT }));
+        if let Some(metrics) = message.meter.label(false) { muted(ui, metrics); }
+    });
+    card().inner_margin(10).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if profile.is_some() || !message.animation.render(ui, cache, &message.text) {
+            render_message(ui, cache, &message.text);
+        }
+    });
+}
+
+fn tool_step(ui: &mut egui::Ui, message: &mut Message) {
+    let Some(tool) = &message.tool else { return; };
+    ui.horizontal(|ui| {
+        match &tool.output {
+            Some(_) if tool.success => { ide::icon(ui, ide::Glyph::Check, 19.0, GREEN); }
+            Some(_) => { ide::icon(ui, ide::Glyph::Close, 19.0, RED); }
+            None => { ui.spinner(); }
+        }
+        let title = if tool.title.is_empty() { &tool.name } else { &tool.title };
+        if ui.add(egui::Label::new(RichText::new(title).color(TEXT)).sense(egui::Sense::click()))
+            .on_hover_text("Show tool details").clicked() { message.expanded = true; }
+    });
 }
 
 fn team_roster(ui: &mut egui::Ui, avatars: bool) {
@@ -2931,6 +2778,7 @@ impl eframe::App for Agenthera {
         self.runtime.poll();
         self.poll_pending_send();
         self.files.poll();
+        self.ide.poll_branch(Path::new(&self.config.workspace));
         let ready = if self.config.managed { self.runtime.connection.is_some() }
             else { !self.config.endpoint.is_empty() && !self.config.model.is_empty() };
         let connection = ready.then(|| self.inference_config());
@@ -2941,10 +2789,12 @@ impl eframe::App for Agenthera {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.header(ui);
-        self.sidebar(ui, frame);
-        self.inspector(ui);
+        self.workspace_header(ui, frame);
+        self.workspace_status(ui);
+        self.workspace_navigation(ui);
+        self.workspace_sidebar(ui);
         self.conversation(ui);
+        self.workspace_editor(ui);
         if self.settings && self.approval.is_none() { self.settings(&ctx, frame); }
         self.conversation_dialogs(&ctx);
         self.semantic.editor(&ctx);
@@ -2954,6 +2804,7 @@ impl eframe::App for Agenthera {
         }
         // Keep the active permission request above other application windows.
         self.approval(&ctx);
+        self.workspace_window_controls(ui);
     }
 }
 

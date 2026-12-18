@@ -3,7 +3,7 @@
 
 use super::{
     source_syntax, syntax_set, syntax_themes, Color32, FontId, RichText, Vec2, GREEN, MUTED, RED,
-    TEXT,
+    TEXT, PURPLE,
 };
 use crate::live_edit::{Begin, Change, Diff, LineKind, Status, Strategy};
 use eframe::egui;
@@ -301,7 +301,6 @@ impl Editors {
         }
         self.views.insert(id, View::new(begin));
         self.selected = Some(id);
-        self.open = true;
     }
 
     pub fn change(&mut self, id: u64, change: Change) {
@@ -316,7 +315,6 @@ impl Editors {
             view.status = Status::Ready;
             view.tab = Tab::Diff;
             self.selected = Some(id);
-            self.open = true;
         }
     }
 
@@ -339,16 +337,70 @@ impl Editors {
     pub fn has_views(&self) -> bool {
         !self.views.is_empty()
     }
+
+    pub fn contains(&self, id: u64) -> bool { self.views.contains_key(&id) }
     pub fn open(&mut self) {
         self.open = true;
+    }
+
+    pub fn show_inline(&mut self, ui: &mut egui::Ui, id: u64) {
+        let Some(view) = self.views.get_mut(&id) else {
+            ui.weak("This live edit is no longer available.");
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            let status = match view.status {
+                Status::Generating => "Generating preview",
+                Status::Ready => "Awaiting approval",
+                Status::Approved => "Saving",
+                Status::Committed => "Committed",
+                Status::Unchanged => "Unchanged",
+                Status::Rejected => "Rejected",
+                Status::Cancelled => "Cancelled",
+                Status::Failed => "Failed",
+            };
+            ui.colored_label(if view.status == Status::Committed { GREEN } else { PURPLE }, status);
+            ui.selectable_value(&mut view.tab, Tab::Modified, "Modified");
+            ui.selectable_value(&mut view.tab, Tab::Original, "Original");
+            ui.add_enabled_ui(view.diff.is_some(), |ui| { ui.selectable_value(&mut view.tab, Tab::Diff, "Diff"); });
+            if view.status == Status::Generating { ui.checkbox(&mut view.follow, "Follow"); }
+            if let Some(diff) = &view.diff {
+                ui.colored_label(GREEN, format!("+{}", diff.added));
+                ui.colored_label(RED, format!("−{}", diff.removed));
+            }
+        });
+        ui.separator();
+        let height = 23.0;
+        let count = match view.tab {
+            Tab::Modified => view.modified.starts.len(),
+            Tab::Original => view.original.starts.len(),
+            Tab::Diff => view.diff.as_ref().map_or(0, |d| d.lines.len()),
+        };
+        let mut scroll = egui::ScrollArea::both().id_salt(("inline_live", id, view.tab as u8)).auto_shrink([false, false]);
+        if view.follow && view.status == Status::Generating && view.tab == Tab::Modified {
+            if let Some(line) = view.jump_to.take() {
+                scroll = scroll.vertical_scroll_offset((line as f32 * height - ui.available_height() * 0.7).max(0.0));
+            }
+        }
+        scroll.show_rows(ui, height, count, |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut work = HIGHLIGHT_WORK;
+            match view.tab {
+                Tab::Modified => show_document(ui, &mut view.modified, range, height, &mut work, true, 17.0),
+                Tab::Original => show_document(ui, &mut view.original, range, height, &mut work, false, 17.0),
+                Tab::Diff => if let Some(diff) = &view.diff {
+                    show_diff(ui, diff, &mut view.original, &mut view.modified, range, height, &mut work, 17.0);
+                },
+            }
+            if work == 0 { ui.ctx().request_repaint(); }
+        });
     }
 
     pub fn show(&mut self, ctx: &egui::Context, pending: Option<u64>) -> Option<bool> {
         if let Some(id) = pending {
             self.selected = Some(id);
-            self.open = true;
         }
-        if !self.open {
+        if !self.open && pending.is_none() {
             return None;
         }
         let mut decision = None;
@@ -463,10 +515,10 @@ impl Editors {
                 let mut work = HIGHLIGHT_WORK;
                 match view.tab {
                     Tab::Modified => {
-                        show_document(ui, &mut view.modified, range, row_height, &mut work, true)
+                        show_document(ui, &mut view.modified, range, row_height, &mut work, true, 13.0)
                     }
                     Tab::Original => {
-                        show_document(ui, &mut view.original, range, row_height, &mut work, false)
+                        show_document(ui, &mut view.original, range, row_height, &mut work, false, 13.0)
                     }
                     Tab::Diff => {
                         if let Some(diff) = &view.diff {
@@ -478,6 +530,7 @@ impl Editors {
                                 range,
                                 row_height,
                                 &mut work,
+                                13.0,
                             );
                         }
                     }
@@ -513,23 +566,33 @@ impl Editors {
                 ));
             }
         });
-        self.open = open;
+        self.open = if pending.is_some() { false } else { open };
         decision
     }
 }
 
-fn row(ui: &mut egui::Ui, height: f32, number: &str, kind: LineKind, job: egui::text::LayoutJob) {
+fn row(ui: &mut egui::Ui, height: f32, number: &str, kind: LineKind, mut job: egui::text::LayoutJob, size: f32) {
     let (marker, color) = match kind {
         LineKind::Same => (" ", MUTED),
         LineKind::Added => ("+", GREEN),
         LineKind::Removed => ("−", RED),
     };
+    if size > 13.0 {
+        super::ide::style_editor_job(&mut job);
+        if kind != LineKind::Same {
+            let start = ui.cursor().min;
+            let rect = egui::Rect::from_min_size(start, Vec2::new((ui.clip_rect().right() - start.x).max(0.0), height));
+            let fill = if kind == LineKind::Added { Color32::from_rgba_unmultiplied(105, 62, 183, 70) }
+                else { Color32::from_rgba_unmultiplied(184, 62, 76, 60) };
+            ui.painter().rect_filled(rect, 0, fill);
+        }
+    }
     ui.allocate_ui_with_layout(
         Vec2::new(0.0, height),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.label(RichText::new(number).monospace().size(13.0).color(MUTED));
-            ui.label(RichText::new(marker).monospace().size(13.0).color(color));
+            ui.label(RichText::new(number).monospace().size(size).color(MUTED));
+            ui.label(RichText::new(marker).monospace().size(size).color(color));
             ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
         },
     );
@@ -542,6 +605,7 @@ fn show_document(
     height: f32,
     work: &mut usize,
     mark: bool,
+    size: f32,
 ) {
     doc.ensure(range.end, work);
     let digits = doc.starts.len().to_string().len();
@@ -551,7 +615,7 @@ fn show_document(
         } else {
             LineKind::Same
         };
-        row(ui, height, &format!("{:>digits$}", n + 1), kind, doc.job(n));
+        row(ui, height, &format!("{:>digits$}", n + 1), kind, doc.job(n), size);
     }
 }
 
@@ -563,6 +627,7 @@ fn show_diff(
     range: std::ops::Range<usize>,
     height: f32,
     work: &mut usize,
+    size: f32,
 ) {
     for n in range {
         let line = &diff.lines[n];
@@ -578,7 +643,7 @@ fn show_diff(
             (None, Some(b)) => format!("      {:>5}", b + 1),
             _ => String::new(),
         };
-        row(ui, height, &number, line.kind, doc.job(index));
+        row(ui, height, &number, line.kind, doc.job(index), size);
     }
 }
 
@@ -677,5 +742,8 @@ mod tests {
         output.textures_delta.clear();
         assert!(!editors.views[&7].original.highlights.jobs.is_empty());
         assert!(!editors.views[&7].modified.highlights.jobs.is_empty());
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| editors.show_inline(ui, 7));
+        assert!(!output.shapes.is_empty());
+        output.textures_delta.clear();
     }
 }

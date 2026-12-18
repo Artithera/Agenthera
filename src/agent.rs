@@ -245,6 +245,13 @@ fn tools() -> Vec<Value> {
     definitions
 }
 
+pub(crate) fn tool_catalog() -> Vec<(String, String)> {
+    tools().into_iter().filter_map(|tool| {
+        let function = &tool["function"];
+        Some((function["name"].as_str()?.to_owned(), function["description"].as_str()?.to_owned()))
+    }).collect()
+}
+
 // The same tool definitions are sent throughout a normal turn to retain the
 // llama.cpp prompt prefix. Semantic runs keep their restricted subset.
 fn output_budget(configured: i32) -> Option<u32> {

@@ -80,9 +80,13 @@ You can skip the managed runtime and [connect an external model server](https://
 ## Your first task
 
 1. Put a compatible GGUF model in `models/`, or configure an external server.
-2. Select the model under **Settings → Models** and load it.
-3. Choose a trusted project folder under **Settings → Workspace**.
-4. Ask Agenthera to inspect the project before requesting changes.
+2. Select the model in the top bar. A managed model loads when you send a task.
+3. Choose a trusted project folder from the project menu in the top bar.
+4. Open files in **Workspace** and ask Agenthera to inspect the project before requesting changes.
+
+The workspace shows the file tree and available agent tools beside source tabs and the agent conversation. Live edits open in a source tab and retain the approval workflow. Use **History**, **Agents**, and **Models** in the navigation bar to access conversations, run logs, semantic rules, and model controls.
+
+The source editor opens UTF-8 text files up to 512 KiB. Syntax highlighting is available up to 128 KiB. Manual editing and saving require Windows with filesystem transaction support. On other platforms, source tabs are read only.
 
 For example:
 

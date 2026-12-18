@@ -21,6 +21,7 @@ pub struct WorkspaceTree {
     overflow: Arc<AtomicBool>,
     watch_error: Option<String>,
     semantic_selection: Option<(PathBuf, bool)>,
+    expanded: HashSet<PathBuf>,
 }
 
 fn entries(path: &Path) -> Result<Arc<Vec<Entry>>, String> {
@@ -54,6 +55,7 @@ impl WorkspaceTree {
         self.watcher = None;
         self.changes = None;
         self.expand.clear();
+        self.expanded.clear();
         self.semantic_selection = None;
         self.watch_error = None;
         self.root = next;
@@ -127,61 +129,82 @@ impl WorkspaceTree {
 
     pub fn take_semantic_selection(&mut self) -> Option<(PathBuf, bool)> { self.semantic_selection.take() }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        let Some(root) = self.root.clone() else {
-            ui.label(self.error.as_deref().unwrap_or("No workspace selected."));
-            return;
-        };
-        if let Some(error) = &self.watch_error { ui.weak(error); }
-        let label = root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
-        self.directory(ui, &root, &root, &label, true);
+    pub fn reveal(&mut self, path: &Path) {
+        if let Some(root) = self.root.clone() {
+            if let Ok(path) = path.canonicalize() { self.expand_created(&root, &path); }
+        }
     }
 
-    fn directory(&mut self, ui: &mut egui::Ui, root: &Path, path: &Path, label: &str, open: bool) {
-        let reveal = self.expand.remove(path);
-        let response = egui::CollapsingHeader::new(label).id_salt(path).default_open(open).open(reveal.then_some(true)).show(ui, |ui| {
-            // Load only expanded directories. Canonical validation prevents traversal
-            // of a path that has been replaced by an external symlink since refresh.
-            let children = self.children.entry(path.to_path_buf()).or_insert_with(|| {
-                match path.canonicalize() {
-                    Ok(actual) if actual == path && actual.starts_with(root) => entries(path),
-                    _ => Err("Directory moved or resolves outside the workspace. Refresh to retry.".into()),
-                }
-            }).clone();
-            match children {
-                Ok(children) if children.is_empty() => { ui.weak("Empty folder"); }
-                Ok(children) => {
-                    for entry in children.iter() {
-                        if entry.directory {
-                            self.directory(ui, root, &entry.path, &entry.name, false);
-                        } else {
-                            let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
-                            let label = if entry.link { format!("{} [link]", entry.name) } else { entry.name.clone() };
-                            let response = ui.label(label).on_hover_text(relative.display().to_string());
-                            response.context_menu(|ui| {
-                                if !entry.link && ui.button("Semantic rules…").clicked() {
-                                    self.semantic_selection = Some((relative.to_path_buf(), false)); ui.close();
-                                }
-                                if ui.button("Copy relative path").clicked() {
-                                    ui.ctx().copy_text(relative.to_string_lossy().into_owned()); ui.close();
-                                }
-                                if ui.button("Copy absolute path").clicked() {
-                                    ui.ctx().copy_text(entry.path.to_string_lossy().into_owned()); ui.close();
-                                }
-                            });
-                        }
-                    }
-                }
-                Err(e) => { ui.weak(e); }
+    pub fn show(&mut self, ui: &mut egui::Ui, selected: Option<&Path>) -> Option<PathBuf> {
+        let Some(root) = self.root.clone() else {
+            ui.label(self.error.as_deref().unwrap_or("No workspace selected."));
+            return None;
+        };
+        self.expand.remove(&root);
+        if let Some(error) = &self.watch_error { ui.weak(error); }
+        let mut opened = None;
+        self.ide_children(ui, &root, &root, selected, &mut opened);
+        opened
+    }
+
+    fn ide_children(&mut self, ui: &mut egui::Ui, root: &Path, path: &Path, selected: Option<&Path>, opened: &mut Option<PathBuf>) {
+        use crate::ui::ide::{icon, Glyph};
+        let children = self.children.entry(path.to_path_buf()).or_insert_with(|| {
+            match path.canonicalize() {
+                Ok(actual) if actual == path && actual.starts_with(root) => entries(path),
+                _ => Err("Directory moved or is unavailable. Refresh to retry.".into()),
             }
-        });
-        response.header_response.context_menu(|ui| {
-            if ui.button("Semantic rules…").clicked() {
-                let relative = path.strip_prefix(root).unwrap_or(path);
-                self.semantic_selection = Some((if relative.as_os_str().is_empty() { PathBuf::from(".") } else { relative.to_path_buf() }, true));
-                ui.close();
+        }).clone();
+        let children = match children {
+            Ok(children) => children,
+            Err(error) => { ui.weak(error); return; }
+        };
+        for entry in children.iter() {
+            if self.expand.remove(&entry.path) && entry.directory { self.expanded.insert(entry.path.clone()); }
+            let expanded = self.expanded.contains(&entry.path);
+            let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
+            let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
+            let is_selected = selected == Some(entry.path.as_path());
+            if is_selected || response.hovered() {
+                ui.painter().rect_filled(rect, 4, if is_selected { egui::Color32::from_rgb(47, 36, 78) } else { crate::ui::CARD });
             }
-        });
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)));
+            row.spacing_mut().item_spacing.x = 5.0;
+            if entry.directory {
+                let (arrow, _) = row.allocate_exact_size(egui::Vec2::splat(13.0), egui::Sense::hover());
+                let c = arrow.center();
+                let d = if expanded { egui::vec2(0.0, 2.5) } else { egui::vec2(2.5, 0.0) };
+                let a = if expanded { egui::vec2(4.0, -2.0) } else { egui::vec2(-2.0, 4.0) };
+                row.painter().line_segment([c - d - a, c + d], egui::Stroke::new(1.5, crate::ui::MUTED));
+                row.painter().line_segment([c + d, c - d + a], egui::Stroke::new(1.5, crate::ui::MUTED));
+            } else { row.add_space(18.0); }
+            let glyph = if entry.directory { Glyph::Folder } else if entry.name.ends_with(".rs") { Glyph::Rust } else { Glyph::File };
+            let color = if entry.directory { egui::Color32::from_rgb(155, 164, 186) }
+                else if entry.name.ends_with(".rs") { egui::Color32::from_rgb(248, 145, 86) } else { crate::ui::MUTED };
+            icon(&mut row, glyph, 17.0, color);
+            row.add(egui::Label::new(if entry.link { format!("{} [link]", entry.name) } else { entry.name.clone() }).truncate());
+            let response = response.on_hover_text(relative.display().to_string());
+            if response.clicked() {
+                if entry.directory {
+                    if expanded { self.expanded.remove(&entry.path); } else { self.expanded.insert(entry.path.clone()); }
+                } else if !entry.link { *opened = Some(entry.path.clone()); }
+            }
+            response.context_menu(|ui| {
+                if !entry.link && ui.button("Semantic rules…").clicked() {
+                    self.semantic_selection = Some((relative.to_path_buf(), entry.directory)); ui.close();
+                }
+                if ui.button("Copy relative path").clicked() {
+                    ui.ctx().copy_text(relative.to_string_lossy().into_owned()); ui.close();
+                }
+                if ui.button("Copy absolute path").clicked() {
+                    ui.ctx().copy_text(entry.path.to_string_lossy().into_owned()); ui.close();
+                }
+            });
+            if entry.directory && self.expanded.contains(&entry.path) {
+                ui.indent(&entry.path, |ui| self.ide_children(ui, root, &entry.path, selected, opened));
+            }
+        }
     }
 }
 

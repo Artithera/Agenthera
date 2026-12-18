@@ -1,0 +1,1075 @@
+// Copyright (c) 2026 Artithera and Agenthera contributors.
+// Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
+
+//! Workspace navigation, source tabs and the interface's small vector icons.
+use super::{highlighted_job, live_editor, BG, BORDER, CARD, MUTED, PURPLE, RED, SIDE, TEXT};
+use eframe::egui::{self, Color32, FontId, Frame, Rect, RichText, Stroke, Vec2};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Section {
+    Workspace,
+    History,
+    Agents,
+    Models,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Glyph {
+    Logo,
+    Code,
+    History,
+    Bot,
+    Cube,
+    Settings,
+    Folder,
+    File,
+    Rust,
+    Plus,
+    Refresh,
+    Close,
+    Branch,
+    Check,
+    Terminal,
+    Search,
+    Edit,
+    Layers,
+    Send,
+    Stop,
+    Tools,
+    Minimize,
+    Restore,
+}
+
+pub(crate) fn icon(ui: &mut egui::Ui, glyph: Glyph, size: f32, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    let point = |x: f32, y: f32| rect.min + Vec2::new(x, y) * (size / 24.0);
+    let stroke = Stroke::new((size / 12.0).max(1.2), color);
+    let line = |coords: &[(f32, f32)]| {
+        for pair in coords.windows(2) {
+            painter.line_segment(
+                [point(pair[0].0, pair[0].1), point(pair[1].0, pair[1].1)],
+                stroke,
+            );
+        }
+    };
+    let circle = |x, y, r| {
+        painter.circle_stroke(point(x, y), r * size / 24.0, stroke);
+    };
+    let poly = |coords: &[(f32, f32)], fill| {
+        painter.add(egui::Shape::convex_polygon(
+            coords.iter().map(|&(x, y)| point(x, y)).collect(),
+            fill,
+            Stroke::NONE,
+        ));
+    };
+    match glyph {
+        Glyph::Logo => {
+            poly(
+                &[(2., 16.), (9., 3.), (13., 2.), (8., 16.), (6., 19.)],
+                Color32::from_rgb(164, 91, 255),
+            );
+            poly(
+                &[(10., 4.), (13., 2.), (22., 17.), (17., 20.), (12., 11.)],
+                Color32::from_rgb(119, 54, 238),
+            );
+            poly(
+                &[(7., 16.), (12., 13.), (17., 20.), (12., 18.)],
+                Color32::from_rgb(189, 130, 255),
+            );
+        }
+        Glyph::Code => {
+            line(&[(8., 6.), (2., 12.), (8., 18.)]);
+            line(&[(16., 6.), (22., 12.), (16., 18.)]);
+        }
+        Glyph::History => {
+            circle(12., 12., 8.);
+            line(&[(12., 7.), (12., 12.), (16., 14.)]);
+            line(&[(3., 6.), (3., 10.), (7., 10.)]);
+        }
+        Glyph::Bot => {
+            line(&[
+                (5., 9.),
+                (19., 9.),
+                (21., 11.),
+                (21., 17.),
+                (19., 19.),
+                (5., 19.),
+                (3., 17.),
+                (3., 11.),
+                (5., 9.),
+            ]);
+            line(&[(12., 9.), (12., 5.)]);
+            circle(12., 4., 1.);
+            circle(8., 14., 1.);
+            circle(16., 14., 1.);
+        }
+        Glyph::Cube => {
+            line(&[
+                (12., 2.),
+                (21., 7.),
+                (21., 17.),
+                (12., 22.),
+                (3., 17.),
+                (3., 7.),
+                (12., 2.),
+                (12., 12.),
+                (21., 7.),
+            ]);
+            line(&[(3., 7.), (12., 12.), (12., 22.)]);
+        }
+        Glyph::Settings => {
+            circle(12., 12., 5.);
+            circle(12., 12., 2.);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.;
+                let (s, c) = a.sin_cos();
+                line(&[(12. + c * 7., 12. + s * 7.), (12. + c * 10., 12. + s * 10.)]);
+            }
+        }
+        Glyph::Folder => {
+            line(&[
+                (3., 7.),
+                (3., 19.),
+                (21., 19.),
+                (21., 8.),
+                (12., 8.),
+                (10., 5.),
+                (3., 5.),
+                (3., 7.),
+            ]);
+        }
+        Glyph::File => {
+            line(&[
+                (5., 3.),
+                (15., 3.),
+                (20., 8.),
+                (20., 21.),
+                (5., 21.),
+                (5., 3.),
+            ]);
+            line(&[(15., 3.), (15., 9.), (20., 9.)]);
+        }
+        Glyph::Rust => {
+            circle(12., 12., 9.);
+            circle(12., 12., 6.);
+            line(&[
+                (9., 16.),
+                (9., 8.),
+                (14., 8.),
+                (16., 10.),
+                (14., 12.),
+                (9., 12.),
+                (16., 16.),
+            ]);
+        }
+        Glyph::Plus => {
+            line(&[(12., 5.), (12., 19.)]);
+            line(&[(5., 12.), (19., 12.)]);
+        }
+        Glyph::Refresh => {
+            line(&[
+                (20., 10.),
+                (18., 6.),
+                (13., 4.),
+                (7., 6.),
+                (4., 11.),
+                (5., 16.),
+                (9., 20.),
+                (15., 20.),
+                (19., 17.),
+            ]);
+            line(&[(20., 4.), (20., 10.), (14., 10.)]);
+        }
+        Glyph::Close => {
+            line(&[(6., 6.), (18., 18.)]);
+            line(&[(18., 6.), (6., 18.)]);
+        }
+        Glyph::Branch => {
+            circle(6., 5., 2.);
+            circle(6., 19., 2.);
+            circle(18., 5., 2.);
+            line(&[(6., 7.), (6., 17.)]);
+            line(&[(18., 7.), (16., 11.), (8., 13.)]);
+        }
+        Glyph::Check => {
+            circle(12., 12., 9.);
+            line(&[(7., 12.), (10., 15.), (17., 8.)]);
+        }
+        Glyph::Terminal => {
+            line(&[(3., 5.), (21., 5.), (21., 19.), (3., 19.), (3., 5.)]);
+            line(&[(6., 9.), (9., 12.), (6., 15.)]);
+            line(&[(12., 15.), (17., 15.)]);
+        }
+        Glyph::Search => {
+            circle(10., 10., 6.);
+            line(&[(15., 15.), (21., 21.)]);
+        }
+        Glyph::Edit => {
+            line(&[
+                (4., 20.),
+                (5., 15.),
+                (16., 4.),
+                (20., 8.),
+                (9., 19.),
+                (4., 20.),
+            ]);
+            line(&[(14., 6.), (18., 10.)]);
+        }
+        Glyph::Layers => {
+            line(&[(3., 8.), (12., 3.), (21., 8.), (12., 13.), (3., 8.)]);
+            line(&[(3., 12.), (12., 17.), (21., 12.)]);
+            line(&[(3., 16.), (12., 21.), (21., 16.)]);
+        }
+        Glyph::Send => {
+            line(&[(3., 3.), (21., 12.), (3., 21.), (7., 12.), (3., 3.)]);
+            line(&[(7., 12.), (21., 12.)]);
+        }
+        Glyph::Stop => {
+            line(&[(5., 5.), (19., 5.), (19., 19.), (5., 19.), (5., 5.)]);
+        }
+        Glyph::Minimize => {
+            line(&[(5., 15.), (19., 15.)]);
+        }
+        Glyph::Restore => {
+            line(&[(8., 7.), (8., 3.), (21., 3.), (21., 16.), (17., 16.)]);
+            line(&[(3., 8.), (16., 8.), (16., 21.), (3., 21.), (3., 8.)]);
+        }
+        Glyph::Tools => {
+            circle(12., 12., 8.);
+            line(&[(8., 12.), (11., 15.), (16., 8.)]);
+        }
+    }
+    response
+}
+
+pub(super) fn icon_button(
+    ui: &mut egui::Ui,
+    glyph: Glyph,
+    size: f32,
+    color: Color32,
+    label: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size + 12.0), egui::Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 5, CARD);
+    }
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_center_size(rect.center(), Vec2::splat(size)))
+            .layout(egui::Layout::centered_and_justified(
+                egui::Direction::TopDown,
+            )),
+    );
+    icon(&mut child, glyph, size, color);
+    response.on_hover_text(label)
+}
+
+pub(super) fn action_icon(
+    ui: &mut egui::Ui,
+    glyph: Glyph,
+    enabled: bool,
+    label: &str,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(40.0, 32.0), egui::Sense::click());
+        let fill = if !enabled {
+            CARD
+        } else if response.hovered() {
+            Color32::from_rgb(132, 72, 226)
+        } else {
+            super::BUTTON
+        };
+        ui.painter().rect_filled(rect, 6, fill);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_center_size(rect.center(), Vec2::splat(19.0)))
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::TopDown,
+                )),
+        );
+        icon(
+            &mut child,
+            glyph,
+            19.0,
+            if enabled { Color32::WHITE } else { MUTED },
+        );
+        response.on_hover_text(label)
+    })
+    .inner
+}
+
+pub(super) struct Workspace {
+    pub section: Section,
+    pub tools_expanded: bool,
+    pub tool_detail: Option<String>,
+    pub tools: Vec<(String, String)>,
+    pub branch: Option<String>,
+    pub close_pending: bool,
+    pub allow_close: bool,
+    pub close_error: String,
+    branch_checked: Instant,
+    pub editor: Editor,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        let mut tools = crate::agent::tool_catalog();
+        let order = [
+            "read_file",
+            "apply_anchored",
+            "search_files",
+            "run_command",
+            "list_files",
+            "write_file",
+            "live_edit",
+            "chat_history",
+        ];
+        tools.sort_by_key(|(name, _)| {
+            (
+                order.iter().position(|n| n == name).unwrap_or(order.len()),
+                name.clone(),
+            )
+        });
+        Self {
+            section: Section::Workspace,
+            tools_expanded: false,
+            tool_detail: None,
+            tools,
+            branch: None,
+            close_pending: false,
+            allow_close: false,
+            close_error: String::new(),
+            branch_checked: Instant::now() - Duration::from_secs(5),
+            editor: Editor::default(),
+        }
+    }
+}
+
+impl Workspace {
+    pub fn reset(&mut self, root: &Path) {
+        self.editor.reset(root);
+        self.branch_checked = Instant::now() - Duration::from_secs(5);
+        self.poll_branch(root);
+    }
+
+    pub fn poll_branch(&mut self, root: &Path) {
+        if self.branch_checked.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.branch_checked = Instant::now();
+        self.branch = root.ancestors().find_map(|dir| {
+            let git = dir.join(".git");
+            let git_dir = if git.is_dir() {
+                git
+            } else {
+                let contents = std::fs::read_to_string(&git).ok()?;
+                let target = contents.trim().strip_prefix("gitdir:")?.trim();
+                dir.join(target)
+            };
+            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+            Some(
+                head.trim()
+                    .strip_prefix("ref: refs/heads/")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Detached HEAD".into()),
+            )
+        });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    root: PathBuf,
+    tabs: Vec<Tab>,
+    selected: Option<usize>,
+    close_pending: Option<usize>,
+    notice: String,
+}
+
+enum Tab {
+    File(File),
+    Live {
+        id: u64,
+        path: PathBuf,
+        finished: bool,
+    },
+}
+
+struct File {
+    path: PathBuf,
+    original: String,
+    baseline: String,
+    text: String,
+    crlf: bool,
+    job: egui::text::LayoutJob,
+    numbers: String,
+    last_edit: Option<Instant>,
+    dirty: bool,
+}
+
+const FILE_LIMIT: usize = 512 * 1024;
+
+fn line_numbers(text: &str) -> String {
+    let count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    (1..=count)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn editor_job(text: &str, path: &Path) -> egui::text::LayoutJob {
+    if text.is_empty() || text.len() > 128 * 1024 {
+        return egui::text::LayoutJob::simple(
+            text.into(),
+            FontId::monospace(17.0),
+            TEXT,
+            f32::INFINITY,
+        );
+    }
+    let mut job = highlighted_job(text, &path.to_string_lossy(), false);
+    if job.text != text {
+        return egui::text::LayoutJob::simple(
+            text.into(),
+            FontId::monospace(17.0),
+            TEXT,
+            f32::INFINITY,
+        );
+    }
+    style_editor_job(&mut job);
+    job
+}
+
+pub(super) fn style_editor_job(job: &mut egui::text::LayoutJob) {
+    for section in &mut job.sections {
+        section.format.font_id = FontId::monospace(17.0);
+        section.format.color = match section.format.color.to_array() {
+            [101, 115, 126, 255] => Color32::from_rgb(91, 211, 119),
+            [180, 142, 173, 255] => Color32::from_rgb(83, 180, 255),
+            [143, 161, 179, 255] => Color32::from_rgb(105, 186, 255),
+            [163, 190, 140, 255] => Color32::from_rgb(245, 174, 103),
+            [192, 197, 206, 255] => TEXT,
+            _ => section.format.color,
+        };
+    }
+}
+
+impl File {
+    fn read(path: PathBuf) -> Result<Self, String> {
+        let text = crate::editing::read_source(&path, FILE_LIMIT)?;
+        if text.contains('\0') {
+            return Err("This file is not a text file.".into());
+        }
+        Ok(Self::from_text(path, text))
+    }
+
+    fn from_text(path: PathBuf, text: String) -> Self {
+        let crlf = text.contains("\r\n") && !text.replace("\r\n", "").contains('\n');
+        let display = if crlf {
+            text.replace("\r\n", "\n")
+        } else {
+            text.clone()
+        };
+        let job = editor_job(&display, &path);
+        let numbers = line_numbers(&display);
+        Self {
+            path,
+            original: text,
+            baseline: display.clone(),
+            text: display,
+            crlf,
+            job,
+            numbers,
+            last_edit: None,
+            dirty: false,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        let output = if self.crlf {
+            self.text.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            self.text.clone()
+        };
+        if output.len() > FILE_LIMIT {
+            return Err("File exceeds the editor size limit.".into());
+        }
+        let original = &self.original;
+        crate::live_commit::commit(&self.path, output.as_bytes(), FILE_LIMIT, |current| {
+            if current == original {
+                Ok(())
+            } else {
+                Err("The file changed on disk. Reopen it before saving.".into())
+            }
+        })?;
+        self.original = output;
+        self.baseline.clone_from(&self.text);
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+impl Tab {
+    fn path(&self) -> &Path {
+        match self {
+            Self::File(f) => &f.path,
+            Self::Live { path, .. } => path,
+        }
+    }
+    fn dirty(&self) -> bool {
+        matches!(self, Self::File(f) if f.dirty())
+    }
+}
+
+impl Editor {
+    pub fn dirty(&self) -> bool {
+        self.tabs.iter().any(Tab::dirty)
+    }
+    pub fn selected_path(&self) -> Option<&Path> {
+        self.selected.and_then(|i| self.tabs.get(i)).map(Tab::path)
+    }
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+    pub fn save_all(&mut self) -> Result<(), String> {
+        for tab in &mut self.tabs {
+            if let Tab::File(file) = tab {
+                if file.dirty() {
+                    file.save()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reset(&mut self, root: &Path) {
+        *self = Self::default();
+        self.root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        for name in [
+            "src/main.rs",
+            "src/lib.rs",
+            "README.md",
+            "Cargo.toml",
+            "package.json",
+        ] {
+            let path = root.join(name);
+            if path.is_file() && self.open_file(&path) {
+                break;
+            }
+        }
+    }
+
+    pub fn open_file(&mut self, path: &Path) -> bool {
+        let Ok(path) = path.canonicalize() else {
+            self.notice = "The file is no longer available.".into();
+            return false;
+        };
+        if !path.starts_with(&self.root) {
+            self.notice = "The file is outside the workspace.".into();
+            return false;
+        }
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t, Tab::File(f) if f.path == path))
+        {
+            self.selected = Some(index);
+            return true;
+        }
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t, Tab::Live { path: p, .. } if *p == path))
+        {
+            if matches!(
+                self.tabs[index],
+                Tab::Live {
+                    finished: false,
+                    ..
+                }
+            ) {
+                self.selected = Some(index);
+                return true;
+            }
+            match File::read(path) {
+                Ok(file) => {
+                    self.tabs[index] = Tab::File(file);
+                    self.selected = Some(index);
+                    self.notice.clear();
+                    return true;
+                }
+                Err(error) => {
+                    self.notice = error;
+                    return false;
+                }
+            }
+        }
+        match File::read(path) {
+            Ok(file) => {
+                self.tabs.push(Tab::File(file));
+                self.selected = Some(self.tabs.len() - 1);
+                self.notice.clear();
+                true
+            }
+            Err(error) => {
+                self.notice = error;
+                false
+            }
+        }
+    }
+
+    pub fn open_live(&mut self, id: u64, path: PathBuf) {
+        let path = path.canonicalize().unwrap_or(path);
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t, Tab::Live { id: existing, .. } if *existing == id))
+        {
+            self.selected = Some(index);
+        } else if let Some(index) = self.tabs.iter().position(|t| match t {
+            Tab::File(file) => file.path == path && !file.dirty(),
+            Tab::Live {
+                path: current,
+                finished: true,
+                ..
+            } => *current == path,
+            _ => false,
+        }) {
+            self.tabs[index] = Tab::Live {
+                id,
+                path,
+                finished: false,
+            };
+            self.selected = Some(index);
+        } else {
+            self.tabs.push(Tab::Live {
+                id,
+                path,
+                finished: false,
+            });
+            self.selected = Some(self.tabs.len() - 1);
+        }
+    }
+
+    pub fn finish_live(&mut self, id: u64) {
+        for tab in &mut self.tabs {
+            if let Tab::Live {
+                id: current,
+                finished,
+                ..
+            } = tab
+            {
+                if *current == id {
+                    *finished = true;
+                }
+            }
+        }
+    }
+
+    pub fn disk_changed(&mut self, path: Option<&Path>) {
+        for tab in &mut self.tabs {
+            if let Tab::File(file) = tab {
+                if path.is_some_and(|p| p != file.path) || file.dirty() {
+                    continue;
+                }
+                if let Ok(text) = crate::editing::read_source(&file.path, FILE_LIMIT) {
+                    if text != file.original && !text.contains('\0') {
+                        *file = File::from_text(file.path.clone(), text);
+                    }
+                }
+            }
+        }
+    }
+
+    fn close(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        self.selected = match (self.selected, self.tabs.len()) {
+            (_, 0) => None,
+            (Some(i), n) if i == index => Some(index.min(n - 1)),
+            (Some(i), _) if i > index => Some(i - 1),
+            (selected, _) => selected,
+        };
+    }
+
+    fn save(&mut self, index: usize) {
+        if let Some(Tab::File(file)) = self.tabs.get_mut(index) {
+            self.notice = match file.save() {
+                Ok(()) => "File saved.".into(),
+                Err(error) => error,
+            };
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, live: &mut live_editor::Editors, busy: bool) {
+        for index in (0..self.tabs.len()).rev() {
+            if matches!(self.tabs[index], Tab::Live { id, .. } if !live.contains(id)) {
+                self.close(index);
+            }
+        }
+        let mut close = None;
+        Frame::default()
+            .fill(SIDE)
+            .inner_margin(egui::Margin::symmetric(6, 5))
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("editor_tabs")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (i, tab) in self.tabs.iter().enumerate() {
+                                let selected = self.selected == Some(i);
+                                let name = tab
+                                    .path()
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("File");
+                                let fill = if selected { BG } else { SIDE };
+                                let response = Frame::default()
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .corner_radius(5)
+                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let glyph = if tab
+                                                .path()
+                                                .extension()
+                                                .is_some_and(|e| e == "rs")
+                                            {
+                                                Glyph::Rust
+                                            } else {
+                                                Glyph::File
+                                            };
+                                            icon(
+                                                ui,
+                                                glyph,
+                                                17.0,
+                                                if matches!(glyph, Glyph::Rust) {
+                                                    Color32::from_rgb(248, 145, 86)
+                                                } else {
+                                                    MUTED
+                                                },
+                                            );
+                                            let label = if tab.dirty() {
+                                                format!("{name} ●")
+                                            } else {
+                                                name.to_owned()
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(RichText::new(label).color(
+                                                        if selected { TEXT } else { MUTED },
+                                                    ))
+                                                    .sense(egui::Sense::click()),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.selected = Some(i);
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                Glyph::Close,
+                                                12.0,
+                                                MUTED,
+                                                "Close tab",
+                                            )
+                                            .clicked()
+                                            {
+                                                close = Some(i);
+                                            }
+                                        });
+                                    });
+                                if selected {
+                                    ui.painter().line_segment(
+                                        [
+                                            response.response.rect.left_bottom(),
+                                            response.response.rect.right_bottom(),
+                                        ],
+                                        Stroke::new(2.0, PURPLE),
+                                    );
+                                }
+                            }
+                        });
+                    });
+            });
+        if let Some(index) = close {
+            if self.tabs[index].dirty() {
+                self.close_pending = Some(index);
+            } else {
+                self.close(index);
+            }
+        }
+        if let Some(index) = self.close_pending {
+            let mut cancel = false;
+            let mut discard = false;
+            let mut save = false;
+            egui::Modal::new(egui::Id::unique("editor_close"))
+                .frame(
+                    Frame::default()
+                        .fill(SIDE)
+                        .stroke(Stroke::new(1.0, super::BORDER))
+                        .corner_radius(8)
+                        .inner_margin(18),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.heading("Unsaved file");
+                    ui.label("Save your changes before closing this tab?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("Discard").clicked() {
+                            discard = true;
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("Save")).clicked() {
+                            save = true;
+                        }
+                    });
+                });
+            if save {
+                self.save(index);
+                if !self.tabs[index].dirty() {
+                    discard = true;
+                } else {
+                    cancel = true;
+                }
+            }
+            if discard {
+                self.close(index);
+            }
+            if cancel || discard {
+                self.close_pending = None;
+            }
+        }
+        let Some(index) = self.selected else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(70.0);
+                icon(ui, Glyph::Code, 36.0, PURPLE);
+                ui.heading("Workspace editor");
+                ui.label("Open a file from the workspace to view it here.");
+            });
+            if !self.notice.is_empty() {
+                ui.colored_label(RED, &self.notice);
+            }
+            return;
+        };
+        if !self.notice.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&self.notice).color(MUTED));
+                if ui.small_button("Dismiss").clicked() {
+                    self.notice.clear();
+                }
+            });
+        }
+        match &mut self.tabs[index] {
+            Tab::Live { id, .. } => {
+                live.show_inline(ui, *id);
+            }
+            Tab::File(file) => {
+                let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+                let mut save = false;
+                ui.horizontal(|ui| {
+                    icon(ui, Glyph::File, 15.0, MUTED);
+                    let relative = file.path.strip_prefix(&self.root).unwrap_or(&file.path);
+                    let breadcrumb = relative
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    ui.label(RichText::new(breadcrumb).size(13.0).color(MUTED))
+                        .on_hover_text(file.path.display().to_string());
+                    if !cfg!(windows) {
+                        ui.label(RichText::new("Read only").size(12.0).color(MUTED));
+                    }
+                    if file.dirty() {
+                        save = ui.add_enabled(!busy, egui::Button::new("Save")).clicked();
+                    }
+                });
+                ui.separator();
+                if file.job.text != file.text {
+                    let recent = file
+                        .last_edit
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(160));
+                    if recent {
+                        ui.ctx().request_repaint_after(Duration::from_millis(160));
+                    } else {
+                        file.job = editor_job(&file.text, &file.path);
+                    }
+                }
+                let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, _: f32| {
+                    let mut job = if file.job.text == buffer.as_str() {
+                        file.job.clone()
+                    } else {
+                        egui::text::LayoutJob::simple(
+                            buffer.as_str().to_owned(),
+                            FontId::monospace(17.0),
+                            TEXT,
+                            f32::INFINITY,
+                        )
+                    };
+                    job.wrap.max_width = f32::INFINITY;
+                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                };
+                egui::ScrollArea::both()
+                    .id_salt(("source", &file.path))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.horizontal_top(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&file.numbers)
+                                        .monospace()
+                                        .size(17.0)
+                                        .color(MUTED),
+                                )
+                                .selectable(false),
+                            );
+                            let response = if cfg!(windows) {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut file.text)
+                                        .code_editor()
+                                        .id_salt("source_edit")
+                                        .font(FontId::monospace(17.0))
+                                        .frame(Frame::NONE)
+                                        .desired_rows(1)
+                                        .char_limit(FILE_LIMIT)
+                                        .desired_width(ui.available_width().max(100.0))
+                                        .layouter(&mut layouter),
+                                )
+                            } else {
+                                ui.add(
+                                    egui::Label::new(file.job.clone())
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(true),
+                                )
+                            };
+                            if response.changed() {
+                                file.numbers = line_numbers(&file.text);
+                                file.last_edit = Some(Instant::now());
+                                file.dirty = file.text != file.baseline;
+                            }
+                            if response.has_focus() && save_key {
+                                save = true;
+                            }
+                        });
+                    });
+                if save && !busy && file.dirty() {
+                    self.save(index);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_layout_preserves_unicode_and_line_numbers() {
+        for text in [
+            "",
+            "fn main() {\n    // café\n}\n",
+            "[Source revision: example]\ntext",
+        ] {
+            let job = editor_job(text, Path::new("example.rs"));
+            assert_eq!(job.text, text);
+        }
+        assert_eq!(line_numbers("one\ntwo\n"), "1\n2\n3");
+    }
+
+    #[test]
+    fn source_tabs_keep_original_line_endings_and_unsaved_state() {
+        let file = File::from_text(PathBuf::from("example.rs"), "one\r\ntwo\r\n".into());
+        assert!(file.crlf);
+        assert_eq!(file.text, "one\ntwo\n");
+        assert_eq!(file.original, "one\r\ntwo\r\n");
+        let mut editor = Editor {
+            tabs: vec![
+                Tab::File(file),
+                Tab::Live {
+                    id: 4,
+                    path: "other.rs".into(),
+                    finished: false,
+                },
+            ],
+            selected: Some(1),
+            ..Default::default()
+        };
+        if let Tab::File(file) = &mut editor.tabs[0] {
+            file.text.push_str("three\n");
+            file.dirty = file.text != file.baseline;
+        }
+        assert!(editor.dirty());
+        editor.close(0);
+        assert_eq!(editor.selected, Some(0));
+        assert!(!editor.dirty());
+    }
+
+    #[test]
+    fn editor_reuses_tabs_and_rejects_files_outside_workspace() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut editor = Editor::default();
+        editor.reset(root);
+        let count = editor.tab_count();
+        assert!(count > 0);
+        assert!(editor.open_file(&root.join("src/main.rs")));
+        assert_eq!(editor.tab_count(), count);
+        let path = root.join("src/main.rs");
+        editor.open_live(7, path.clone());
+        assert_eq!(editor.tab_count(), count);
+        editor.finish_live(7);
+        assert!(editor.open_file(&path));
+        assert_eq!(editor.tab_count(), count);
+        assert!(matches!(
+            editor.tabs[editor.selected.unwrap()],
+            Tab::File(_)
+        ));
+        assert!(!editor.open_file(&std::env::temp_dir()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saving_preserves_line_endings_and_detects_disk_changes() {
+        use std::io::Write;
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("agenthera_editor_{}.rs", crate::history::new_id()));
+        let mut disk = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let fixture = Fixture(path);
+        disk.write_all(b"one\r\n").unwrap();
+        drop(disk);
+        let mut file = File::read(fixture.0.clone()).unwrap();
+        file.text.push_str("two\n");
+        file.save().unwrap();
+        assert_eq!(std::fs::read(&fixture.0).unwrap(), b"one\r\ntwo\r\n");
+        std::fs::write(&fixture.0, b"changed\r\n").unwrap();
+        file.text.push_str("three\n");
+        assert!(file.save().is_err());
+        assert_eq!(std::fs::read(&fixture.0).unwrap(), b"changed\r\n");
+    }
+}
