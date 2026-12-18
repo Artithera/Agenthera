@@ -3201,7 +3201,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             let has_content = args.get("content").is_some_and(|v| !v.is_null());
             let has_instruction = args.get("instruction").is_some_and(|v| !v.is_null());
             if has_content && !has_instruction && write_file_requires_instruction(&target, args) {
-                return Err("Source-code files must be created through instruction so the coding subagent can generate and stream the source. Do not provide content; retry with a concrete instruction.".into());
+                return Err("Source-code files must be created through instruction so the general-purpose coding subagent can generate and stream the source. Do not provide content; retry with a concrete instruction.".into());
             }
             let mut _generated_preview = None;
             let mut generated_buffer: Option<live_edit::Buffer> = None;

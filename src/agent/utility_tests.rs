@@ -315,7 +315,7 @@ fn generated_rust_file_streams_and_saves_without_review_or_approval() {
             &mut socket,
             &[
                 json!({"choices":[{"index":0,"delta":{"content":"pub fn answer() -> "}}]}),
-                json!({"choices":[{"index":0,"delta":{"content":"u32 { 42 }\\n"}}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"u32 { 42 }\n"}}]}),
                 json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
             ],
         );
