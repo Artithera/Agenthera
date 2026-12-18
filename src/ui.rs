@@ -1878,7 +1878,7 @@ fn review_activity(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &mut
 
 fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
     let dimensions = if let Some(image) = &tool.computer_image {
-        image.size()
+        image.resolution()
     } else if let Some(artifact) = &tool.screenshot_artifact {
         if !artifact.valid_size() {
             muted(ui, "Screenshot dimensions are invalid.");
@@ -2842,7 +2842,7 @@ impl eframe::App for Agenthera {
         self.workspace_window_controls(ui);
         if crate::computer::active() {
             let mut stop_control = false;
-            egui::Area::new(egui::Id::new("computer-control-indicator"))
+            egui::Area::new(egui::Id::unique("computer-control-indicator"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
                 .order(egui::Order::Foreground)
                 .show(&ctx, |ui| {
