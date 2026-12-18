@@ -460,7 +460,7 @@ pub fn read_agent(
 pub fn read_agent_checked(
     reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
     publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
-    preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
+    mut preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
 ) -> Result<Completion, String> {
     read_agent_with_probabilities(
         reader, event_stream, cancel, sequential_writes, publish, tool_delta,

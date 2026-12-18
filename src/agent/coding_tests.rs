@@ -4,7 +4,7 @@
 use super::*;
 
 #[test]
-fn coding_profiles_route_by_language_and_fall_back_to_default() {
+fn coding_profiles_route_models_without_language_gating_subagent_creation() {
     let mut config = Config::default();
     config.endpoint = "http://main.example/v1".into();
     config.model = "main-model".into();
@@ -16,34 +16,26 @@ fn coding_profiles_route_by_language_and_fall_back_to_default() {
         endpoint: String::new(),
         model: "rust-coder".into(),
     };
-    config.coding_javascript = CodingModelProfile::default();
 
-    let (rust, rust_model, rust_language, rust_uses_main) =
+    let (rust, rust_model, rust_uses_main) =
         coding_model_for_path(&config, Path::new("src/lib.rs")).unwrap();
     assert_eq!(rust.model, "rust-coder");
     assert_eq!(rust.endpoint, "http://coder.example/v1");
     assert_eq!(rust_model, "rust-coder");
-    assert_eq!(rust_language, "Rust");
     assert!(!rust_uses_main);
 
-    let (javascript, js_model, js_language, js_uses_main) =
-        coding_model_for_path(&config, Path::new("src/app.tsx")).unwrap();
-    assert_eq!(javascript.model, "general-coder");
-    assert_eq!(javascript.endpoint, "http://coder.example/v1");
-    assert_eq!(js_model, "general-coder");
-    assert_eq!(js_language, "JavaScript / TypeScript");
-    assert!(!js_uses_main);
-
-    let (python, py_model, py_language, py_uses_main) =
-        coding_model_for_path(&config, Path::new("tools/build.py")).unwrap();
-    assert_eq!(python.model, "general-coder");
-    assert_eq!(py_model, "general-coder");
-    assert_eq!(py_language, "Python");
-    assert!(!py_uses_main);
+    for path in ["src/app.tsx", "tools/build.py", "main.go", "src/component.vue", "README.md", "extensionless"] {
+        let (subagent, model, uses_main) =
+            coding_model_for_path(&config, Path::new(path)).unwrap();
+        assert_eq!(subagent.model, "general-coder", "{path}");
+        assert_eq!(subagent.endpoint, "http://coder.example/v1", "{path}");
+        assert_eq!(model, "general-coder", "{path}");
+        assert!(!uses_main, "{path}");
+    }
 }
 
 #[test]
-fn language_profile_overrides_its_endpoint_and_unconfigured_languages_use_main_model() {
+fn language_profile_overrides_its_endpoint_without_gating_other_paths() {
     let mut config = Config::default();
     config.endpoint = "http://main.example/v1".into();
     config.model = "main-model".into();
@@ -51,18 +43,17 @@ fn language_profile_overrides_its_endpoint_and_unconfigured_languages_use_main_m
         endpoint: "http://rust.example/v1".into(),
         model: "rust-model".into(),
     };
-    let (rust, _, _, uses_main) = coding_model_for_path(&config, Path::new("main.rs")).unwrap();
+    let (rust, _, uses_main) = coding_model_for_path(&config, Path::new("main.rs")).unwrap();
     assert_eq!(rust.endpoint, "http://rust.example/v1");
     assert!(!uses_main);
 
-    let (go, go_model, go_language, go_uses_main) =
-        coding_model_for_path(&config, Path::new("main.go")).unwrap();
-    assert_eq!(go.endpoint, "http://main.example/v1");
-    assert_eq!(go.model, "main-model");
-    assert_eq!(go_model, "main-model");
-    assert_eq!(go_language, "Go");
-    assert!(go_uses_main);
-    assert!(coding_model_for_path(&config, Path::new("README.md")).is_none());
+    for path in ["main.go", "README.md", "extensionless"] {
+        let (general, model, uses_main) = coding_model_for_path(&config, Path::new(path)).unwrap();
+        assert_eq!(general.endpoint, "http://main.example/v1");
+        assert_eq!(general.model, "main-model");
+        assert_eq!(model, "main-model");
+        assert!(uses_main);
+    }
 }
 
 #[test]
@@ -70,11 +61,12 @@ fn configured_default_coding_profile_overrides_without_mutating_main_model() {
     let mut config = Config::default();
     config.model = "main-model".into();
     config.endpoint = "http://main.example/v1".into();
-    config.coding_default.model = "specialist-model".into();
+    config.coding_default.model = "general-coder".into();
 
-    let (specialist, _, _, uses_main) =
+    let (subagent, model, uses_main) =
         coding_model_for_path(&config, Path::new("src/main.go")).unwrap();
-    assert_eq!(specialist.model, "specialist-model");
+    assert_eq!(subagent.model, "general-coder");
+    assert_eq!(model, "general-coder");
     assert!(!uses_main);
     assert_eq!(config.model, "main-model");
     assert_eq!(config.endpoint, "http://main.example/v1");
@@ -99,20 +91,19 @@ fn specialist_connection_failure_only_qualifies_for_pre_output_fallback() {
 }
 
 #[test]
-fn main_model_is_the_default_coding_subagent_for_supported_source_files() {
+fn main_model_is_the_default_general_purpose_coding_subagent_for_any_path() {
     let mut config = Config::default();
     config.endpoint = "http://main.example/v1".into();
     config.model = "loaded-main-model".into();
 
-    for path in ["src/lib.rs", "src/app.tsx", "tools/script.py", "cmd/main.go", "src/main.cpp"] {
-        let (subagent, model, _, uses_main) =
+    for path in ["src/lib.rs", "src/app.tsx", "tools/script.py", "cmd/main.go", "src/main.cpp", "README.md", "extensionless", "unknown.custom"] {
+        let (subagent, model, uses_main) =
             coding_model_for_path(&config, Path::new(path)).unwrap();
         assert!(uses_main, "{path} should use the main model by default");
         assert_eq!(model, "loaded-main-model");
         assert_eq!(subagent.model, config.model);
         assert_eq!(subagent.endpoint, config.endpoint);
     }
-    assert!(coding_model_for_path(&config, Path::new("README.md")).is_none());
 }
 
 #[test]

@@ -29,6 +29,7 @@ struct Quoted {
     value: String,
 }
 
+#[derive(Debug)]
 pub(crate) enum Part {
     Path(String),
     Start(Value),
