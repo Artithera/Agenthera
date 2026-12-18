@@ -543,6 +543,16 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         // rejects OpenAI's logprobs fields but accepts its native n_probs option.
         if token_probabilities {
             set_token_probability_options(&mut request, config.managed);
+            if config.managed {
+                // llama.cpp stores probability output for streamed generation, but
+                // omits it from streamed Chat Completions chunks. Request the final
+                // non-streaming payload, then replay its real token probabilities.
+                request["stream"] = json!(false);
+                if let Some(fields) = request.as_object_mut() {
+                    fields.remove("stream_options");
+                }
+                status(tx, "Generating response for token playback; visual replay starts after generation completes.");
+            }
         }
         let request_started = Instant::now();
         let first_output = std::cell::Cell::new(None::<Duration>);
