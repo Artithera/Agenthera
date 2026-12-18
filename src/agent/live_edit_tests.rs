@@ -202,7 +202,11 @@ fn run_case(outcome: Outcome) {
     }
     let result = worker.join().unwrap();
     model.join().unwrap();
-    assert!(specialist_changes >= 1);
+    if matches!(outcome, Outcome::Interrupted) {
+        assert_eq!(specialist_changes, 0);
+    } else {
+        assert!(specialist_changes >= 1);
+    }
     let disk = fs::read_to_string(&file).unwrap();
     match outcome {
         Outcome::Approve | Outcome::FullApprove => {
