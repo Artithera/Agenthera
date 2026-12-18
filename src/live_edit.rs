@@ -355,6 +355,16 @@ impl Buffer {
         self.change(end..end, text.to_owned())
     }
 
+    pub fn reconcile_full(&mut self, answer: &str) -> Result<Option<Change>, String> {
+        if self.begin.strategy != Strategy::Full {
+            return Err("Only full replacements can be reconciled.".into());
+        }
+        if self.working == answer {
+            return Ok(None);
+        }
+        self.change(0..self.working.len(), answer.to_owned()).map(Some)
+    }
+
     fn edit_range(&self, first: usize, last: usize) -> Result<(usize, usize, usize), String> {
         if self.begin.strategy != Strategy::Incremental {
             return Err("Unexpected incremental edit.".into());
@@ -978,6 +988,15 @@ mod tests {
         assert!(decoder.push(r#"{"start":1,"end":2,"text":"A\n","extra":1}"#, &mut b, |_| Ok(())).is_err());
         assert!(b.finish().is_err());
         assert!(b.approve().is_err());
+    }
+
+    #[test]
+    fn full_reconciliation_replaces_replayed_continuation_text() {
+        let mut b = buffer("old\n", "full");
+        b.append("value = value = 42\n").unwrap();
+        let correction = b.reconcile_full("value = 42\n").unwrap().unwrap();
+        assert_eq!(correction.range, 0.."value = value = 42\n".len());
+        assert_eq!(b.working, "value = 42\n");
     }
 
     #[test]
