@@ -2196,7 +2196,7 @@ fn coding_model_for_path(config: &Config, path: &Path) -> Option<(Config, String
     let profile = specific
         .filter(|profile| !profile.model.trim().is_empty())
         .or_else(|| (!config.coding_default.model.trim().is_empty()).then_some(&config.coding_default));
-    let (mut specialist, model, uses_main_model) = if let Some(profile) = profile {
+    let (specialist, model, uses_main_model) = if let Some(profile) = profile {
         let endpoint = if !profile.endpoint.trim().is_empty() {
             profile.endpoint.trim()
         } else if !config.coding_default.endpoint.trim().is_empty() {
@@ -2229,7 +2229,7 @@ fn coding_model_for_path(config: &Config, path: &Path) -> Option<(Config, String
     Some((specialist, model, language.to_owned(), uses_main_model))
 }
 
-fn should_fallback_to_main_model(uses_main_model: bool, output_revision: usize, error: &str) -> bool {
+fn should_fallback_to_main_model(uses_main_model: bool, output_revision: u64, error: &str) -> bool {
     !uses_main_model && output_revision == 0 && specialist_unavailable_before_output(error)
 }
 
