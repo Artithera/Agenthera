@@ -2362,31 +2362,29 @@ fn generate_live(
         tx.send(event)
             .map_err(|_| "UI closed.".to_owned())
     };
-    let mut pending = String::new();
-    let mut last_flush = Instant::now();
     loop {
         if let Err(error) = check_cancel(cancel) {
             signal.store(true, Ordering::Release);
             return Err(error);
         }
-        let disconnected = match chunks.recv_timeout(Duration::from_millis(40)) {
-            Ok(text) => { pending.push_str(&text); false }
+        let disconnected = match chunks.recv_timeout(Duration::from_millis(16)) {
+            Ok(text) => {
+                // Each received model fragment is applied and published before
+                // waiting for the next one. The center editor follows the same
+                // revision stream that will later be validated and committed.
+                let update = match strategy {
+                    live_edit::Strategy::Full => buffer.append(&text).and_then(&mut publish),
+                    live_edit::Strategy::Incremental => decoder.push(&text, buffer, &mut publish),
+                };
+                if let Err(error) = update {
+                    signal.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                false
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => false,
             Err(mpsc::RecvTimeoutError::Disconnected) => true,
         };
-        // Batch small token deltas to avoid shifting a large document per token.
-        if !pending.is_empty() && (disconnected || pending.len() >= 2048 || last_flush.elapsed() >= Duration::from_millis(80)) {
-            let update = match strategy {
-                live_edit::Strategy::Full => buffer.append(&pending).and_then(&mut publish),
-                live_edit::Strategy::Incremental => decoder.push(&pending, buffer, &mut publish),
-            };
-            if let Err(error) = update {
-                signal.store(true, Ordering::Release);
-                return Err(error);
-            }
-            pending.clear();
-            last_flush = Instant::now();
-        }
         if disconnected { break; }
     }
     let (answer, metrics) = worker
