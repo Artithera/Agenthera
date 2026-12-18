@@ -622,7 +622,7 @@ impl Agenthera {
                     .inner_margin(egui::Margin::same(7)),
             )
             .show(ui, |ui| {
-                decision = self.ide.editor.show(ui, &mut self.live_editors, busy, pending);
+                decision = self.ide.editor.show(ui, busy, pending);
             });
         if let Some(decision) = decision {
             if let Some(approval) = self.approval.take() { let _ = approval.reply.send(decision); }
