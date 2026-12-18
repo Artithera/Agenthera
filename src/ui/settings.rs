@@ -12,7 +12,7 @@ const PAGES: [(&str, &str, &str); 8] = [
     ("Runtime logs", "Inspect output from the local model server.", "diagnostics errors console filter"),
     ("Profile", "Manage your local profile picture.", "avatar image import"),
     ("About", "Version, attribution and licensing.", "copyright source github agpl"),
-    ("Appearance", "Personalize the conversation and composer.", "chat width font size spacing avatars scroll follow enter shortcut keyboard send"),
+    ("Appearance", "Personalize the conversation and composer.", "chat width font size spacing avatars scroll follow enter shortcut keyboard send token streaming sequential convergence probability animation"),
 ];
 
 fn page_matches(index: usize, query: &str) -> bool {
@@ -276,6 +276,20 @@ fn appearance(ui: &mut Ui, chat: &mut runtime::ChatSettings, profile: &crate::pr
         });
         ui.checkbox(&mut chat.avatars, "Show profile pictures");
         ui.checkbox(&mut chat.follow, "Follow new messages while at the bottom");
+    });
+    group(ui, "Token streaming", |ui| {
+        use runtime::StreamingStyle::*;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut chat.streaming_style, Standard, "Standard");
+            ui.selectable_value(&mut chat.streaming_style, Sequential, "Sequential");
+            ui.selectable_value(&mut chat.streaming_style, Convergence, "Convergence");
+        });
+        muted(ui, match chat.streaming_style {
+            Standard => "Display generated text immediately.",
+            Sequential => "Crossfade through real alternative tokens, moving upward into the sampled token.",
+            Convergence => "Show real alternatives together, fading them out as the sampled token settles.",
+        });
+        muted(ui, "Visual only. Applies to plain assistant prose when the server supplies usable token probabilities. Structured text and unsupported servers use standard streaming. Save settings to remember your choice.");
     });
     group(ui, "Composer", |ui| {
         ui.horizontal_wrapped(|ui| {

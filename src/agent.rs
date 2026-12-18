@@ -58,6 +58,8 @@ pub struct Config {
     pub screenshot_workspaces: Vec<PathBuf>,
     pub vision: bool,
     pub reasoning: bool,
+    #[serde(skip)]
+    pub(crate) token_probabilities: bool,
     pub workspace_memory: bool,
     pub context_capacity: u32,
     pub instructions: String,
@@ -78,7 +80,7 @@ impl Default for Config {
             screenshot_workspaces: Vec::new(),
             team_prompts: Default::default(),
             team_settings: Default::default(),
-            vision: false, reasoning: true, team_mode: false, instructions: String::new(), review: review::Settings::default(), semantic: None,
+            vision: false, reasoning: true, token_probabilities: false, team_mode: false, instructions: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
 }
@@ -111,6 +113,7 @@ pub enum Event {
     Activity(String),
     RoundStarted,
     Delta { reasoning: bool, text: String, at: Instant },
+    TokenProbabilities { tokens: Vec<stream::TokenProbability>, at: Instant },
     RoundTools,
     ToolDraft { id: u64, name: String, arguments: String, at: Instant },
     ToolStarted { id: u64, title: String, detail: String },
@@ -458,6 +461,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
     let mut recovery_hint = String::new();
     let mut team_update = String::new();
     let mut work = TurnWork::default();
+    let mut token_probabilities = config.token_probabilities && config.semantic.is_none();
     for round in 1..=max_rounds {
         check_cancel(cancel)?;
         let before = context.count();
@@ -513,10 +517,25 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         if config.managed {
             request["parallel_tool_calls"] = json!(batching);
         }
-        let req = model_post(&http, config);
+        if token_probabilities {
+            request["logprobs"] = json!(true);
+            request["top_logprobs"] = json!(5);
+        }
         let request_started = Instant::now();
         let first_output = std::cell::Cell::new(None::<Duration>);
-        let response = match req.send_string(&request.to_string()) {
+        let mut result = model_post(&http, config).send_string(&request.to_string());
+        // Retry rejected HTTP requests only, never a stream which has begun.
+        if token_probabilities && matches!(&result, Err(ureq::Error::Status(400 | 422, _))) {
+            token_probabilities = false;
+            if let Some(fields) = request.as_object_mut() {
+                fields.remove("logprobs");
+                fields.remove("top_logprobs");
+            }
+            check_cancel(cancel)?;
+            status(tx, "Token probability request rejected; using standard streaming for this turn.");
+            result = model_post(&http, config).send_string(&request.to_string());
+        }
+        let response = match result {
             Ok(response) => {
                 overflow_retries = 0;
                 if let Some((id, _)) = &preview {
@@ -565,7 +584,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         let is_sse = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
         let mut tool_ids = [0u64; 16];
         let mut preflights: [crate::source::Preflight; 16] = std::array::from_fn(|_| Default::default());
-        let decoded = stream::read_agent_checked(response.into_reader(), is_sse, cancel, !batching, |reasoning, text| {
+        let decoded = stream::read_agent_with_probabilities(response.into_reader(), is_sse, cancel, !batching, |reasoning, text| {
             if !text.is_empty() && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
             let _ = tx.send(Event::Delta { reasoning, text: text.to_owned(), at: Instant::now() });
         }, |index, name, arguments| {
@@ -585,6 +604,10 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                 })?;
             }
             Ok(())
+        }, |tokens| {
+            if token_probabilities && !tokens.is_empty() {
+                let _ = tx.send(Event::TokenProbabilities { tokens, at: Instant::now() });
+            }
         });
         check_cancel(cancel)?;
         let completion = match decoded {
