@@ -28,6 +28,18 @@ struct Shared {
 
 struct Session { shared: Shared, watcher: Option<thread::JoinHandle<()>> }
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static X11_THREADS_READY: OnceLock<bool> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn initialize() -> bool {
+    *X11_THREADS_READY.get_or_init(|| unsafe { XInitThreads() != 0 })
+}
+#[cfg(windows)]
+pub fn initialize() -> bool { true }
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn initialize() -> bool { false }
+
 fn slot() -> &'static Mutex<Option<Session>> { SESSION.get_or_init(|| Mutex::new(None)) }
 
 pub fn active() -> bool {
@@ -144,11 +156,17 @@ fn watch_escape(shared: Shared, ready: mpsc::SyncSender<Result<(), String>>) {
     }
     #[cfg(target_os = "linux")]
     unsafe {
-        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland")) {
+        let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+        if session_type.eq_ignore_ascii_case("wayland")
+            || (session_type.is_empty() && std::env::var_os("WAYLAND_DISPLAY").is_some())
+        {
             let _ = ready.send(Err("Global Escape and desktop input are unavailable on Wayland. Use an X11 session.".into()));
             return;
         }
-        let _ = XInitThreads();
+        if !initialize() {
+            let _ = ready.send(Err("Xlib thread support could not be initialized at application startup. Restart Agenthera before using Computer Use.".into()));
+            return;
+        }
         let display = XOpenDisplay(ptr::null());
         if display.is_null() {
             let _ = ready.send(Err("Could not connect to X11. Computer Use requires an active X11 session.".into()));
@@ -390,6 +408,9 @@ fn dimensions() -> Result<(i32,i32),String> {
 #[cfg(windows)]
 fn capture() -> Result<Preview,String> {
     let (w,h)=dimensions()?;
+    if w <= 0 || h <= 0 || w as u64 * h as u64 > 25_000_000 {
+        return Err("Windows desktop dimensions exceed the supported capture limit.".into());
+    }
     let ox=unsafe{GetSystemMetrics(76)}; let oy=unsafe{GetSystemMetrics(77)};
     let screen=unsafe{GetDC(ptr::null_mut())}; if screen.is_null(){return Err("Desktop display context unavailable.".into());}
     let mem=unsafe{CreateCompatibleDC(screen)};

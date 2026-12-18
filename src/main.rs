@@ -30,6 +30,9 @@ mod web_browse;
 mod utilities;
 
 fn main() -> eframe::Result<()> {
+    if !computer::initialize() {
+        eprintln!("Agenthera desktop control is unavailable on this platform.");
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1520.0, 880.0])
