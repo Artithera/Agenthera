@@ -665,7 +665,7 @@ impl Team<'_> {
                         let _ = self.tx.send(Event::AdvisorToolLinked {
                             advisor_id: id, id: job.activity_id, name: job.name.clone(),
                         });
-                        let result = super::execute_job(self.root, &job, self.config, "Read-only advisor investigation", self.tx, self.cancel, &std::sync::Mutex::new(()));
+                        let result = super::execute_job(self.root, &job, self.config, "Read-only advisor investigation", self.tx, self.cancel, &std::sync::Mutex::new(()), None);
                         excerpt(result.message["content"].as_str().unwrap_or(""), (self.capacity as usize / 5).clamp(768, 4096))
                     }
                 };
