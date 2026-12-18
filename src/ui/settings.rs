@@ -289,6 +289,7 @@ fn appearance(ui: &mut Ui, chat: &mut runtime::ChatSettings, profile: &crate::pr
             Sequential => "Crossfade through real alternative tokens, moving upward into the sampled token.",
             Convergence => "Show real alternatives together, fading them out as the sampled token settles.",
         });
+        muted(ui, "Transitions stay visible for about 650 ms in a rolling window. Generation itself is not slowed.");
         muted(ui, "Visual only. Applies to plain assistant prose when the server supplies usable token probabilities. Structured text and unsupported servers use standard streaming. Save settings to remember your choice.");
     });
     group(ui, "Composer", |ui| {
