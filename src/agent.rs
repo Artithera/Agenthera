@@ -4058,7 +4058,7 @@ mod tests {
         let guidance = reasoning_budget_instruction(&config).unwrap();
         assert!(guidance.contains("8192 tokens"));
         assert!(guidance.contains("finish your thought"));
-        assert!(guidance.contains("Never stop generation"));
+        assert!(guidance.contains("Never stop mid-thought"));
         assert!(guidance.contains("not a cutoff"));
 
         let mut request = json!({"model":"local"});
