@@ -8,11 +8,11 @@ use std::ops::Range;
 
 // The model keeps streaming at full speed. Only the visual preview is paced,
 // allowing probability alternatives to be read before sampled text is revealed.
-const DURATION: Duration = Duration::from_millis(600);
-const TOKEN_INTERVAL: Duration = Duration::from_millis(120);
+const DURATION: Duration = Duration::from_millis(200);
+const TOKEN_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_QUEUED: usize = 8192;
-const MAX_LANES: usize = 5;
-const PREVIEW_GUTTER: f32 = 58.0;
+const MAX_LANES: usize = 6;
+const PREVIEW_GUTTER: f32 = 68.0;
 
 #[derive(Clone)]
 struct Active {
@@ -221,9 +221,10 @@ mod tests {
 
         assert_eq!(animation.active.len(), 3);
         assert_eq!(animation.active[0].at, start);
-        assert_eq!(animation.active[1].at, start + TOKEN_INTERVAL);
-        assert_eq!(animation.active[2].at, start + TOKEN_INTERVAL * 2);
-        assert!(animation.next_at.unwrap() > start + Duration::from_millis(250));
+        assert_eq!(animation.active[1].at, start + Duration::from_millis(33));
+        assert_eq!(animation.active[2].at, start + Duration::from_millis(66));
+        assert!(animation.next_at.unwrap() > start + Duration::from_millis(60));
+        assert_eq!(DURATION, Duration::from_millis(200));
     }
 
     #[test]
