@@ -1437,7 +1437,7 @@ mod tests {
         });
 
         let source = (0..512)
-            .map(|line| format!("pub fn generated_operation_{line}() {{}}\\n"))
+            .map(|line| format!("pub fn generated_operation_{line}() {{}}\n"))
             .collect::<String>();
         assert!(editor.live_change(89, Change {
             range: 0..0,
@@ -1469,8 +1469,8 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("existing.rs");
-        let original = "pub fn original() {}\\n";
-        let external = "pub fn external_update() {}\\n";
+        let original = "pub fn original() {}\n";
+        let external = "pub fn external_update() {}\n";
         std::fs::write(&path, original).unwrap();
         let mut editor = Editor { root: root.clone(), ..Default::default() };
         editor.begin_live(Begin {
@@ -1482,7 +1482,7 @@ mod tests {
         });
 
         let generated = (0..256)
-            .map(|line| format!("pub fn generated_operation_{line}() {{}}\\n"))
+            .map(|line| format!("pub fn generated_operation_{line}() {{}}\n"))
             .collect::<String>();
         assert!(editor.live_change(90, Change {
             range: 0..0,
@@ -1515,7 +1515,7 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("saved.rs");
-        let source = "pub fn saved() {}\\n";
+        let source = "pub fn saved() {}\n";
         std::fs::write(&path, source).unwrap();
         let mut editor = Editor { root: root.clone(), ..Default::default() };
         editor.begin_live(Begin {
