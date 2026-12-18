@@ -547,6 +547,87 @@ mod tests {
     }
 
     #[test]
+    fn nonstream_chat_completions_publish_probability_metadata() {
+        let response = json!({
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Hello world"},
+                "logprobs": {"content": [
+                    {"token": "Hello", "logprob": -0.1, "top_logprobs": [{"token": "Hallo", "logprob": -2.5}]},
+                    {"token": " world", "logprob": -0.2, "top_logprobs": [{"token": " there", "logprob": -2.5}]}
+                ]}
+            }],
+            "usage": {"total_tokens": 12, "completion_tokens": 2, "prompt_tokens": 10}
+        }).to_string();
+        let mut visible = String::new();
+        let mut received = Vec::new();
+        let result = read_agent_with_probabilities(
+            response.as_bytes(), false, &AtomicBool::new(false), false,
+            |_, text| visible.push_str(text),
+            |_, _, _| {},
+            |_, _, _| Ok(()),
+            |tokens| received.extend(tokens),
+        ).unwrap();
+        assert_eq!(result.answer, "Hello world");
+        assert_eq!(visible, "Hello world");
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].alternatives[0].text, "Hallo");
+        assert_eq!(received[1].alternatives[0].text, " there");
+    }
+
+    #[test]
+    fn nonstream_tool_calls_still_publish_and_preflight() {
+        let response = json!({
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\\"path\\":\\"Cargo.toml\\"}"}
+                    }]
+                }
+            }]
+        }).to_string();
+        let mut drafts = Vec::new();
+        let mut checked = 0;
+        let result = read_agent_with_probabilities(
+            response.as_bytes(), false, &AtomicBool::new(false), false,
+            |_, _| {},
+            |index, name, args| drafts.push((index, name.to_owned(), args.to_owned())),
+            |index, name, args| {
+                assert_eq!(index, 0);
+                assert_eq!(name, "read_file");
+                assert_eq!(args, r#"{ "path": "Cargo.toml" }"#.replace(" ", ""));
+                checked += 1;
+                Ok(())
+            },
+            |_| {},
+        ).unwrap();
+        assert_eq!(result.calls.len(), 1);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].1, "read_file");
+        assert_eq!(checked, 1);
+    }
+
+    #[test]
+    fn parses_probability_payloads_longer_than_sse_fragments() {
+        let content = "x".repeat(256);
+        let entries = (0..256).map(|_| json!({
+            "token": "x",
+            "logprob": -0.5,
+            "top_logprobs": [{"token": "y", "logprob": -2.0}]
+        })).collect::<Vec<_>>();
+        let choice = json!({"logprobs": {"content": entries}});
+        let tokens = token_probabilities(&choice, &content);
+        assert_eq!(tokens.len(), 256);
+        assert!(tokens.iter().all(|token| token.alternatives.len() == 1));
+    }
+
+    #[test]
     fn streams_text_and_split_think_tags() {
         let source = stream(&[
             delta(json!({"content":"<thi"})), delta(json!({"content":"nk>plan</th"})),
