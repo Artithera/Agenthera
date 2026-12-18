@@ -75,13 +75,20 @@ pub struct Capture {
 pub struct Preview(RgbImage);
 
 impl Preview {
+    pub(crate) fn scaled_resolution(width: u32, height: u32) -> (u32, u32) {
+        if width == 0 || height == 0 { return (width, height); }
+        let scale = (1024.0 / width as f32).min(768.0 / height as f32).min(1.0);
+        (
+            (width as f32 * scale).round().max(1.0) as u32,
+            (height as f32 * scale).round().max(1.0) as u32,
+        )
+    }
+
     pub(crate) fn from_rgb(image: RgbImage) -> Self {
         let (width, height) = image.dimensions();
-        let scale = (1024.0 / width as f32).min(768.0 / height as f32).min(1.0);
-        if scale < 1.0 {
-            let width = (width as f32 * scale).round().max(1.0) as u32;
-            let height = (height as f32 * scale).round().max(1.0) as u32;
-            Self(image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle))
+        let (scaled_width, scaled_height) = Self::scaled_resolution(width, height);
+        if scaled_width != width || scaled_height != height {
+            Self(image::imageops::resize(&image, scaled_width, scaled_height, image::imageops::FilterType::Triangle))
         } else { Self(image) }
     }
 
@@ -850,6 +857,13 @@ mod tests {
         assert!(errors.iter().any(|s| s.contains("line 1: unclosed '{'")));
         assert!(css_delimiter_issues(b"}").iter().any(|s| s.contains("unexpected closing")));
         assert!(css_delimiter_issues(b"/* missing").iter().any(|s| s.contains("unterminated comment")));
+    }
+
+    #[test]
+    fn preview_dimensions_are_shared_with_desktop_coordinate_mapping() {
+        assert_eq!(Preview::scaled_resolution(1920, 1080), (1024, 576));
+        assert_eq!(Preview::scaled_resolution(1280, 720), (1024, 576));
+        assert_eq!(Preview::scaled_resolution(800, 600), (800, 600));
     }
 
     #[test]

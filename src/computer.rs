@@ -12,7 +12,33 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
-use std::ffi::{c_char, c_ulong, CString};
+use std::ffi::{c_char, c_ulong, CStr, CString};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Monitor {
+    index: usize,
+    name: String,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    primary: bool,
+}
+
+impl Monitor {
+    fn image_size(&self) -> (u32, u32) {
+        Preview::scaled_resolution(self.width as u32, self.height as u32)
+    }
+
+    fn description(&self) -> String {
+        let (image_width, image_height) = self.image_size();
+        format!(
+            "Monitor {}: {}{}; position ({}, {}); native resolution {}x{}; screenshot resolution {}x{}",
+            self.index, self.name, if self.primary { " (primary)" } else { "" },
+            self.x, self.y, self.width, self.height, image_width, image_height
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Held { Button(u32), Key(u32) }
@@ -36,7 +62,10 @@ pub fn initialize() -> bool {
     *X11_THREADS_READY.get_or_init(|| unsafe { XInitThreads() != 0 })
 }
 #[cfg(windows)]
-pub fn initialize() -> bool { true }
+pub fn initialize() -> bool {
+    unsafe { let _ = SetProcessDpiAwarenessContext((-4isize) as *mut c_void); }
+    true
+}
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn initialize() -> bool { false }
 
@@ -198,15 +227,22 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
     let _gate = shared.gate.lock().map_err(|_| "Computer action lock unavailable.")?;
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
+    let monitors = enumerate_monitors()?;
+    let monitor = select_monitor(&monitors, args)?;
+    let image_size = monitor.image_size();
     let report = match action {
-        "screenshot" => "Captured the current desktop.".to_owned(),
+        "monitors" => format!(
+            "Detected {} active display monitor(s). The attached screenshot shows monitor {}. Use a returned monitor index for subsequent screenshots and pointer actions. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
+            monitors.len(), monitor.index, monitor_report(&monitors)
+        ),
+        "screenshot" => format!("Captured monitor {} ({}x{} native pixels; {}x{} screenshot pixels).", monitor.index, monitor.width, monitor.height, image_size.0, image_size.1),
         "move" => {
-            let (x,y) = point(args, "x", "y", &shared)?;
+            let (x,y) = point(args, "x", "y", &monitor, image_size, &shared)?;
             move_to(x,y)?;
-            format!("Moved pointer to ({x}, {y}).")
+            format!("Moved pointer to screenshot coordinate ({}, {}) on monitor {} (desktop coordinate {}, {}).", args["x"], args["y"], monitor.index, x, y)
         }
         "click" | "double_click" | "right_click" => {
-            let (x,y) = point(args, "x", "y", &shared)?;
+            let (x,y) = point(args, "x", "y", &monitor, image_size, &shared)?;
             move_to(x,y)?;
             let b = if action == "right_click" { 3 } else {
                 match args["button"].as_str().unwrap_or("left") {
@@ -221,11 +257,11 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
                 thread::sleep(Duration::from_millis(35));
                 release(&shared, input);
             }
-            format!("Clicked {} at ({x}, {y}){}.", if b == 1 {"left"} else if b == 2 {"middle"} else {"right"}, if count == 2 {" twice"} else {""})
+            format!("Clicked {} at screenshot coordinate ({}, {}) on monitor {}{}.", if b == 1 {"left"} else if b == 2 {"middle"} else {"right"}, args["x"], args["y"], monitor.index, if count == 2 {" twice"} else {""})
         }
         "drag" => {
-            let (sx,sy) = point(args, "from_x", "from_y", &shared)?;
-            let (ex,ey) = point(args, "x", "y", &shared)?;
+            let (sx,sy) = point(args, "from_x", "from_y", &monitor, image_size, &shared)?;
+            let (ex,ey) = point(args, "x", "y", &monitor, image_size, &shared)?;
             let input = Held::Button(1);
             move_to(sx,sy)?;
             hold(&shared, input)?;
@@ -239,15 +275,15 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
             }
             release(&shared, input);
             result?;
-            format!("Dragged from ({sx}, {sy}) to ({ex}, {ey}).")
+            format!("Dragged on monitor {} from screenshot coordinate ({}, {}) to ({}, {}).", monitor.index, args["from_x"], args["from_y"], args["x"], args["y"])
         }
         "scroll" => {
-            let (x,y) = point(args, "x", "y", &shared)?;
+            let (x,y) = point(args, "x", "y", &monitor, image_size, &shared)?;
             move_to(x,y)?;
             let direction = args["direction"].as_str().unwrap_or("down");
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1,20) as u32;
             scroll(direction, amount)?;
-            format!("Scrolled {direction} by {amount} step(s) at ({x}, {y}).")
+            format!("Scrolled {direction} by {amount} step(s) at screenshot coordinate ({}, {}) on monitor {}.", args["x"], args["y"], monitor.index)
         }
         "type" => {
             let text = args["text"].as_str().ok_or("computer.text is required.")?;
@@ -272,21 +308,57 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
         _ => return Err(format!("Unsupported computer action: {action}.")),
     };
     check(&shared)?;
-    Ok((report, capture()?))
+    Ok((report, capture(&monitor)?))
 }
 
-fn point(args: &Value, x: &str, y: &str, shared: &Shared) -> Result<(i32,i32), String> {
+fn select_monitor(monitors: &[Monitor], args: &Value) -> Result<Monitor, String> {
+    let default = monitors.iter().find(|monitor| monitor.primary)
+        .or_else(|| monitors.first()).ok_or("No active display monitors were detected.")?;
+    let index = match args.get("monitor") {
+        None | Some(Value::Null) => default.index,
+        Some(value) => {
+            let value = value.as_u64().ok_or("monitor must be a nonnegative monitor index.")?;
+            usize::try_from(value).map_err(|_| "monitor index is outside the supported range.")?
+        }
+    };
+    monitors.iter().find(|monitor| monitor.index == index).cloned()
+        .ok_or_else(|| format!("Monitor index {index} does not exist. Call computer action=monitors to refresh the display list."))
+}
+
+fn order_monitors(mut monitors: Vec<Monitor>) -> Result<Vec<Monitor>, String> {
+    monitors.retain(|monitor| monitor.width > 0 && monitor.height > 0);
+    if monitors.is_empty() { return Err("No active display monitors were detected.".into()); }
+    monitors.sort_by_key(|monitor| (!monitor.primary, monitor.y, monitor.x, monitor.name.clone()));
+    for (index, monitor) in monitors.iter_mut().enumerate() { monitor.index = index; }
+    Ok(monitors)
+}
+
+fn monitor_report(monitors: &[Monitor]) -> String {
+    monitors.iter().map(Monitor::description).collect::<Vec<_>>().join("\n")
+}
+
+fn map_image_point(monitor: &Monitor, image_size: (u32, u32), x: i32, y: i32) -> Result<(i32, i32), String> {
+    if image_size.0 == 0 || image_size.1 == 0 || monitor.width <= 0 || monitor.height <= 0 {
+        return Err("Monitor or screenshot dimensions are invalid.".into());
+    }
+    if x < 0 || y < 0 || x as u32 >= image_size.0 || y as u32 >= image_size.1 {
+        return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} image bounds {}x{}.", monitor.index, image_size.0, image_size.1));
+    }
+    let native_x = (i64::from(x) * i64::from(monitor.width) / i64::from(image_size.0)) as i32;
+    let native_y = (i64::from(y) * i64::from(monitor.height) / i64::from(image_size.1)) as i32;
+    Ok((monitor.x + native_x.min(monitor.width - 1), monitor.y + native_y.min(monitor.height - 1)))
+}
+
+fn point(
+    args: &Value, x: &str, y: &str, monitor: &Monitor,
+    image_size: (u32, u32), shared: &Shared,
+) -> Result<(i32,i32), String> {
     let parse = |key: &str| -> Result<i32,String> {
         let n = args[key].as_i64().ok_or_else(|| format!("{key} must be an integer."))?;
         i32::try_from(n).map_err(|_| format!("{key} is outside the coordinate range."))
     };
-    let point = (parse(x)?, parse(y)?);
     check(shared)?;
-    let (w,h) = dimensions()?;
-    if point.0 < 0 || point.1 < 0 || point.0 >= w || point.1 >= h {
-        return Err(format!("Coordinates ({}, {}) are outside desktop bounds {w}x{h}.", point.0, point.1));
-    }
-    Ok(point)
+    map_image_point(monitor, image_size, parse(x)?, parse(y)?)
 }
 
 fn press_combo(shared: &Shared, combo: &str) -> Result<(), String> {
@@ -395,6 +467,86 @@ fn key_code(name: &str) -> Result<u32,String> {
 }
 
 #[cfg(windows)]
+fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
+    let mut monitors = Vec::<Monitor>::new();
+    let ok = unsafe {
+        EnumDisplayMonitors(ptr::null_mut(), ptr::null(), Some(collect_monitor), &mut monitors as *mut _ as isize)
+    };
+    if ok == 0 { return Err("Windows display monitor enumeration failed.".into()); }
+    order_monitors(monitors)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn collect_monitor(
+    monitor: *mut c_void, _dc: *mut c_void, _rect: *mut WinRect, data: isize,
+) -> c_int {
+    let monitors = &mut *(data as *mut Vec<Monitor>);
+    let mut info = MonitorInfoExW {
+        size: std::mem::size_of::<MonitorInfoExW>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info as *mut _ as *mut c_void) != 0 {
+        let end = info.device.iter().position(|unit| *unit == 0).unwrap_or(info.device.len());
+        monitors.push(Monitor {
+            index: 0, name: String::from_utf16_lossy(&info.device[..end]),
+            x: info.monitor.left, y: info.monitor.top,
+            width: info.monitor.right.saturating_sub(info.monitor.left),
+            height: info.monitor.bottom.saturating_sub(info.monitor.top),
+            primary: info.flags & 1 != 0,
+        });
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
+fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
+    unsafe {
+        let display = open_x11()?;
+        let mut count = 0;
+        let raw = XRRGetMonitors(display, XDefaultRootWindow(display), 1, &mut count);
+        let mut monitors = Vec::new();
+        if !raw.is_null() && count > 0 {
+            for index in 0..count as usize {
+                let item = &*raw.add(index);
+                let atom_name = XGetAtomName(display, item.name);
+                let name = if atom_name.is_null() {
+                    format!("X11 monitor {}", index)
+                } else {
+                    let value = CStr::from_ptr(atom_name).to_string_lossy().into_owned();
+                    XFree(atom_name as *mut c_void);
+                    value
+                };
+                monitors.push(Monitor {
+                    index: 0, name, x: item.x, y: item.y,
+                    width: item.width, height: item.height, primary: item.primary != 0,
+                });
+            }
+            XRRFreeMonitors(raw);
+        } else if !raw.is_null() {
+            XRRFreeMonitors(raw);
+        }
+        if monitors.is_empty() {
+            let screen = XDefaultScreen(display);
+            let width = XDisplayWidth(display, screen);
+            let height = XDisplayHeight(display, screen);
+            if width > 0 && height > 0 {
+                monitors.push(Monitor {
+                    index: 0, name: "X11 root display".into(), x: 0, y: 0,
+                    width, height, primary: true,
+                });
+            }
+        }
+        XCloseDisplay(display);
+        order_monitors(monitors)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
+    Err("Computer Use is supported on Windows and Linux X11 only.".into())
+}
+
+#[cfg(windows)]
 fn dimensions() -> Result<(i32,i32),String> {
     let w=unsafe{GetSystemMetrics(78)}; let h=unsafe{GetSystemMetrics(79)};
     if w>0 && h>0 {Ok((w,h))} else {Err("Virtual desktop dimensions unavailable.".into())}
@@ -406,47 +558,79 @@ fn dimensions() -> Result<(i32,i32),String> {
 }
 
 #[cfg(windows)]
-fn capture() -> Result<Preview,String> {
-    let (w,h)=dimensions()?;
+fn capture(monitor: &Monitor) -> Result<Preview,String> {
+    let (w,h) = (monitor.width, monitor.height);
     if w <= 0 || h <= 0 || w as u64 * h as u64 > 25_000_000 {
-        return Err("Windows desktop dimensions exceed the supported capture limit.".into());
+        return Err(format!("Monitor {} capture dimensions exceed the supported limit.", monitor.index));
     }
-    let ox=unsafe{GetSystemMetrics(76)}; let oy=unsafe{GetSystemMetrics(77)};
-    let screen=unsafe{GetDC(ptr::null_mut())}; if screen.is_null(){return Err("Desktop display context unavailable.".into());}
-    let mem=unsafe{CreateCompatibleDC(screen)};
-    if mem.is_null(){unsafe{ReleaseDC(ptr::null_mut(),screen);}return Err("Desktop capture context unavailable.".into());}
-    let bmp=unsafe{CreateCompatibleBitmap(screen,w,h)};
-    if bmp.is_null(){unsafe{DeleteDC(mem);ReleaseDC(ptr::null_mut(),screen);}return Err("Desktop bitmap allocation failed.".into());}
-    let old=unsafe{SelectObject(mem,bmp)};
-    let ok=unsafe{BitBlt(mem,0,0,w,h,screen,ox,oy,0x00cc0020)};
-    unsafe{SelectObject(mem,old);}
-    if ok==0{unsafe{DeleteObject(bmp);DeleteDC(mem);ReleaseDC(ptr::null_mut(),screen);}return Err("Desktop capture failed.".into());}
-    let mut bytes=vec![0u8;w as usize*h as usize*4];
-    let mut info=BitmapInfo{header:BitmapInfoHeader{size:std::mem::size_of::<BitmapInfoHeader>() as u32,width:w,height:-h,planes:1,bit_count:32,compression:0,size_image:bytes.len() as u32,x_pels_per_meter:0,y_pels_per_meter:0,colors_used:0,colors_important:0},colors:[RgbQuad::default()]};
-    let count=unsafe{GetDIBits(screen,bmp,0,h as u32,bytes.as_mut_ptr() as *mut c_void,&mut info,0)};
-    unsafe{DeleteObject(bmp);DeleteDC(mem);ReleaseDC(ptr::null_mut(),screen);}
-    if count==0{return Err("Reading desktop pixels failed.".into());}
-    let mut rgb=RgbImage::new(w as u32,h as u32);
-    for (i,p) in bytes.chunks_exact(4).enumerate(){rgb.put_pixel(i as u32%w as u32,i as u32/w as u32,Rgb([p[2],p[1],p[0]]));}
+    let screen = unsafe { GetDC(ptr::null_mut()) };
+    if screen.is_null() { return Err("Desktop display context unavailable.".into()); }
+    let mem = unsafe { CreateCompatibleDC(screen) };
+    if mem.is_null() { unsafe { ReleaseDC(ptr::null_mut(), screen); } return Err("Desktop capture context unavailable.".into()); }
+    let bmp = unsafe { CreateCompatibleBitmap(screen, w, h) };
+    if bmp.is_null() { unsafe { DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); } return Err("Desktop bitmap allocation failed.".into()); }
+    let old = unsafe { SelectObject(mem, bmp) };
+    let ok = unsafe { BitBlt(mem, 0, 0, w, h, screen, monitor.x, monitor.y, 0x00cc0020) };
+    unsafe { SelectObject(mem, old); }
+    if ok == 0 {
+        unsafe { DeleteObject(bmp); DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); }
+        return Err(format!("Capturing monitor {} failed.", monitor.index));
+    }
+    let mut bytes = vec![0u8; w as usize * h as usize * 4];
+    let mut info = BitmapInfo {
+        header: BitmapInfoHeader {
+            size: std::mem::size_of::<BitmapInfoHeader>() as u32, width: w, height: -h,
+            planes: 1, bit_count: 32, compression: 0, size_image: bytes.len() as u32,
+            x_pels_per_meter: 0, y_pels_per_meter: 0, colors_used: 0, colors_important: 0,
+        },
+        colors: [RgbQuad::default()],
+    };
+    let count = unsafe { GetDIBits(screen, bmp, 0, h as u32, bytes.as_mut_ptr() as *mut c_void, &mut info, 0) };
+    unsafe { DeleteObject(bmp); DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); }
+    if count == 0 { return Err(format!("Reading pixels from monitor {} failed.", monitor.index)); }
+    let mut rgb = RgbImage::new(w as u32, h as u32);
+    for (i, pixel) in bytes.chunks_exact(4).enumerate() {
+        rgb.put_pixel(i as u32 % w as u32, i as u32 / w as u32, Rgb([pixel[2], pixel[1], pixel[0]]));
+    }
     Ok(Preview::from_rgb(rgb))
 }
+
 #[cfg(target_os = "linux")]
-fn capture() -> Result<Preview,String> {
+fn capture(monitor: &Monitor) -> Result<Preview,String> {
+    if monitor.x < 0 || monitor.y < 0 || monitor.width <= 0 || monitor.height <= 0
+        || monitor.width as u64 * monitor.height as u64 > 25_000_000
+    {
+        return Err(format!("Monitor {} has invalid or unsupported X11 capture bounds.", monitor.index));
+    }
     unsafe {
-        let d=open_x11()?; let s=XDefaultScreen(d); let w=XDisplayWidth(d,s); let h=XDisplayHeight(d,s);
-        if w<=0||h<=0||w as u64*h as u64>25_000_000{XCloseDisplay(d);return Err("X11 desktop is outside the capture limit.".into());}
-        let image=XGetImage(d,XDefaultRootWindow(d),0,0,w as u32,h as u32,c_ulong::MAX,2);
-        if image.is_null(){XCloseDisplay(d);return Err("X11 desktop capture failed.".into());}
-        let mut rgb=RgbImage::new(w as u32,h as u32);
-        for y in 0..h{for x in 0..w{let p=XGetPixel(image,x,y) as u32;rgb.put_pixel(x as u32,y as u32,Rgb([((p>>16)&255) as u8,((p>>8)&255) as u8,(p&255) as u8]));}}
-        XDestroyImage(image);XCloseDisplay(d);Ok(Preview::from_rgb(rgb))
+        let display = open_x11()?;
+        let image = XGetImage(
+            display, XDefaultRootWindow(display), monitor.x, monitor.y,
+            monitor.width as u32, monitor.height as u32, c_ulong::MAX, 2,
+        );
+        if image.is_null() { XCloseDisplay(display); return Err(format!("Capturing X11 monitor {} failed.", monitor.index)); }
+        let mut rgb = RgbImage::new(monitor.width as u32, monitor.height as u32);
+        for y in 0..monitor.height {
+            for x in 0..monitor.width {
+                let pixel = XGetPixel(image, x, y) as u32;
+                rgb.put_pixel(x as u32, y as u32, Rgb([((pixel >> 16) & 255) as u8, ((pixel >> 8) & 255) as u8, (pixel & 255) as u8]));
+            }
+        }
+        XDestroyImage(image);
+        XCloseDisplay(display);
+        Ok(Preview::from_rgb(rgb))
     }
 }
 
 #[cfg(windows)]
 fn move_to(x:i32,y:i32)->Result<(),String>{
-    let(w,h)=dimensions()?;let dx=((x as f64/w.saturating_sub(1).max(1) as f64)*65535.0).round() as i32;
-    let dy=((y as f64/h.saturating_sub(1).max(1) as f64)*65535.0).round() as i32;mouse(dx,dy,0,0x0001|0x8000|0x4000)
+    let (w,h)=dimensions()?;
+    let ox=unsafe{GetSystemMetrics(76)}; let oy=unsafe{GetSystemMetrics(77)};
+    let nx=(x-ox).clamp(0,w.saturating_sub(1));
+    let ny=(y-oy).clamp(0,h.saturating_sub(1));
+    let dx=((nx as f64/w.saturating_sub(1).max(1) as f64)*65535.0).round() as i32;
+    let dy=((ny as f64/h.saturating_sub(1).max(1) as f64)*65535.0).round() as i32;
+    mouse(dx,dy,0,0x0001|0x8000|0x4000)
 }
 #[cfg(target_os = "linux")]
 fn move_to(x:i32,y:i32)->Result<(),String>{unsafe{let d=open_x11()?;let r=XTestFakeMotionEvent(d,XDefaultScreen(d),x,y,0);XFlush(d);XCloseDisplay(d);if r==0{Err("X11 pointer movement rejected.".into())}else{Ok(())}}}
@@ -487,6 +671,17 @@ fn send_inputs(v:&[Input])->Result<(),String>{let n=unsafe{SendInput(v.len() as 
 #[cfg(windows)]
 #[repr(C)] struct Input{kind:u32,data:InputData}
 #[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
+#[cfg(windows)]
+#[repr(C)]
+struct MonitorInfoExW { size: u32, monitor: WinRect, work: WinRect, flags: u32, device: [u16; 32] }
+#[cfg(windows)]
+impl Default for MonitorInfoExW {
+    fn default() -> Self { Self { size: 0, monitor: WinRect::default(), work: WinRect::default(), flags: 0, device: [0; 32] } }
+}
+#[cfg(windows)]
 #[repr(C)] #[derive(Default)] struct BitmapInfoHeader{size:u32,width:i32,height:i32,planes:u16,bit_count:u16,compression:u32,size_image:u32,x_pels_per_meter:i32,y_pels_per_meter:i32,colors_used:u32,colors_important:u32}
 #[cfg(windows)]
 #[repr(C)] #[derive(Default)] struct RgbQuad{blue:u8,green:u8,red:u8,reserved:u8}
@@ -495,14 +690,54 @@ fn send_inputs(v:&[Input])->Result<(),String>{let n=unsafe{SendInput(v.len() as 
 
 #[cfg(windows)]
 #[link(name="user32")]
-extern "system"{fn GetAsyncKeyState(key:c_int)->i16;fn GetSystemMetrics(index:c_int)->c_int;fn GetDC(window:*mut c_void)->*mut c_void;fn ReleaseDC(window:*mut c_void,dc:*mut c_void)->c_int;fn SendInput(count:u32,inputs:*const Input,size:c_int)->u32;}
+extern "system"{
+    fn GetAsyncKeyState(key:c_int)->i16;
+    fn GetSystemMetrics(index:c_int)->c_int;
+    fn GetDC(window:*mut c_void)->*mut c_void;
+    fn ReleaseDC(window:*mut c_void,dc:*mut c_void)->c_int;
+    fn SendInput(count:u32,inputs:*const Input,size:c_int)->u32;
+    fn EnumDisplayMonitors(dc:*mut c_void, clip:*const WinRect, callback:Option<unsafe extern "system" fn(*mut c_void,*mut c_void,*mut WinRect,isize)->c_int>, data:isize)->c_int;
+    fn GetMonitorInfoW(monitor:*mut c_void, info:*mut c_void)->c_int;
+    fn SetProcessDpiAwarenessContext(context:*mut c_void)->i32;
+}
 #[cfg(windows)]
 #[link(name="gdi32")]
 extern "system"{fn CreateCompatibleDC(dc:*mut c_void)->*mut c_void;fn CreateCompatibleBitmap(dc:*mut c_void,w:c_int,h:c_int)->*mut c_void;fn SelectObject(dc:*mut c_void,obj:*mut c_void)->*mut c_void;fn BitBlt(dst:*mut c_void,x:c_int,y:c_int,w:c_int,h:c_int,src:*mut c_void,sx:c_int,sy:c_int,rop:u32)->c_int;fn GetDIBits(dc:*mut c_void,bmp:*mut c_void,start:u32,lines:u32,bits:*mut c_void,info:*mut BitmapInfo,usage:u32)->c_int;fn DeleteObject(obj:*mut c_void)->c_int;fn DeleteDC(dc:*mut c_void)->c_int;}
 
 #[cfg(target_os = "linux")]
 #[link(name="X11")]
-extern "C"{fn XInitThreads()->c_int;fn XOpenDisplay(name:*const c_char)->*mut c_void;fn XCloseDisplay(d:*mut c_void)->c_int;fn XDefaultScreen(d:*mut c_void)->c_int;fn XDefaultRootWindow(d:*mut c_void)->c_ulong;fn XDisplayWidth(d:*mut c_void,s:c_int)->c_int;fn XDisplayHeight(d:*mut c_void,s:c_int)->c_int;fn XGetImage(d:*mut c_void,dr:c_ulong,x:c_int,y:c_int,w:u32,h:u32,mask:c_ulong,format:c_int)->*mut c_void;fn XGetPixel(i:*mut c_void,x:c_int,y:c_int)->c_ulong;fn XDestroyImage(i:*mut c_void)->c_int;fn XQueryKeymap(d:*mut c_void,keys:*mut c_char)->c_int;fn XStringToKeysym(s:*const c_char)->c_ulong;fn XKeysymToKeycode(d:*mut c_void,s:c_ulong)->u8;fn XFlush(d:*mut c_void)->c_int;}
+extern "C"{
+    fn XInitThreads()->c_int;
+    fn XOpenDisplay(name:*const c_char)->*mut c_void;
+    fn XCloseDisplay(d:*mut c_void)->c_int;
+    fn XDefaultScreen(d:*mut c_void)->c_int;
+    fn XDefaultRootWindow(d:*mut c_void)->c_ulong;
+    fn XDisplayWidth(d:*mut c_void,s:c_int)->c_int;
+    fn XDisplayHeight(d:*mut c_void,s:c_int)->c_int;
+    fn XGetImage(d:*mut c_void,dr:c_ulong,x:c_int,y:c_int,w:u32,h:u32,mask:c_ulong,format:c_int)->*mut c_void;
+    fn XGetPixel(i:*mut c_void,x:c_int,y:c_int)->c_ulong;
+    fn XDestroyImage(i:*mut c_void)->c_int;
+    fn XQueryKeymap(d:*mut c_void,keys:*mut c_char)->c_int;
+    fn XStringToKeysym(s:*const c_char)->c_ulong;
+    fn XKeysymToKeycode(d:*mut c_void,s:c_ulong)->u8;
+    fn XFlush(d:*mut c_void)->c_int;
+    fn XGetAtomName(d:*mut c_void, atom:c_ulong)->*mut c_char;
+    fn XFree(data:*mut c_void)->c_int;
+}
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct XrrMonitorInfo {
+    name: c_ulong, primary: c_int, automatic: c_int, output_count: c_int,
+    x: c_int, y: c_int, width: c_int, height: c_int,
+    mm_width: c_int, mm_height: c_int, outputs: *mut c_ulong,
+}
+#[cfg(target_os = "linux")]
+#[link(name="Xrandr")]
+extern "C" {
+    fn XRRGetMonitors(display:*mut c_void, window:c_ulong, active:c_int, count:*mut c_int)->*mut XrrMonitorInfo;
+    fn XRRFreeMonitors(monitors:*mut XrrMonitorInfo);
+}
+
 #[cfg(target_os = "linux")]
 #[link(name="Xtst")]
 extern "C"{fn XTestQueryExtension(d:*mut c_void,event:*mut c_int,error:*mut c_int,major:*mut c_int,minor:*mut c_int)->c_int;fn XTestFakeMotionEvent(d:*mut c_void,s:c_int,x:c_int,y:c_int,delay:c_ulong)->c_int;fn XTestFakeButtonEvent(d:*mut c_void,b:u32,press:c_int,delay:c_ulong)->c_int;fn XTestFakeKeyEvent(d:*mut c_void,k:u32,press:c_int,delay:c_ulong)->c_int;}
@@ -513,7 +748,46 @@ fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null())
 #[cfg(test)]
 mod tests{
     use super::*;
-    #[test] fn coordinate_ranges_are_checked(){let t=Arc::new(AtomicBool::new(false));let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),task_cancel:t,gate:Arc::new(Mutex::new(())),held:Arc::new(Mutex::new(Vec::new()))};assert!(point(&serde_json::json!({"x":-1,"y":0}),"x","y",&s).is_err());}
+    #[test]
+    fn monitor_order_puts_primary_first_then_geometry() {
+        let ordered = order_monitors(vec![
+            Monitor { index: 9, name: "right".into(), x: 1920, y: 0, width: 2560, height: 1440, primary: false },
+            Monitor { index: 8, name: "top-left".into(), x: -1280, y: -1024, width: 1280, height: 1024, primary: false },
+            Monitor { index: 7, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true },
+        ]).unwrap();
+        assert_eq!(ordered.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["primary", "top-left", "right"]);
+        assert_eq!(ordered.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn monitor_selection_defaults_to_primary_and_accepts_explicit_index() {
+        let monitors = order_monitors(vec![
+            Monitor { index: 0, name: "secondary".into(), x: -1920, y: 0, width: 1920, height: 1080, primary: false },
+            Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true },
+        ]).unwrap();
+        assert_eq!(select_monitor(&monitors, &serde_json::json!({})).unwrap().name, "primary");
+        assert_eq!(select_monitor(&monitors, &serde_json::json!({"monitor":1})).unwrap().name, "secondary");
+        assert!(select_monitor(&monitors, &serde_json::json!({"monitor":9})).is_err());
+    }
+
+    #[test]
+    fn screenshot_coordinates_scale_to_native_monitor_pixels() {
+        let monitor = Monitor { index: 1, name: "left".into(), x: -1920, y: -180, width: 2560, height: 1440, primary: false };
+        assert_eq!(map_image_point(&monitor, (1024, 576), 0, 0).unwrap(), (-1920, -180));
+        assert_eq!(map_image_point(&monitor, (1024, 576), 512, 288).unwrap(), (-640, 540));
+        let bottom_right = map_image_point(&monitor, (1024, 576), 1023, 575).unwrap();
+        assert!(bottom_right.0 < monitor.x + monitor.width);
+        assert!(bottom_right.1 < monitor.y + monitor.height);
+    }
+
+    #[test]
+    fn screenshot_coordinates_reject_out_of_bounds_points() {
+        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        assert!(map_image_point(&monitor, (1024, 576), -1, 0).is_err());
+        assert!(map_image_point(&monitor, (1024, 576), 1024, 0).is_err());
+        assert!(map_image_point(&monitor, (1024, 576), 0, 576).is_err());
+    }
+
     #[test] fn emergency_escape_cancels_agent_task(){let t=Arc::new(AtomicBool::new(false));let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),task_cancel:t.clone(),gate:Arc::new(Mutex::new(())),held:Arc::new(Mutex::new(Vec::new()))};emergency(&s);assert!(!s.active.load(Ordering::Acquire));assert!(s.cancelled.load(Ordering::Acquire));assert!(t.load(Ordering::Acquire));}
     #[test] fn emergency_stop_drains_held_inputs_without_leaving_state(){
         let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),

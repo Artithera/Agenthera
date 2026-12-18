@@ -18,7 +18,9 @@ Press **Esc** at any time while control is active, even when another application
 - **Linux X11:** desktop capture and input through X11 and XTEST. The libX11 and libXtst runtime libraries are required.
 - **Wayland:** not supported. Wayland intentionally restricts global input monitoring and arbitrary desktop capture; Agenthera refuses to start Computer Use in a Wayland session.
 - Linux text entry currently supports ASCII only. Windows supports Unicode text input.
-- Capture covers the full virtual desktop. Per-monitor selection is not currently exposed; coordinates are relative to the captured desktop.
+- Computer Use enumerates active displays and captures one monitor at a time. Start with `computer(action="monitors")` to obtain each monitor's index, name, position, native resolution and screenshot resolution. The primary monitor is the default.
+- Pass the selected `monitor` index to `screenshot`, `click`, `double_click`, `right_click`, `move`, `drag` and `scroll`. Coordinates are pixels in the most recently attached screenshot for that monitor, not global desktop coordinates. Agenthera maps them to native display coordinates, including negative monitor origins and screenshot downscaling.
+- Different monitor resolutions and arrangements are supported. On Windows, per monitor DPI awareness is requested before the application creates its windows.
 - Secure desktops, elevated windows, protected content and applications that block synthetic input may not be accessible.
 
-Computer actions are serialized. The agent must capture the screen and observe the result of an action before continuing with the next desktop interaction.
+Computer actions are serialized. The agent must capture the selected monitor and observe the result before continuing with the next desktop interaction. If the display layout changes during a session, call `monitors` again to refresh its indices.
