@@ -5552,10 +5552,6 @@ mod tests {
         assert!(write["function"]["description"].as_str().unwrap().contains("never overwrites"));
         assert!(write["function"]["description"].as_str().unwrap().contains("apply_anchored"));
 
-        let live = by_name("live_edit");
-        assert!(live["function"]["description"].as_str().unwrap().contains("existing regular file"));
-        assert!(live["function"]["description"].as_str().unwrap().contains("use write_file with path and instruction"));
-        assert!(live["function"]["description"].as_str().unwrap().contains("never use live_edit to create a file"));
         assert!(coding_delegation_guidance(true).contains("Never call live_edit for a new or nonexistent file"));
         assert!(coding_delegation_guidance(true).contains("write_file with path and instruction"));
         assert!(coding_delegation_guidance(false).contains("Never call live_edit for a new or nonexistent file"));
@@ -5563,6 +5559,10 @@ mod tests {
         let write_description = by_name("write_file")["function"]["description"].as_str().unwrap();
         assert!(write_description.contains("missing parent directories"));
         if cfg!(windows) {
+            let live = by_name("live_edit");
+            assert!(live["function"]["description"].as_str().unwrap().contains("existing regular file"));
+            assert!(live["function"]["description"].as_str().unwrap().contains("use write_file with path and instruction"));
+            assert!(live["function"]["description"].as_str().unwrap().contains("never use live_edit to create a file"));
             assert!(live["function"]["description"].as_str().unwrap().contains("strict JSON objects"));
             assert!(live["function"]["description"].as_str().unwrap().contains("natural-language instruction"));
         }

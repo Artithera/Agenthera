@@ -119,13 +119,15 @@ fn coding_subagent_fallback_does_not_retry_the_same_main_model() {
 fn system_prompt_directs_substantive_code_generation_to_subagents() {
     let windows = coding_delegation_guidance(true);
     assert!(windows.contains("command file deltas"));
-    assert!(windows.contains("Create new files"));
-    assert!(windows.contains("live_edit"));
+    assert!(windows.contains("write_file with path and instruction"));
+    assert!(windows.contains("Never call live_edit for a new or nonexistent file"));
+    assert!(windows.contains("live_edit for a substantial edit"));
     assert!(windows.contains("apply_anchored"));
 
     let other_platform = coding_delegation_guidance(false);
     assert!(other_platform.contains("command file deltas"));
-    assert!(other_platform.contains("Use write_file only for new files"));
+    assert!(other_platform.contains("write_file with path and instruction"));
+    assert!(other_platform.contains("Never call live_edit for a new or nonexistent file"));
     assert!(other_platform.contains("apply_anchored"));
 }
 
