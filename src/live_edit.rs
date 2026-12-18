@@ -607,7 +607,9 @@ pub(crate) fn validate_candidate(path: &Path, original: &str, working: &str) -> 
         }
         _ => {}
     }
-    if code_source(path) && has_new_duplicate_declaration_block(original, working) {
+    // This heuristic compares generated blocks against the disk snapshot. With no
+    // original content there is no unchanged source to accidentally reproduce.
+    if !original.is_empty() && code_source(path) && has_new_duplicate_declaration_block(original, working) {
         return Err(
             "Generated source repeats a declaration block that was not duplicated in the original file. No changes saved. Retry with a narrower range and do not reproduce unchanged code.".into(),
         );
@@ -1050,6 +1052,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.strategy, Strategy::Full);
+    }
+
+    #[test]
+    fn new_rust_files_skip_comparative_duplicate_declaration_detection() {
+        let source = "pub struct Engine;\\n\\npub enum EngineState { Ready }\\n\\nmod first {\\n    fn initialize() {}\\n}\\n\\nmod second {\\n    fn initialize() {}\\n}\\n";
+
+        // Identical local declaration blocks are valid in separate modules, but
+        // the comparative heuristic cannot distinguish them from replayed code
+        // when the original snapshot is empty.
+        assert!(has_new_duplicate_declaration_block("", source));
+        assert!(validate_candidate(Path::new("new_engine.rs"), "", source).is_ok());
+
+        // Skipping the comparative heuristic must not skip language validation.
+        assert!(validate_candidate(Path::new("new_engine.rs"), "", "pub fn broken( {").is_err());
     }
 
     #[test]
