@@ -587,7 +587,7 @@ mod tests {
                     "tool_calls": [{
                         "id": "call_1",
                         "type": "function",
-                        "function": {"name": "read_file", "arguments": "{\\"path\\":\\"Cargo.toml\\"}"}
+                        "function": {"name": "read_file", "arguments": r#"{\"path\":\"Cargo.toml\"}"#}
                     }]
                 }
             }]
@@ -601,7 +601,7 @@ mod tests {
             |index, name, args| {
                 assert_eq!(index, 0);
                 assert_eq!(name, "read_file");
-                assert_eq!(args, r#"{ "path": "Cargo.toml" }"#.replace(" ", ""));
+                assert_eq!(args, r#"{\"path\":\"Cargo.toml\"}"#);
                 checked += 1;
                 Ok(())
             },
