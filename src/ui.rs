@@ -3,7 +3,6 @@
 
 mod settings;
 mod token_animation;
-mod live_editor;
 pub(crate) mod ide;
 mod workspace_ui;
 
@@ -458,7 +457,6 @@ impl Approval {
 
 pub struct Agenthera {
     ide: ide::Workspace,
-    live_editors: live_editor::Editors,
     config: Config,
     runtime: Runtime,
     runtime_settings: runtime::Settings,
@@ -621,7 +619,6 @@ impl Agenthera {
         let selected = selected_id.as_ref().and_then(|id| sessions.iter().position(|s| &s.id == id)).unwrap_or(0);
         let mut app = Self {
             ide: Default::default(),
-            live_editors: Default::default(),
             config: prefs.agent,
             runtime_settings: prefs.runtime,
             semantic: crate::semantic::Engine::new(inference_gate.clone()), inference_gate,
@@ -1087,26 +1084,15 @@ impl Agenthera {
                 Event::LiveBegin(begin) => {
                     self.ide.section = ide::Section::Workspace;
                     self.files.reveal(&begin.path);
-                    self.ide.editor.begin_live(begin.clone());
-                    self.live_editors.begin(begin);
+                    self.ide.editor.begin_live(begin);
                 }
-                Event::LiveProgress { id, progress } => self.live_editors.progress(id, progress),
-                Event::LiveDraftClosed { id } => {
-                    self.ide.editor.close_live_draft(id);
-                    self.live_editors.close_draft(id);
-                }
-                Event::LiveChange { id, change } => {
-                    self.ide.editor.live_change(id, change.clone());
-                    self.live_editors.change(id, change);
-                }
-                Event::LiveReady { id, diff } => {
-                    self.ide.editor.live_ready(id);
-                    self.live_editors.ready(id, diff);
-                }
+                Event::LiveProgress { id, progress } => self.ide.editor.live_progress(id, progress),
+                Event::LiveDraftClosed { id } => self.ide.editor.close_live_draft(id),
+                Event::LiveChange { id, change } => self.ide.editor.live_change(id, change),
+                Event::LiveReady { id, diff: _ } => self.ide.editor.live_ready(id),
                 Event::LiveEnded { id, status, detail } => {
-                    self.ide.editor.end_live(id, status, detail.clone());
+                    self.ide.editor.end_live(id, status, detail);
                     if status == crate::live_edit::Status::Committed { self.ide.editor.disk_changed(None); }
-                    self.live_editors.end(id, status, detail);
                 }
                 Event::Approval { title, detail, screenshot_root, command, live_edit, reply } => {
                     let request = Approval { title, detail, screenshot_root, reply, save_error: None, command, live_edit };
@@ -1115,10 +1101,7 @@ impl Agenthera {
                     else {
                         if let Some(id) = live_edit {
                             self.ide.section = ide::Section::Workspace;
-                            self.live_editors.close_window();
-                            if let Some(path) = self.live_editors.path(id).map(Path::to_owned) {
-                                self.ide.editor.open_live(id, path);
-                            }
+                            self.ide.editor.focus_live(id);
                         }
                         self.status = "Awaiting approval".into();
                         self.approval = Some(request);
@@ -2828,9 +2811,6 @@ impl eframe::App for Agenthera {
         if self.settings && self.approval.is_none() { self.settings(&ctx, frame); }
         self.conversation_dialogs(&ctx);
         self.semantic.editor(&ctx);
-        if self.approval.as_ref().is_some_and(|a| a.live_edit.is_some()) {
-            self.live_editors.close_window();
-        } else { self.live_editors.show(&ctx); }
         // Keep the active permission request above other application windows.
         self.approval(&ctx);
         self.workspace_window_controls(ui);
