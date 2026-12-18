@@ -1087,18 +1087,24 @@ impl Agenthera {
                 Event::LiveBegin(begin) => {
                     self.ide.section = ide::Section::Workspace;
                     self.files.reveal(&begin.path);
-                    self.ide.editor.open_live(begin.id, begin.path.clone());
+                    self.ide.editor.begin_live(begin.clone());
                     self.live_editors.begin(begin);
                 }
                 Event::LiveProgress { id, progress } => self.live_editors.progress(id, progress),
                 Event::LiveDraftClosed { id } => {
-                    self.ide.editor.finish_live(id);
+                    self.ide.editor.close_live_draft(id);
                     self.live_editors.close_draft(id);
                 }
-                Event::LiveChange { id, change } => self.live_editors.change(id, change),
-                Event::LiveReady { id, diff } => self.live_editors.ready(id, diff),
+                Event::LiveChange { id, change } => {
+                    self.ide.editor.live_change(id, change.clone());
+                    self.live_editors.change(id, change);
+                }
+                Event::LiveReady { id, diff } => {
+                    self.ide.editor.live_ready(id);
+                    self.live_editors.ready(id, diff);
+                }
                 Event::LiveEnded { id, status, detail } => {
-                    self.ide.editor.finish_live(id);
+                    self.ide.editor.end_live(id, status, detail.clone());
                     if status == crate::live_edit::Status::Committed { self.ide.editor.disk_changed(None); }
                     self.live_editors.end(id, status, detail);
                 }
