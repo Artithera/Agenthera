@@ -206,7 +206,9 @@ fn token_text(value: &Value) -> Option<String> {
 
 fn token_probabilities(choice: &Value, content: &str) -> Vec<TokenProbability> {
     let Some(entries) = choice["logprobs"]["content"].as_array() else { return Vec::new(); };
-    if entries.len() > 128 { return Vec::new(); }
+    // A non-streaming llama.cpp Chat Completion returns probabilities for the
+    // entire answer, not one small SSE fragment.
+    if entries.len() > 8192 { return Vec::new(); }
     let mut tokens = Vec::new();
     let mut offset = 0;
     for entry in entries {
@@ -442,7 +444,11 @@ pub(crate) fn read_agent_with_probabilities(
         if !msg.is_object() { return Err("Missing assistant message.".into()); }
         let mut text = Text::default();
         if let Some(s) = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()) { text.native(s, &mut publish); }
-        if let Some(s) = msg["content"].as_str() { text.content(s, true, &mut publish); }
+        if let Some(s) = msg["content"].as_str() {
+            let token_metadata = token_probabilities(choice, s);
+            text.content(s, true, &mut publish);
+            if !token_metadata.is_empty() { probabilities(token_metadata); }
+        }
         let calls = match msg.get("tool_calls") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(calls)) => calls.clone(),
@@ -456,6 +462,12 @@ pub(crate) fn read_agent_with_probabilities(
             return Err("Incomplete tool calls were not executed.".into());
         }
         let calls = validate_calls(calls)?;
+        for (index, call) in calls.iter().enumerate() {
+            let name = call["function"]["name"].as_str().ok_or("Tool call has no name")?;
+            let arguments = call["function"]["arguments"].as_str().ok_or("Tool call has no arguments")?;
+            tool_delta(index, name, arguments);
+            preflight(index, name, arguments)?;
+        }
         return Ok(Completion { answer: text.answer, calls, usage: v["usage"]["total_tokens"].as_u64(), completion_tokens: v["usage"]["completion_tokens"].as_u64(), prompt_tokens: v["usage"]["prompt_tokens"].as_u64(), cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), stats: GenerationStats::parse(&v), length_limited: false, ..Default::default() });
     }
     let mut decoder = Decoder::default();
