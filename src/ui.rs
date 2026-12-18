@@ -2332,16 +2332,6 @@ fn activity_text(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     });
 }
 
-fn source_heading(ui: &mut egui::Ui, path: Option<&str>, language: Option<&str>) {
-    if let Some(path) = path { muted(ui, path); }
-    if let Some(language) = language { ui.label(RichText::new(language).color(PURPLE).size(11.0)); }
-}
-
-fn source_output(ui: &mut egui::Ui, id: &str, path: Option<&str>, language: Option<&str>, source: &str) {
-    source_heading(ui, path, language);
-    file_output(ui, id, source, language.or(path));
-}
-
 fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
     use syntect::parsing::{SyntaxDefinition, SyntaxSet};
     static SYNTAX: std::sync::OnceLock<SyntaxSet> = std::sync::OnceLock::new();
