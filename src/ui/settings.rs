@@ -289,7 +289,7 @@ fn appearance(ui: &mut Ui, chat: &mut runtime::ChatSettings, profile: &crate::pr
             Sequential => "Crossfade through real alternative tokens, moving upward into the sampled token.",
             Convergence => "Show real alternatives together, fading them out as the sampled token settles.",
         });
-        muted(ui, "Model generation stays live. Sequential and Convergence pace the visual preview at about 8 tokens/s and reveal each sampled token after its alternatives settle. Faster models build a visible preview backlog. Applies to plain prose when token probabilities are available.");
+        muted(ui, "Model generation stays live. Sequential and Convergence preview at about 30 tokens/s, with a 200 ms visual delay so alternatives remain visible without falling behind normal streaming. Applies to plain prose when token probabilities are available.");
     });
     group(ui, "Composer", |ui| {
         ui.horizontal_wrapped(|ui| {
