@@ -3980,9 +3980,8 @@ fn write_atomic_inner_checked(
     target: &Path,
     bytes: &[u8],
     mode: WriteMode,
-    before_publish: impl FnOnce() -> Result<(), String>,
+    before_publish: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut before_publish = Some(before_publish);
     let mut guard_error = None;
     let private = mode == WriteMode::Private;
     let parent = target.parent().ok_or("Missing target parent")?;
@@ -4010,14 +4009,14 @@ fn write_atomic_inner_checked(
         }
         file.sync_all()?;
         drop(file);
-        if let Err(error) = before_publish.take().expect("pre-publication guard is called once")() {
-            guard_error = Some(error);
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "pre-publication guard rejected write"));
-        }
         // Antivirus, indexers and editors can briefly hold Windows file handles.
         // Retry sharing violations without ever deleting the original target.
         let mut delay = 15;
         for attempt in 0..6 {
+            if let Err(error) = before_publish() {
+                guard_error = Some(error);
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "pre-publication guard rejected write"));
+            }
             // The earlier existence check cannot prevent a concurrent create.
             // Publish the staged file without replacing any destination.
             let publish = match mode {
