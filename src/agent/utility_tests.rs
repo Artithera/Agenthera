@@ -99,71 +99,6 @@ fn continuation_overlap_removes_replayed_source_without_breaking_unicode() {
 }
 
 #[test]
-fn coding_subagent_streams_file_content_not_qwen_reasoning_or_narration() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let config = Config {
-        endpoint: format!("http://{}", listener.local_addr().unwrap()),
-        context_capacity: 8192,
-        ..Config::default()
-    };
-    let expected_source = "# Engine workspace\n\n[workspace]\nresolver = \"2\"\nmembers = [\"engine/core\"]\n";
-    let model = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let body = request(&mut socket);
-        assert_eq!(body["reasoning_effort"], "none");
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
-        let system = body["messages"][0]["content"].as_str().unwrap();
-        assert!(system.contains("not a conversational assistant"));
-        assert!(system.contains("Do not describe, announce, plan, summarize or narrate the work"));
-        respond(
-            &mut socket,
-            &[
-                json!({"choices":[{"index":0,"delta":{"reasoning_content":"I'll build a production-grade Rust game engine with an ECS and renderer."}}]}),
-                json!({"choices":[{"index":0,"delta":{"content":"# Engine workspace\n\n[workspace]\n"}}]}),
-                json!({"choices":[{"index":0,"delta":{"content":"resolver = \"2\"\nmembers = [\"engine/core\"]\n"}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-            ],
-        );
-    });
-
-    let plan = live_edit::Plan::new("", "full", 8192, "Create a Cargo workspace manifest", None, None).unwrap();
-    let mut buffer = live_edit::Buffer::new(
-        701,
-        PathBuf::from("Cargo.toml"),
-        String::new(),
-        &plan,
-        WRITE_LIMIT,
-    );
-    let (tx, rx) = mpsc::sync_channel(128);
-    generate_live(
-        &mut buffer,
-        &plan,
-        "Create the Cargo.toml workspace manifest for the requested Rust engine.",
-        "Build the requested Rust game engine.",
-        &config,
-        &tx,
-        &AtomicBool::new(false),
-        true,
-        false,
-        Some(702),
-    ).unwrap();
-    model.join().unwrap();
-
-    assert_eq!(buffer.working, expected_source);
-    let events: Vec<_> = rx.try_iter().collect();
-    let streamed: String = events.iter().filter_map(|event| match event {
-        Event::SubagentLiveChange { specialist_id: 702, change, .. } => Some(change.text.as_str()),
-        _ => None,
-    }).collect();
-    assert_eq!(streamed, expected_source);
-    assert!(!streamed.contains("I'll build"));
-    assert!(events.iter().any(|event| matches!(
-        event,
-        Event::LiveProgress { progress: live_edit::Progress::Reasoning(bytes), .. } if *bytes > 0
-    )));
-}
-
-#[test]
 fn live_edit_can_call_a_utility_mid_draft() {
     for strategy in ["full", "incremental"] {
         live_edit_with_utilities(strategy);
@@ -215,7 +150,6 @@ fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
                 respond(
                     &mut socket,
                     &[
-                        json!({"choices":[{"index":0,"delta":{"reasoning_content":"Planning the edit."}}]}),
                         json!({"choices":[{"index":0,"delta":{"content":prefix}}]}),
                         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"calc1",
                         "function":{"name":"calculator","arguments":"{\"expression\":\"6 * 7\"}"}}]}}]}),
@@ -275,186 +209,17 @@ fn live_edit_with_utilities(strategy: &'static str) {
         &tx,
         &AtomicBool::new(false),
         true,
-        false,
-        Some(77),
     )
     .unwrap();
     model.join().unwrap();
     assert_eq!(buffer.working, "value = 42\n");
-    let events: Vec<_> = rx.try_iter().collect();
-    assert!(events.iter().any(
+    assert!(rx.try_iter().any(
         |event| matches!(event, Event::ToolFinished { detail, success: true, .. } if detail == "42")
     ));
-    let streamed: String = events.iter().filter_map(|event| match event {
-        Event::SubagentLiveChange { id: 1, specialist_id: 77, change, .. } => Some(change.text.as_str()),
-        _ => None,
-    }).collect();
-    assert_eq!(streamed, "value = 42\n");
-    assert!(events.iter().any(|event| matches!(event,
-        Event::LiveProgress { progress: live_edit::Progress::Reasoning(bytes), .. } if *bytes > 0
-    )));
 }
 
 #[test]
-fn generated_rust_file_streams_and_saves_without_review_or_approval() {
-    let dir = std::env::temp_dir().join(format!("agenthera-autosave-rust-{}", crate::history::new_id()));
-    fs::create_dir(&dir).unwrap();
-    let root = dir.canonicalize().unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let config = Config {
-        endpoint: format!("http://{}", listener.local_addr().unwrap()),
-        context_capacity: 8192,
-        ..Config::default()
-    };
-    let expected = "pub fn answer() -> u32 { 42 }\n";
-    let model = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let body = request(&mut socket);
-        assert_eq!(body["reasoning_effort"], "none");
-        respond(
-            &mut socket,
-            &[
-                json!({"choices":[{"index":0,"delta":{"content":"pub fn answer() -> "}}]}),
-                json!({"choices":[{"index":0,"delta":{"content":"u32 { 42 }\n"}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-            ],
-        );
-        listener.set_nonblocking(true).unwrap();
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(250) {
-            match listener.accept() {
-                Ok(_) => panic!("A main-model review request was unexpectedly sent."),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
-                Err(error) => panic!("Unexpected listener error: {error}"),
-            }
-        }
-    });
-    let cancel = AtomicBool::new(false);
-    let gate = Mutex::new(());
-    let (result, events) = with_approved_file_edits(|tx| execute(
-        &root,
-        "write_file",
-        &json!({"path":"src/lib.rs","instruction":"Create a function named answer that returns 42."}),
-        &config,
-        "Create a minimal Rust library.",
-        tx,
-        &cancel,
-        701,
-        &gate,
-    ));
-    model.join().unwrap();
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), expected);
-    let streamed: String = events.iter().filter_map(|event| match event {
-        Event::SubagentLiveChange { id: 701, change, .. } => Some(change.text.as_str()),
-        _ => None,
-    }).collect();
-    assert_eq!(streamed, expected);
-    assert!(events.iter().any(|event| matches!(event, Event::LiveEnded { id: 701, status: live_edit::Status::Committed, .. })));
-    assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
-    assert!(!events.iter().any(|event| matches!(event, Event::SubagentStarted { title, .. } if title.starts_with("Main model review"))));
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn invalid_generated_rust_is_never_saved_or_approved() {
-    let dir = std::env::temp_dir().join(format!("agenthera-autosave-invalid-{}", crate::history::new_id()));
-    fs::create_dir(&dir).unwrap();
-    let root = dir.canonicalize().unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let config = Config {
-        endpoint: format!("http://{}", listener.local_addr().unwrap()),
-        context_capacity: 8192,
-        ..Config::default()
-    };
-    let model = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let _ = request(&mut socket);
-        respond(
-            &mut socket,
-            &[
-                json!({"choices":[{"index":0,"delta":{"content":"pub fn broken( {\\n"}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-            ],
-        );
-    });
-    let cancel = AtomicBool::new(false);
-    let gate = Mutex::new(());
-    let (result, events) = with_approved_file_edits(|tx| execute(
-        &root,
-        "write_file",
-        &json!({"path":"src/lib.rs","instruction":"Create a Rust module."}),
-        &config,
-        "Create a Rust module.",
-        tx,
-        &cancel,
-        702,
-        &gate,
-    ));
-    model.join().unwrap();
-    assert!(result.unwrap_err().contains("Rust source has a syntax error"));
-    assert!(!root.join("src").exists());
-    assert!(!root.join("src/lib.rs").exists());
-    assert!(events.iter().any(|event| matches!(event, Event::LiveEnded { id: 702, status: live_edit::Status::Failed, .. })));
-    assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn reasoning_only_coding_response_never_enters_the_source_preview() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let config = Config {
-        endpoint: format!("http://{}", listener.local_addr().unwrap()),
-        context_capacity: 8192,
-        ..Config::default()
-    };
-    let model = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let body = request(&mut socket);
-        assert!(body["messages"][0]["content"].as_str().unwrap().contains("ordinary assistant content"));
-        respond(
-            &mut socket,
-            &[
-                json!({"choices":[{"index":0,"delta":{"reasoning_content":"Private reasoning must not become source."}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-            ],
-        );
-    });
-
-    let plan = live_edit::Plan::new("", "full", 8192, "Create a source file", None, None).unwrap();
-    let mut buffer = live_edit::Buffer::new(
-        91,
-        PathBuf::from("empty.rs"),
-        String::new(),
-        &plan,
-        WRITE_LIMIT,
-    );
-    let (tx, rx) = mpsc::sync_channel(128);
-    let error = generate_live(
-        &mut buffer,
-        &plan,
-        "Create a source file",
-        "Create a source file",
-        &config,
-        &tx,
-        &AtomicBool::new(false),
-        true,
-        false,
-        Some(92),
-    ).unwrap_err();
-    model.join().unwrap();
-
-    assert!(error.contains("produced reasoning but no source content"));
-    assert!(buffer.working.is_empty());
-    let events: Vec<_> = rx.try_iter().collect();
-    assert!(events.iter().any(|event| matches!(event,
-        Event::LiveProgress { progress: live_edit::Progress::Reasoning(bytes), .. } if *bytes > 0
-    )));
-    assert!(!events.iter().any(|event| matches!(event, Event::LiveChange { .. } | Event::SubagentLiveChange { .. })));
-}
-
-#[test]
-fn new_file_draft_can_call_utilities_before_automatic_save() {
+fn new_file_draft_can_call_utilities_before_writing() {
     let dir = std::env::temp_dir().join(format!("agenthera-draft-{}", crate::history::new_id()));
     fs::create_dir(&dir).unwrap();
     let root = dir.canonicalize().unwrap();
@@ -474,17 +239,13 @@ fn new_file_draft_can_call_utilities_before_automatic_save() {
     ));
     model.join().unwrap();
     result.unwrap();
-    assert_eq!(fs::read_to_string(root.join("value.txt")).unwrap(), "value = 42\n");
-    let streamed: String = events.iter().filter_map(|event| match event {
-        Event::SubagentLiveChange { id: u64::MAX, specialist_id, change, .. } if *specialist_id > 0 => Some(change.text.as_str()),
-        _ => None,
-    }).collect();
-    assert_eq!(streamed, "value = 42\n");
+    assert_eq!(
+        fs::read_to_string(root.join("value.txt")).unwrap(),
+        "value = 42\n"
+    );
+    assert!(events.iter().any(|event| matches!(event, Event::LiveChange { id: u64::MAX, .. })));
     assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: u64::MAX, .. })));
-    assert!(events.iter().any(|event| matches!(event, Event::LiveEnded { id: u64::MAX, status: live_edit::Status::Committed, .. })));
-    assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
-    assert!(!events.iter().any(|event| matches!(event, Event::SubagentStarted { title, .. } if title.starts_with("Main model review"))));
-    let invalid = with_approved_file_edits(|tx| execute(
+    assert!(with_approved_file_edits(|tx| execute(
         &root,
         "write_file",
         &json!({"path":"invalid.txt","content":"x","instruction":"y"}),
@@ -494,8 +255,7 @@ fn new_file_draft_can_call_utilities_before_automatic_save() {
         &cancel,
         u64::MAX,
         &gate,
-    )).0.unwrap_err();
-    assert_eq!(invalid, "Provide exactly one of content or instruction.");
+    )).0.is_err());
     assert!(!root.join("invalid.txt").exists());
     fs::remove_dir_all(dir).unwrap();
 }

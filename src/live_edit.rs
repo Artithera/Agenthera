@@ -499,14 +499,15 @@ impl Buffer {
         if self.working.contains('\0') {
             return Err("The resulting document contains a NUL byte.".into());
         }
-        // Balanced supported wrappers are removed from the completed stream before
-        // this point. Keep rejecting malformed/unsupported triple-backtick wrappers.
         let fence = "\u{60}\u{60}\u{60}";
         if self.begin.strategy == Strategy::Full
             && self.working.trim_start().starts_with(fence)
             && self.working.trim_end().ends_with(fence)
+            && !self.begin.original.trim_start().starts_with(fence)
         {
-            return Err("The model returned an unsupported or malformed Markdown fence.".into());
+            return Err(
+                "The model returned a fenced document. Retry without Markdown fences.".into(),
+            );
         }
         let normalized = normalize_eol(&self.working, &self.begin.original);
         let correction = if normalized != self.working {
@@ -537,56 +538,12 @@ impl Buffer {
     }
 }
 
-/// Remove a Markdown fence only when it encloses the entire completed document.
-/// The body is returned byte-for-byte so internal fences, backticks and line endings survive.
-pub(crate) fn strip_balanced_outer_markdown_fence(source: &str) -> Option<String> {
-    fn line_content(line: &str) -> &str {
-        let without_lf = line.strip_suffix('\n').unwrap_or(line);
-        without_lf.strip_suffix('\r').unwrap_or(without_lf)
-    }
-
-    let lines: Vec<&str> = source.split_inclusive('\n').collect();
-    let first = lines.iter().position(|line| !line_content(line).trim().is_empty())?;
-    let last = lines.iter().rposition(|line| !line_content(line).trim().is_empty())?;
-    if first >= last { return None; }
-
-    let opening = line_content(lines[first]).trim();
-    let marker = *opening.as_bytes().first()?;
-    if marker != 0x60 && marker != b'~' { return None; }
-    let fence_len = opening.bytes().take_while(|byte| *byte == marker).count();
-    if fence_len < 3 { return None; }
-    let info = opening.get(fence_len..)?;
-    if marker == 0x60 && info.contains('`') { return None; }
-
-    let closing = line_content(lines[last]).trim();
-    let closing_len = closing.bytes().take_while(|byte| *byte == marker).count();
-    if closing_len < fence_len || !closing.get(closing_len..)?.trim().is_empty() {
-        return None;
-    }
-
-    // Surrounding lines may be blank, but a wrapper cannot enclose only a subsection.
-    if lines[..first].iter().any(|line| !line_content(line).trim().is_empty())
-        || lines[last + 1..].iter().any(|line| !line_content(line).trim().is_empty())
-    {
-        return None;
-    }
-
-    let body_start = lines[..=first].iter().map(|line| line.len()).sum::<usize>();
-    let body_end = lines[..last].iter().map(|line| line.len()).sum::<usize>();
-    source.get(body_start..body_end).map(str::to_owned)
-}
-
-pub(crate) fn code_source(path: &Path) -> bool {
+fn code_source(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-        "rs" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts"
-            | "py" | "pyi" | "go" | "java" | "kt" | "kts" | "cs"
-            | "c" | "h" | "cc" | "hh" | "cpp" | "hpp" | "cxx" | "hxx"
-            | "swift" | "php" | "rb" | "scala" | "ex" | "exs" | "vue" | "svelte"
-            | "sh" | "bash" | "zsh" | "ps1" | "psm1" | "lua" | "dart" | "sql"
-            | "erl" | "hrl" | "hs" | "lhs" | "ml" | "mli" | "pl" | "pm" | "jl"
-            | "clj" | "cljs" | "cljc" | "vb" | "sol" | "wgsl" | "glsl"
-            | "vert" | "frag" | "geom" | "tesc" | "tese" | "comp" | "fs" | "fsx"
+        "rs" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "py" | "go" | "java"
+            | "kt" | "kts" | "cs" | "c" | "h" | "cc" | "cpp" | "hpp" | "swift"
+            | "php" | "rb" | "scala" | "ex" | "exs" | "vue" | "svelte"
     )
 }
 
@@ -628,7 +585,7 @@ fn has_new_duplicate_declaration_block(original: &str, working: &str) -> bool {
     })
 }
 
-pub(crate) fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), String> {
+fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), String> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     match extension.as_str() {
         "rs" => {
@@ -645,9 +602,7 @@ pub(crate) fn validate_candidate(path: &Path, original: &str, working: &str) -> 
         }
         _ => {}
     }
-    // This heuristic compares generated blocks against the disk snapshot. With no
-    // original content there is no unchanged source to accidentally reproduce.
-    if !original.is_empty() && code_source(path) && has_new_duplicate_declaration_block(original, working) {
+    if code_source(path) && has_new_duplicate_declaration_block(original, working) {
         return Err(
             "Generated source repeats a declaration block that was not duplicated in the original file. No changes saved. Retry with a narrower range and do not reproduce unchanged code.".into(),
         );
@@ -1069,72 +1024,15 @@ mod tests {
         b.append("bad\0text").unwrap();
         assert!(b.finish().is_err());
         let mut b = buffer("old\n", "full");
-        b.begin.path = PathBuf::from("example.rs");
-        b.append("\u{60}\u{60}\u{60}rust\npub fn main() {}\n")
+        b.append("\u{60}\u{60}\u{60}rust\ncode\n\u{60}\u{60}\u{60}")
             .unwrap();
-        assert!(b.finish().unwrap_err().contains("Rust source has a syntax error"));
+        assert!(b.finish().is_err());
         let mut b = buffer("old\n", "full");
         assert!(b.append(&"x".repeat(4097)).is_err());
         assert!(b.working.is_empty());
         assert!(b.approve().is_err());
     }
 
-    #[test]
-    fn strips_balanced_outer_markdown_fences_with_optional_language_tags() {
-        let cases = [
-            ("```rust\nfn main() {}\n```\n", "fn main() {}\n"),
-            ("```\n{\"ok\":true}\n```", "{\"ok\":true}\n"),
-            ("~~~typescript\nconst value: number = 1;\n~~~\n", "const value: number = 1;\n"),
-            ("  \n  ```json\n{}\n  ```\n\n", "{}\n"),
-        ];
-        for (wrapped, expected) in cases {
-            assert_eq!(strip_balanced_outer_markdown_fence(wrapped).as_deref(), Some(expected));
-        }
-    }
-
-    #[test]
-    fn outer_fence_normalization_preserves_internal_fences_and_backticks() {
-        let wrapped = "````rust\nconst DOC: &str = \"```md\ninner\n```\n\";\nfn tick() -> char { 96 as char }\n````\n";
-        let expected = "const DOC: &str = \"```md\ninner\n```\n\";\nfn tick() -> char { 96 as char }\n";
-        assert_eq!(strip_balanced_outer_markdown_fence(wrapped).as_deref(), Some(expected));
-    }
-
-    #[test]
-    fn incomplete_or_mismatched_outer_fences_are_never_stripped() {
-        for source in [
-            "```rust\nfn main() {}\n",
-            "```rust\nfn main() {}\n~~~\n",
-            "````rust\nfn main() {}\n```\n",
-            "fn main() {}\n```\n",
-            "```rust\nfn main() {}\n``` trailing\n",
-        ] {
-            assert_eq!(strip_balanced_outer_markdown_fence(source), None);
-        }
-    }
-
-    #[test]
-    fn full_generation_reconciles_cleaned_source_before_validation() {
-        let mut b = buffer("old\n", "full");
-        b.begin.path = PathBuf::from("example.rs");
-        let wrapped = "```rust\npub fn main() {}\n```\n";
-        b.append(wrapped).unwrap();
-        let cleaned = strip_balanced_outer_markdown_fence(wrapped).unwrap();
-        let correction = b.reconcile_full(&cleaned).unwrap().expect("normalization must return a center-editor correction");
-        assert_eq!(b.working, "pub fn main() {}\n");
-        assert_eq!(correction.range, 0..wrapped.len());
-        assert_eq!(correction.text, "pub fn main() {}\n");
-        let (_, diff) = b.finish().unwrap();
-        assert_eq!((diff.added, diff.removed), (1, 1));
-
-        let mut invalid = buffer("old\n", "full");
-        invalid.begin.path = PathBuf::from("example.rs");
-        let invalid_wrapped = "```rust\npub fn broken( {\n```\n";
-        invalid.append(invalid_wrapped).unwrap();
-        let cleaned = strip_balanced_outer_markdown_fence(invalid_wrapped).unwrap();
-        let correction = invalid.reconcile_full(&cleaned).unwrap().expect("invalid source must still be cleaned in the preview");
-        assert_eq!(correction.text, "pub fn broken( {\n");
-        assert!(invalid.finish().unwrap_err().contains("Rust source has a syntax error"));
-    }
     #[test]
     fn small_localized_requests_use_a_validated_full_replacement() {
         let plan = Plan::new(
@@ -1147,20 +1045,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.strategy, Strategy::Full);
-    }
-
-    #[test]
-    fn new_rust_files_skip_comparative_duplicate_declaration_detection() {
-        let source = "pub struct Engine;\n\npub enum EngineState { Ready }\n\nmod first {\n    fn initialize() {}\n}\n\nmod second {\n    fn initialize() {}\n}\n";
-
-        // Identical local declaration blocks are valid in separate modules, but
-        // the comparative heuristic cannot distinguish them from replayed code
-        // when the original snapshot is empty.
-        assert!(has_new_duplicate_declaration_block("", source));
-        assert!(validate_candidate(Path::new("new_engine.rs"), "", source).is_ok());
-
-        // Skipping the comparative heuristic must not skip language validation.
-        assert!(validate_candidate(Path::new("new_engine.rs"), "", "pub fn broken( {").is_err());
     }
 
     #[test]

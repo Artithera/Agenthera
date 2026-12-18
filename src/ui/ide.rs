@@ -412,7 +412,6 @@ struct LiveFile {
     follow_reanchor: bool,
     follow_offset: f32,
     progress: Progress,
-    applied_bytes: usize,
     added: usize,
     removed: usize,
 }
@@ -440,7 +439,6 @@ impl LiveFile {
             follow_reanchor: true,
             follow_offset: 0.0,
             progress: Progress::Connecting,
-            applied_bytes: 0,
             added: 0,
             removed: 0,
         }
@@ -451,12 +449,12 @@ impl LiveFile {
         self.detail = "The center editor lost synchronization with the streamed edit. The file was not changed on disk.".into();
     }
 
-    fn change(&mut self, change: Change) -> bool {
+    fn change(&mut self, change: Change) {
         if self.invalid || self.status != Status::Generating || change.revision != self.revision + 1
             || self.raw.get(change.range.clone()).is_none()
         {
             self.invalidate();
-            return false;
+            return;
         }
 
         let normalize = self.file.crlf;
@@ -464,12 +462,12 @@ impl LiveFile {
         let end = if normalize { display_offset(&self.raw, change.range.end) } else { Some(change.range.end) };
         let (Some(start), Some(end)) = (start, end) else {
             self.invalidate();
-            return false;
+            return;
         };
         let inserted = if normalize { change.text.replace("\r\n", "\n") } else { change.text.clone() };
         let Some(removed) = self.file.text.get(start..end) else {
             self.invalidate();
-            return false;
+            return;
         };
         let line_count_changed = removed.bytes().filter(|b| *b == b'\n').count()
             != inserted.bytes().filter(|b| *b == b'\n').count();
@@ -481,9 +479,6 @@ impl LiveFile {
         }
         self.file.dirty = false;
         self.revision = change.revision;
-        self.applied_bytes = self.applied_bytes.saturating_add(inserted.len());
-        self.progress = Progress::Generating(self.applied_bytes);
-        true
     }
 }
 
@@ -761,29 +756,13 @@ impl Editor {
 
     pub fn live_progress(&mut self, id: u64, progress: Progress) {
         if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
-            if live.applied_bytes > 0 && matches!(progress, Progress::Connecting | Progress::Reasoning(_)) {
-                return;
-            }
             live.progress = progress;
         }
     }
 
-    pub fn live_change(&mut self, id: u64, change: Change) -> bool {
-        let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) else {
-            self.notice = format!("A streamed update for live edit {id} had no matching center editor buffer. The update was rejected.");
-            return false;
-        };
-        let detail = match &mut self.tabs[index] {
-            Tab::Live(live) => {
-                if live.change(change) { None } else { Some(live.detail.clone()) }
-            }
-            Tab::File(_) => Some("The center editor is no longer displaying the live document. The update was rejected.".into()),
-        };
-        if let Some(detail) = detail {
-            self.notice = detail;
-            false
-        } else {
-            true
+    pub fn live_change(&mut self, id: u64, change: Change) {
+        if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
+            live.change(change);
         }
     }
 
@@ -812,30 +791,13 @@ impl Editor {
         let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) else {
             return;
         };
-        if matches!(status, Status::Cancelled | Status::Failed) {
-            if let Tab::Live(live) = &mut self.tabs[index] {
-                live.status = status;
-                live.detail = match status {
-                    Status::Cancelled => format!(
-                        "Generation cancelled. This partial preview is retained in memory only and cannot be saved. {detail}"
-                    ),
-                    Status::Failed => format!(
-                        "Generated source was not saved. The failed preview is retained here for inspection. {detail}"
-                    ),
-                    _ => unreachable!("Only failed or cancelled previews are retained."),
-                };
-                live.follow = false;
-                self.selected = Some(index);
-            }
-            return;
-        }
         let path = self.tabs[index].path().to_owned();
         match File::read(path) {
             Ok(file) => {
                 self.tabs[index] = Tab::File(file);
                 if status == Status::Committed {
                     self.notice.clear();
-                } else if !matches!(status, Status::Rejected | Status::Unchanged) {
+                } else if !matches!(status, Status::Rejected | Status::Cancelled | Status::Unchanged) {
                     self.notice = detail;
                 }
             }
@@ -957,11 +919,7 @@ impl Editor {
                                             {
                                                 self.selected = Some(i);
                                             }
-                                            let can_close = match tab {
-                                                Tab::File(_) => true,
-                                                Tab::Live(live) => matches!(live.status, Status::Cancelled | Status::Failed),
-                                            };
-                                            if can_close && icon_button(
+                                            if !matches!(tab, Tab::Live(_)) && icon_button(
                                                 ui,
                                                 Glyph::Close,
                                                 12.0,
@@ -1097,14 +1055,7 @@ impl Editor {
                         Status::Failed => "Failed",
                     }
                 };
-                let status_color = match status {
-                    Status::Committed => GREEN,
-                    Status::Cancelled => MUTED,
-                    Status::Failed => RED,
-                    _ if live_invalid => RED,
-                    _ => PURPLE,
-                };
-                ui.colored_label(status_color, label);
+                ui.colored_label(if live_invalid { RED } else { PURPLE }, label);
                 if let Some((added, removed)) = live_counts {
                     if status == Status::Ready || status == Status::Approved || status == Status::Committed {
                         ui.colored_label(GREEN, format!("+{added}"));
@@ -1115,7 +1066,7 @@ impl Editor {
                     let progress = match live_progress.unwrap_or(Progress::Connecting) {
                         Progress::Connecting => "Connecting to model".to_owned(),
                         Progress::Reasoning(bytes) => format!("Reasoning · {bytes} bytes"),
-                        Progress::Generating(bytes) => format!("Preview updated · {bytes} bytes"),
+                        Progress::Generating(bytes) => format!("Editing · {bytes} bytes"),
                         Progress::Utility => "Running utility".to_owned(),
                     };
                     ui.label(RichText::new(progress).size(12.0).color(MUTED));
@@ -1129,8 +1080,7 @@ impl Editor {
                     }
                 }
                 if !live_detail.as_deref().unwrap_or("").is_empty() {
-                    let detail_color = if status == Status::Cancelled { MUTED } else { RED };
-                    ui.label(RichText::new(live_detail.as_deref().unwrap()).color(detail_color).size(12.0));
+                    ui.label(RichText::new(live_detail.as_deref().unwrap()).color(RED).size(12.0));
                 }
             } else {
                 if !cfg!(windows) {
@@ -1392,160 +1342,6 @@ mod tests {
             assert_eq!(job.text, text);
         }
         assert_eq!(line_numbers("one\ntwo\n"), "1\n2\n3");
-    }
-
-    #[test]
-    fn cancelled_generation_retains_a_read_only_unsaved_preview() {
-        let root = std::env::temp_dir().join(format!("agenthera-cancel-preview-{}", crate::history::new_id()));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("new.rs");
-        let mut editor = Editor { root: root.clone(), ..Default::default() };
-        editor.begin_live(Begin {
-            id: 88,
-            path: path.clone(),
-            original: std::sync::Arc::from(""),
-            original_revision: "empty".into(),
-            strategy: Strategy::Full,
-        });
-        let source = "fn main() { println!(\"partial\"); }\n";
-        assert!(editor.live_change(88, Change { range: 0..0, text: source.into(), revision: 1 }));
-        editor.end_live(88, Status::Cancelled, "Task cancelled.".into());
-        let Some(Tab::Live(live)) = editor.tabs.get(editor.selected.unwrap()) else { panic!("cancelled preview was closed"); };
-        assert_eq!(live.status, Status::Cancelled);
-        assert_eq!(live.file.text, source);
-        assert!(live.detail.contains("cannot be saved"));
-        assert_ne!(live.status, Status::Ready);
-        assert!(!path.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn failed_new_file_generation_retains_long_preview_and_validation_error() {
-        let root = std::env::temp_dir().join(format!(
-            "agenthera-failed-new-preview-{}",
-            crate::history::new_id()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("generated.rs");
-        let mut editor = Editor { root: root.clone(), ..Default::default() };
-        editor.begin_live(Begin {
-            id: 89,
-            path: path.clone(),
-            original: std::sync::Arc::from(""),
-            original_revision: "empty".into(),
-            strategy: Strategy::Full,
-        });
-
-        let source = (0..512)
-            .map(|line| format!("pub fn generated_operation_{line}() {{}}\n"))
-            .collect::<String>();
-        assert!(editor.live_change(89, Change {
-            range: 0..0,
-            text: source.clone(),
-            revision: 1,
-        }));
-        editor.end_live(
-            89,
-            Status::Failed,
-            "Generated Rust source has a syntax error. No changes saved.".into(),
-        );
-
-        let Some(Tab::Live(live)) = editor.tabs.get(editor.selected.unwrap()) else {
-            panic!("failed new-file preview was discarded");
-        };
-        assert_eq!(live.status, Status::Failed);
-        assert_eq!(live.file.text, source);
-        assert!(live.detail.contains("Generated source was not saved"));
-        assert!(live.detail.contains("syntax error"));
-        assert!(!path.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn failed_existing_file_edit_retains_preview_after_revision_conflict() {
-        let root = std::env::temp_dir().join(format!(
-            "agenthera-failed-existing-preview-{}",
-            crate::history::new_id()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let path = root.join("existing.rs");
-        let original = "pub fn original() {}\n";
-        let external = "pub fn external_update() {}\n";
-        std::fs::write(&path, original).unwrap();
-        let mut editor = Editor { root: root.clone(), ..Default::default() };
-        editor.begin_live(Begin {
-            id: 90,
-            path: path.clone(),
-            original: std::sync::Arc::from(original),
-            original_revision: crate::source::revision(original),
-            strategy: Strategy::Full,
-        });
-
-        let generated = (0..256)
-            .map(|line| format!("pub fn generated_operation_{line}() {{}}\n"))
-            .collect::<String>();
-        assert!(editor.live_change(90, Change {
-            range: 0..0,
-            text: generated.clone(),
-            revision: 1,
-        }));
-
-        std::fs::write(&path, external).unwrap();
-        editor.end_live(
-            90,
-            Status::Failed,
-            "File changed on disk after the live edit began. No changes saved.".into(),
-        );
-
-        let Some(Tab::Live(live)) = editor.tabs.get(editor.selected.unwrap()) else {
-            panic!("failed existing-file preview was replaced by the disk snapshot");
-        };
-        assert_eq!(live.status, Status::Failed);
-        assert_eq!(live.file.text, generated);
-        assert!(live.detail.contains("File changed on disk"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn committed_generation_reloads_the_saved_file_instead_of_retaining_a_failed_preview() {
-        let root = std::env::temp_dir().join(format!(
-            "agenthera-committed-preview-{}",
-            crate::history::new_id()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let path = root.join("saved.rs");
-        let source = "pub fn saved() {}\n";
-        std::fs::write(&path, source).unwrap();
-        let mut editor = Editor { root: root.clone(), ..Default::default() };
-        editor.begin_live(Begin {
-            id: 91,
-            path: path.clone(),
-            original: std::sync::Arc::from(""),
-            original_revision: "empty".into(),
-            strategy: Strategy::Full,
-        });
-        assert!(editor.live_change(91, Change {
-            range: 0..0,
-            text: source.into(),
-            revision: 1,
-        }));
-        editor.end_live(91, Status::Committed, "Saved.".into());
-
-        let Some(Tab::File(file)) = editor.tabs.get(editor.selected.unwrap()) else {
-            panic!("committed source was not reloaded from disk");
-        };
-        assert_eq!(file.text, source);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn editor_rejects_live_updates_without_a_matching_preview() {
-        let mut editor = Editor::default();
-        assert!(!editor.live_change(404, Change { range: 0..0, text: "source".into(), revision: 1 }));
-        assert!(editor.notice.contains("no matching center editor buffer"));
     }
 
     #[test]
