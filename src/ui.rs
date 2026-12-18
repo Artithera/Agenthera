@@ -1395,6 +1395,7 @@ impl Agenthera {
                                 tool_step(ui, message);
                             } else if !is_advisor && matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
+                                let patching = message.tool.as_ref().is_some_and(|tool| is_patch_tool(&tool.name, &tool.title));
                                 let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
                                 let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || tool.title.starts_with("Screenshot "));
                                 let card_width = width;
@@ -1428,7 +1429,7 @@ impl Agenthera {
                                             let lines = tool.finished_lines.or(lines);
                                             if tool.output.is_some() && !tool.draft { tool.finished_lines = lines; }
                                             let title = if let Some(path) = edit_args.as_ref().and_then(|args| args.path.as_deref()) {
-                                                format!("{} {path}", if matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch ") { "Patch" } else { "Edit" })
+                                                format!("{} {path}", if is_patch_tool(&tool.name, &tool.title) { "Patch" } else { "Edit" })
                                             } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
                                             } else { tool.title.clone() };
@@ -1449,7 +1450,10 @@ impl Agenthera {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
                                                     }
-                                                    if writing {
+                                                    if patching {
+                                                        muted(ui, patch_activity_status(tool.draft, tool.output.is_some(), tool.success));
+                                                        muted(ui, "Patch preview is shown in the middle workspace editor.");
+                                                    } else if writing {
                                                         muted(ui, write_activity_status(tool.draft, tool.output.is_some(), tool.success));
                                                         if let Some(language) = preview.as_ref().and_then(|p| p.language.as_deref()) {
                                                             muted(ui, format!("Language: {language} · Preview in editor"));
@@ -1485,14 +1489,10 @@ impl Agenthera {
                                                             let language = declared_language(tool.arguments.as_deref().unwrap_or(&message.text));
                                                             file_output(ui, "result", source, language.as_deref().or(Some(path)));
                                                             if let Some(footer) = footer { muted(ui, footer); }
+                                                        } else if patching && tool.success {
+                                                            plain_output(ui, "result", patch_result_summary(output));
                                                         } else if editing && tool.success {
-                                                            if let Some((summary, source)) = output.split_once("\nUpdated source anchors (first changed area):\n") {
-                                                                plain_output(ui, "result", summary);
-                                                                let (source, footer) = read_page_parts(source);
-                                                                let language = edit_args.as_ref().and_then(|p| p.language.as_deref().or(p.path.as_deref()));
-                                                                file_output(ui, "updated_source", source, language);
-                                                                if let Some(footer) = footer { muted(ui, footer); }
-                                                            } else { plain_output(ui, "result", output); }
+                                                            plain_output(ui, "result", output);
                                                         } else { plain_output(ui, "result", output); }
                                                     }
                                                 });
@@ -1935,6 +1935,22 @@ fn write_activity_status(draft: bool, finished: bool, success: bool) -> &'static
     else if !finished { "Creating new file" }
     else if success { "Created in workspace" }
     else { "File creation failed" }
+}
+
+fn is_patch_tool(name: &str, title: &str) -> bool {
+    matches!(name, "apply_patch" | "apply_anchored") || title.starts_with("Patch ")
+}
+
+fn patch_activity_status(draft: bool, finished: bool, success: bool) -> &'static str {
+    if draft { "Preparing patch" }
+    else if !finished { "Applying patch" }
+    else if success { "Patch applied" }
+    else { "Patch failed" }
+}
+
+fn patch_result_summary(output: &str) -> &str {
+    output.split_once("\nUpdated source anchors (first changed area):\n")
+        .map_or(output, |(summary, _)| summary)
 }
 
 fn complete_string(value: &PreviewValue, field: &str) -> Option<String> {
@@ -3427,6 +3443,25 @@ mod activity_tests {
         assert_eq!(write_activity_status(false, false, false), "Creating new file");
         assert_eq!(write_activity_status(false, true, true), "Created in workspace");
         assert_eq!(write_activity_status(false, true, false), "File creation failed");
+    }
+
+    #[test]
+    fn patch_cards_route_source_previews_to_the_workspace_editor() {
+        assert!(is_patch_tool("apply_anchored", "Patch src/main.rs"));
+        assert!(is_patch_tool("apply_patch", "Patch src/main.rs"));
+        assert!(is_patch_tool("legacy_tool", "Patch src/main.rs"));
+        assert!(!is_patch_tool("edit_file", "Edit src/main.rs"));
+        assert!(!is_patch_tool("read_file", "Read src/main.rs"));
+
+        assert_eq!(patch_activity_status(true, false, false), "Preparing patch");
+        assert_eq!(patch_activity_status(false, false, false), "Applying patch");
+        assert_eq!(patch_activity_status(false, true, true), "Patch applied");
+        assert_eq!(patch_activity_status(false, true, false), "Patch failed");
+
+        let result = "Updated src/main.rs\nUpdated source anchors (first changed area):\nprivate source excerpt\n";
+        assert_eq!(patch_result_summary(result), "Updated src/main.rs");
+        assert!(!patch_result_summary(result).contains("private source excerpt"));
+        assert_eq!(patch_result_summary("Patch rejected: stale revision."), "Patch rejected: stale revision.");
     }
 
     #[test]
