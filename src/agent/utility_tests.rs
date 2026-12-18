@@ -94,6 +94,7 @@ fn continuation_overlap_removes_replayed_source_without_breaking_unicode() {
     assert_eq!(continuation_overlap("value = ", "value = 42\n"), 8);
     assert_eq!(continuation_overlap("prefix output ends here", "ends here and continues"), 9);
     assert_eq!(continuation_overlap("a", "a tail"), 1);
+    assert_eq!(continuation_overlap("function ", "functionality"), 0);
     assert_eq!(continuation_overlap("雪 value", "rocket"), 0);
 }
 
