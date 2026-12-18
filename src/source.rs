@@ -262,6 +262,23 @@ pub(crate) fn validate_patch_count(args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Locate a provisional replacement using the same exact targets as apply.
+pub(crate) fn preview_range(text: &str, fields: &Value) -> Result<std::ops::Range<usize>, String> {
+    let mut args = fields.clone();
+    args["text"] = Value::String(String::new());
+    validate_patch_count(&args)?;
+    validate_revision(text, field(&args, "revision")?)?;
+    let rows = lines(text);
+    let (first, last, op) = resolve_patch(&args, &rows)?;
+    let start = rows[..first - 1].iter().map(|line| line.len()).sum();
+    let end = start + rows[first - 1..last].iter().map(|line| line.len()).sum::<usize>();
+    Ok(match op {
+        "insert_before" => start..start,
+        "insert_after" => end..end,
+        _ => start..end,
+    })
+}
+
 pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::editing::Patch, String> {
     validate_patch_count(args)?;
     validate_revision(text, field(args, "revision")?)?;

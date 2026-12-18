@@ -27,18 +27,8 @@ pub(crate) fn read_source(path: &Path, max: usize) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "Editing requires a UTF-8 text file.".into())
 }
 
-fn add_diff(out: &mut String, old: &str, new: &str) {
-    for line in old.split_inclusive('\n') {
-        out.push_str("- "); out.push_str(line.trim_end_matches(['\r', '\n'])); out.push('\n');
-    }
-    for line in new.split_inclusive('\n') {
-        out.push_str("+ "); out.push_str(line.trim_end_matches(['\r', '\n'])); out.push('\n');
-    }
-}
-
 pub(crate) struct Patch {
     pub text: String,
-    pub diff: String,
     pub added: usize,
     pub removed: usize,
     pub accepted: Vec<usize>,
@@ -98,22 +88,15 @@ pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, 
     let size = original.len().saturating_sub(removed).saturating_add(added);
     if size > max { return Err("Edited file would exceed size limit.".into()); }
     let mut text = String::with_capacity(size);
-    let mut diff = String::new();
     let mut cursor = 0;
-    let mut line = 1;
     for (start, end, new, _) in resolved {
         let unchanged = &original[cursor..start];
-        line += unchanged.bytes().filter(|b| *b == b'\n').count();
         text.push_str(unchanged);
         text.push_str(&new);
-        diff.push_str(&format!("@@ Original line {line} @@\n"));
-        let old = &original[start..end];
-        add_diff(&mut diff, old, &new);
-        line += old.bytes().filter(|b| *b == b'\n').count();
         cursor = end;
     }
     text.push_str(&original[cursor..]);
-    Ok(Patch { text, diff, added, removed, accepted, rejected })
+    Ok(Patch { text, added, removed, accepted, rejected })
 }
 
 #[cfg(test)]

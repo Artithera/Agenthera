@@ -601,10 +601,10 @@ enum StringState {
 }
 
 #[derive(Default)]
-struct JsonString(StringState);
+pub(crate) struct JsonString(StringState);
 
 impl JsonString {
-    fn push(&mut self, c: char, out: &mut String) -> Result<(), String> {
+    pub(crate) fn push(&mut self, c: char, out: &mut String) -> Result<(), String> {
         use StringState::*;
         let invalid = || "Invalid escape in incremental edit.".to_owned();
         self.0 = match self.0 {
@@ -648,7 +648,7 @@ impl JsonString {
         Ok(())
     }
 
-    fn complete(&self) -> bool { matches!(self.0, StringState::Text) }
+    pub(crate) fn complete(&self) -> bool { matches!(self.0, StringState::Text) }
 }
 
 struct Preview {

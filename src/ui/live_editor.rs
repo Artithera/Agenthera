@@ -322,6 +322,12 @@ impl Editors {
 
     pub fn close_window(&mut self) { self.open = false; }
 
+    pub fn close_draft(&mut self, id: u64) {
+        if self.views.get(&id).is_some_and(|view| view.status == Status::Generating) {
+            self.end(id, Status::Cancelled, "Draft ended before the edit was validated.".into());
+        }
+    }
+
     pub fn change(&mut self, id: u64, change: Change) {
         if let Some(view) = self.views.get_mut(&id) {
             view.change(change);

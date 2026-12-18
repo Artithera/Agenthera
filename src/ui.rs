@@ -1091,6 +1091,10 @@ impl Agenthera {
                     self.live_editors.begin(begin);
                 }
                 Event::LiveProgress { id, progress } => self.live_editors.progress(id, progress),
+                Event::LiveDraftClosed { id } => {
+                    self.ide.editor.finish_live(id);
+                    self.live_editors.close_draft(id);
+                }
                 Event::LiveChange { id, change } => self.live_editors.change(id, change),
                 Event::LiveReady { id, diff } => self.live_editors.ready(id, diff),
                 Event::LiveEnded { id, status, detail } => {

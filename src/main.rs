@@ -21,6 +21,7 @@ mod context;
 mod agent_memory;
 mod editing;
 mod live_edit;
+mod live_draft;
 mod live_commit;
 mod source;
 mod screenshot;

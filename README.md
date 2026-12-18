@@ -29,7 +29,7 @@ Run GGUF models through the managed llama.cpp runtime or connect an OpenAI compa
 - **Semantic Engine:** Attach persistent rules to files or folders, evaluate changes, and stage proposed edits for approval.
 - **Control and observability:** Review tool activity, configure approvals, inspect runtime logs, and track inference timing and token usage.
 
-Live edit commits require a volume that supports [Transactional NTFS](https://learn.microsoft.com/en-us/windows/win32/fileio/transactional-ntfs-portal). Agenthera refuses to commit a live edit when a filesystem transaction cannot be established. On Linux the agent uses the existing `apply_anchored` tool. Existing file tools retain their previous behavior.
+Live edit commits require a volume that supports [Transactional NTFS](https://learn.microsoft.com/en-us/windows/win32/fileio/transactional-ntfs-portal). Agenthera refuses to commit a live edit when a filesystem transaction cannot be established. On Linux the agent uses `apply_anchored`. Both `apply_anchored` and `write_file` show their changes in the center editor, including streamed content when the target information arrives first. Their existing approval settings still determine whether a prompt is required.
 
 ## Time and calculations
 

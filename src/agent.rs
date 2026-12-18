@@ -17,6 +17,8 @@ use std::{
 pub(crate) mod team;
 #[cfg(test)]
 mod utility_tests;
+#[cfg(test)]
+mod file_preview_tests;
 #[cfg(all(test, windows))]
 mod live_edit_tests;
 
@@ -125,6 +127,7 @@ pub enum Event {
     ToolOutput { id: u64, text: String, at: Instant },
     ToolFinished { id: u64, detail: String, success: bool },
     LiveBegin(live_edit::Begin),
+    LiveDraftClosed { id: u64 },
     LiveProgress { id: u64, progress: live_edit::Progress },
     LiveChange { id: u64, change: live_edit::Change },
     LiveReady { id: u64, diff: Arc<live_edit::Diff> },
@@ -210,7 +213,7 @@ fn tools() -> Vec<Value> {
             json!({"path":path,"language":language,"binary":{"type":"boolean","description":"Inspect binary header and hex instead of text."},"offset":{"type":"integer","minimum":0,"description":"Binary byte offset, default 0."},"anchors":{"type":"boolean","description":"Include per-line hashes only if needed; default false."},"refresh":{"type":"boolean","description":"Return actual source instead of context references; useful for failed patches."},"whole_file":{"type":"boolean","description":"Read entire file; omit line bounds."},"start_line":{"type":"integer","minimum":1,"description":"First line (1 by default); when supplied alone, reads up to 48 lines."},"end_line":{"type":"integer","minimum":1,"description":"Optional final line, inclusive. Use a small range around the target."}}), &["path"]),
         tool("search_files", "Locate symbols, text or references across files. Literal, not regex. Read matches before editing; skips sensitive/generated paths.",
             json!({"path":path,"query":{"type":"string","description":"Nonempty single-line literal."},"extension":{"type":"string","description":"Optional extension, e.g. rs."},"case_sensitive":{"type":"boolean","default":true},"max_results":{"type":"integer","minimum":1,"maximum":100}}), &["path","query"]),
-        tool("apply_anchored", "Replace one contiguous block of complete lines. Copy exact old_text without labels, including indentation. Insert via a shared adjacent line; delete with empty text. Use latest revision; start only disambiguates duplicates. Reuse unchanged source and reported line shifts.",
+        tool("apply_anchored", "Replace one contiguous block of complete lines. Emit path, revision and old_text before text for the live preview. Copy exact old_text without labels, including indentation. Insert via a shared adjacent line; delete with empty text. Use latest revision; start only disambiguates duplicates. Reuse unchanged source and reported line shifts.",
             json!({"path":path,"language":language,"revision":{"type":"string","description":"Latest exact revision from read_file or patch result."},"start":{"type":"integer","minimum":1,"description":"Optional starting line for duplicate old_text; must match exactly."},"old_text":{"type":"string","description":"Exact existing complete source line(s), without line labels; empty only for an empty file."},"text":{"type":"string","description":"Complete replacement for old_text; empty deletes it."},"expand_utilities":{"type":"boolean","description":"Expand inline utility calls in text before editing. Default false."}}), &["path","language","revision","old_text","text"]),
         tool("live_edit", "Stream substantial edits to an existing file into a buffer for user approval. Describe the change. Optionally select original lines for large files.",
             json!({"path":path,"instruction":{"type":"string","description":"Specific changes required in this file."},
@@ -663,6 +666,8 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         };
         let is_sse = response.header("Content-Type").map(|s| s.contains("text/event-stream")).unwrap_or(true);
         let mut tool_ids = [0u64; 16];
+        let preview_ids: [std::cell::Cell<u64>; 16] = std::array::from_fn(|_| std::cell::Cell::new(0));
+        let mut file_previews = FilePreviews::new(tx);
         let mut preflights: [crate::source::Preflight; 16] = std::array::from_fn(|_| Default::default());
         let decoded = stream::read_agent_with_probabilities(response.into_reader(), is_sse, cancel, !batching, |reasoning, text| {
             if !text.is_empty() && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
@@ -670,6 +675,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
         }, |index, name, arguments| {
             if (!name.is_empty() || !arguments.is_empty()) && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
             if tool_ids[index] == 0 { tool_ids[index] = NEXT_TOOL.fetch_add(1, Ordering::Relaxed); }
+            preview_ids[index].set(tool_ids[index]);
             let _ = tx.send(Event::ToolDraft { id: tool_ids[index], name: name.to_owned(), arguments: arguments.to_owned(), at: Instant::now() });
         }, |index, name, raw| {
             // Geometry is validated for every stream. Only sequential chat
@@ -682,6 +688,9 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
                     if review::sensitive_read(Path::new(path)) || review::sensitive_read(rel) { return Ok(None); }
                     crate::editing::read_source(&target, WRITE_LIMIT).map(Some)
                 })?;
+            }
+            if config.semantic.is_none() && matches!(name, "apply_anchored" | "write_file") {
+                file_previews.scan(index, preview_ids[index].get(), name, raw, &root);
             }
             Ok(())
         }, |tokens| {
@@ -1119,12 +1128,12 @@ impl TurnWork {
                 if start < i { results.extend(execute_batch(root, &jobs[start..i], config, objective, tx, cancel)?); }
                 results.push(Self::result(job, output, success, tx));
                 start = i + 1;
-            } else if job.name == "live_edit" {
-                // Record the decision before dispatching any later edits,
-                // including fallback patches in the same model response.
+            } else if crate::editing::is_mutation(&job.name) {
+                // Record the decision before dispatching a later edit of the
+                // same file, including fallback tools in this response.
                 if start < i { results.extend(execute_batch(root, &jobs[start..i], config, objective, tx, cancel)?); }
                 let result = execute_batch(root, &jobs[i..=i], config, objective, tx, cancel)?
-                    .pop().ok_or("Missing live edit result.")?;
+                    .pop().ok_or("Missing file edit result.")?;
                 if result.message["content"] == "Error: User denied approval." {
                     if let Some(access) = file_access(root, job) { self.rejected_live_paths.insert(access.path); }
                 }
@@ -1836,25 +1845,6 @@ fn wait_approval(tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, screenshot_r
     }
 }
 
-fn reviewed_approval(
-    decision: Decision, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool,
-    title: String, detail: String,
-) -> Result<(), String> {
-    check_cancel(cancel)?;
-    match decision {
-        Decision::Allow(reason) => {
-            status(tx, format!("Auto Review approved {title}: {reason}"));
-            Ok(())
-        }
-        Decision::Ask(reason) => {
-            status(tx, format!("Review requires approval for {title}: {reason}"));
-            let result = approve(tx, cancel, title.clone(), format!("Review: {reason}\n\n{detail}"));
-            status(tx, format!("User {} {title}", if result.is_ok() { "approved" } else { "did not approve" }));
-            result
-        }
-    }
-}
-
 // Every executable command must pass through this gate, irrespective of team
 // mode or file auto-approval. Review cannot grant additional OS permissions.
 fn review_command(config:&Config,root:&Path,cwd:&Path,program:&str,args:&[String],objective:&str,
@@ -1914,6 +1904,178 @@ struct LiveEditControl<'a> {
     cancel: &'a AtomicBool,
     id: u64,
     approval_gate: &'a Mutex<()>,
+}
+
+struct DraftGuard<'a> {
+    tx: &'a mpsc::SyncSender<Event>,
+    id: u64,
+}
+
+impl Drop for DraftGuard<'_> {
+    fn drop(&mut self) { let _ = self.tx.send(Event::LiveDraftClosed { id: self.id }); }
+}
+
+struct FilePreview {
+    id: u64,
+    position: usize,
+    revision: u64,
+    size: usize,
+    sent: usize,
+    pending: String,
+    last: Instant,
+}
+
+impl FilePreview {
+    fn flush(&mut self, tx: &mpsc::SyncSender<Event>) {
+        if self.pending.is_empty() { return; }
+        let text = std::mem::take(&mut self.pending);
+        let length = text.len();
+        self.revision += 1;
+        let _ = tx.send(Event::LiveChange { id: self.id, change: live_edit::Change {
+            range: self.position..self.position, text, revision: self.revision,
+        }});
+        self.position += length;
+        self.sent += length;
+        self.last = Instant::now();
+        let _ = tx.try_send(Event::LiveProgress { id: self.id, progress: live_edit::Progress::Generating(self.sent) });
+    }
+}
+
+// Tool arguments are previews only. The completed call is validated again and
+// the final document replaces this draft before the user can approve it.
+struct FilePreviews<'a> {
+    tx: &'a mpsc::SyncSender<Event>,
+    drafts: [crate::live_draft::Draft; 16],
+    sessions: [Option<FilePreview>; 16],
+    disabled: [bool; 16],
+}
+
+impl<'a> FilePreviews<'a> {
+    fn new(tx: &'a mpsc::SyncSender<Event>) -> Self {
+        Self { tx, drafts: std::array::from_fn(|_| Default::default()),
+            sessions: std::array::from_fn(|_| None), disabled: [false; 16] }
+    }
+
+    fn open(&self, id: u64, name: &str, fields: Value, root: &Path) -> Option<FilePreview> {
+        if id == 0 { return None; }
+        let path = fields["path"].as_str()?;
+        let target = writable(root, path).ok()?;
+        let relative = target.strip_prefix(root).ok()?;
+        if review::sensitive_read(Path::new(path)) || review::sensitive_read(relative) { return None; }
+        let (original, range) = if name == "apply_anchored" {
+            let original = crate::editing::read_source(&target, WRITE_LIMIT).ok()?;
+            let range = crate::source::preview_range(&original, &fields).ok()?;
+            (original, range)
+        } else {
+            match fs::symlink_metadata(&target) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), 0..0),
+                _ => return None,
+            }
+        };
+        let size = original.len() - range.len();
+        let position = range.start;
+        let begin = live_edit::Begin { id, path: target, original_revision: crate::source::revision(&original),
+            original: Arc::from(original), strategy: live_edit::Strategy::Incremental };
+        self.tx.send(Event::LiveBegin(begin)).ok()?;
+        let mut session = FilePreview { id, position, revision: 0, size, sent: 0,
+            pending: String::new(), last: Instant::now() };
+        if !range.is_empty() {
+            session.revision = 1;
+            self.tx.send(Event::LiveChange { id, change: live_edit::Change {
+                range, text: String::new(), revision: 1,
+            }}).ok()?;
+        }
+        Some(session)
+    }
+
+    fn scan(&mut self, index: usize, id: u64, name: &str, raw: &str, root: &Path) {
+        if self.disabled[index] { return; }
+        let field = if name == "apply_anchored" { "text" } else { "content" };
+        let Ok(parts) = self.drafts[index].scan(raw, field) else { self.disabled[index] = true; return; };
+        for part in parts {
+            match part {
+                crate::live_draft::Part::Start(fields) => {
+                    self.sessions[index] = self.open(id, name, fields, root);
+                    if self.sessions[index].is_none() { self.disabled[index] = true; }
+                }
+                crate::live_draft::Part::Text(text) => {
+                    if let Some(session) = &mut self.sessions[index] {
+                        session.size = session.size.saturating_add(text.len());
+                        if session.size > WRITE_LIMIT { self.disabled[index] = true; return; }
+                        session.pending.push_str(&text);
+                        if session.sent == 0 || session.pending.len() >= 2048 || session.last.elapsed() >= Duration::from_millis(80) {
+                            session.flush(self.tx);
+                        }
+                    }
+                }
+                crate::live_draft::Part::End => {
+                    if let Some(session) = &mut self.sessions[index] { session.flush(self.tx); }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FilePreviews<'_> {
+    fn drop(&mut self) {
+        for session in self.sessions.iter().flatten() {
+            let _ = self.tx.send(Event::LiveDraftClosed { id: session.id });
+        }
+    }
+}
+
+// All interactive file mutations share the live review and lifecycle. The
+// caller retains its own validation and commit procedure after approval.
+fn review_file_edit<T>(
+    target: &Path, original: &str, proposed: &str, decision: Decision,
+    control: LiveEditControl<'_>, commit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let LiveEditControl { tx, cancel, id, approval_gate } = control;
+    check_cancel(cancel)?;
+    let begin = live_edit::Begin { id, path: target.to_owned(), original: Arc::from(original),
+        original_revision: crate::source::revision(original), strategy: live_edit::Strategy::Incremental };
+    tx.send(Event::LiveBegin(begin)).map_err(|_| "UI closed.")?;
+    let result = (|| {
+        tx.send(Event::LiveChange { id, change: live_edit::Change {
+            range: 0..original.len(), text: proposed.to_owned(), revision: 1,
+        }}).map_err(|_| "UI closed.")?;
+        let diff = Arc::new(live_edit::Diff::between(original, proposed));
+        tx.send(Event::LiveReady { id, diff: diff.clone() }).map_err(|_| "UI closed.")?;
+        match decision {
+            Decision::Allow(reason) => status(tx, format!("Auto Review approved {}: {reason}", target.display())),
+            Decision::Ask(reason) => {
+                let _guard = approval_gate.lock().map_err(|_| "Approval gate poisoned.")?;
+                wait_approval(tx, cancel, None, format!("Review edit of {}", target.display()),
+                    format!("{reason}. {} added and {} removed lines.", diff.added, diff.removed), None, Some(id))?;
+            }
+        }
+        check_cancel(cancel)?;
+        commit()
+    })();
+    let (status, detail) = match &result {
+        Ok(_) => (live_edit::Status::Committed, "Approved changes committed.".to_owned()),
+        Err(error) if cancel.load(Ordering::Relaxed) => (live_edit::Status::Cancelled, error.clone()),
+        Err(error) if error == "User denied approval." => (live_edit::Status::Rejected, error.clone()),
+        Err(error) => (live_edit::Status::Failed, error.clone()),
+    };
+    let _ = tx.send(Event::LiveEnded { id, status, detail });
+    result
+}
+
+#[cfg(test)]
+fn with_approved_file_edits<T: Send>(
+    run: impl FnOnce(&mpsc::SyncSender<Event>) -> T + Send,
+) -> (T, Vec<Event>) {
+    let (tx, rx) = mpsc::sync_channel(128);
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || run(&tx));
+        let mut events = Vec::new();
+        for event in rx {
+            if let Event::Approval { reply, .. } = &event { let _ = reply.send(true); }
+            events.push(event);
+        }
+        (worker.join().unwrap(), events)
+    })
 }
 
 fn live_edit_file(
@@ -2435,19 +2597,15 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     other => other,
                 }
             };
-            {
-                let _guard = if matches!(&decision, Decision::Ask(_)) {
-                    Some(approval_gate.lock().map_err(|_| "Approval gate poisoned.")?)
-                } else { None };
-                reviewed_approval(decision, tx, cancel, format!("Edit {path}"),
-                    format!("Target: {}\n{} exact replacement(s); unrelated content is preserved.{}\n\n{}", display_path(&target), patch.accepted.len(), report, patch.diff))?;
-            }
-            check_cancel(cancel)?;
-            if writable(root, path)? != target || crate::editing::read_source(&target, WRITE_LIMIT)? != original {
-                return Err("File changed after edit was prepared. Read the current file and retry with a fresh revision and anchors.".into());
-            }
-            check_cancel(cancel)?;
-            write_atomic(&target, patch.text.as_bytes())?;
+            review_file_edit(&target, &original, &patch.text, decision,
+                LiveEditControl { tx, cancel, id: activity_id, approval_gate }, || {
+                    check_cancel(cancel)?;
+                    if writable(root, path)? != target || crate::editing::read_source(&target, WRITE_LIMIT)? != original {
+                        return Err("File changed after edit was prepared. Read the current file and retry with a fresh revision and anchors.".into());
+                    }
+                    check_cancel(cancel)?;
+                    write_atomic(&target, patch.text.as_bytes())
+                })?;
             let action = if report.is_empty() { "Edited" } else { "Partially edited" };
             let fresh = if !review::sensitive_read(Path::new(path)) && !review::sensitive_read(canonical) {
                 crate::source::updated(&original, &patch.text, &args, config.context_capacity)
@@ -2465,6 +2623,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
             }
             let has_content = args.get("content").is_some_and(|v| !v.is_null());
             let has_instruction = args.get("instruction").is_some_and(|v| !v.is_null());
+            let mut _generated_preview = None;
             let generated = match (has_content, has_instruction) {
                 (true, false) => None,
                 (false, true) => {
@@ -2474,8 +2633,15 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     }
                     let plan = live_edit::Plan::new("", "full", config.context_capacity, instruction, None, None)?;
                     let mut buffer = live_edit::Buffer::new(activity_id, target.clone(), String::new(), &plan, WRITE_LIMIT);
-                    generate_live(&mut buffer, &plan, instruction, objective, config, tx, cancel, false)?;
-                    buffer.finish()?;
+                    tx.send(Event::LiveBegin(buffer.begin.clone())).map_err(|_| "UI closed.")?;
+                    _generated_preview = Some(DraftGuard { tx, id: activity_id });
+                    let generated = generate_live(&mut buffer, &plan, instruction, objective, config, tx, cancel, true)
+                        .and_then(|_| buffer.finish().map(|_| ()));
+                    if let Err(error) = generated {
+                        let status = if cancel.load(Ordering::Relaxed) { live_edit::Status::Cancelled } else { live_edit::Status::Failed };
+                        let _ = tx.send(Event::LiveEnded { id: activity_id, status, detail: error.clone() });
+                        return Err(error);
+                    }
                     Some(json!({"content":buffer.working,"expand_utilities":args["expand_utilities"]}))
                 }
                 _ => return Err("Provide exactly one of content or instruction.".into()),
@@ -2498,28 +2664,22 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     decision => decision,
                 }
             };
-            {
-                // Serialize manual prompts without blocking independent workers.
-                let _guard = if matches!(&decision, Decision::Ask(_)) {
-                    Some(approval_gate.lock().map_err(|_| "Approval gate poisoned.")?)
-                } else { None };
-                reviewed_approval(decision, tx, cancel, format!("Write {path}"),
-                    format!("Target: {}\nMissing parent directories will be created inside the workspace.\n\nProposed complete file contents:\n\n{content}", target.display()))?;
-            }
-            check_cancel(cancel)?;
-            let checked_target = writable(root, path)?;
-            if checked_target != target { return Err("File target changed after review.".into()); }
-            ensure_write_parents(root, &target, cancel, |dir| {
-                let _ = tx.send(Event::WorkspaceChanged(Some(dir)));
-            })?;
-            check_cancel(cancel)?;
-            if writable(root, path)? != target { return Err("File target changed during directory creation.".into()); }
-            match fs::symlink_metadata(&target) {
-                Ok(_) => return Err("File appeared during creation; use apply_anchored instead.".into()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-                Err(e) => return Err(e.to_string()),
-            }
-            write_atomic_inner(&target, content.as_bytes(), WriteMode::Create)?;
+            review_file_edit(&target, "", content, decision,
+                LiveEditControl { tx, cancel, id: activity_id, approval_gate }, || {
+                    check_cancel(cancel)?;
+                    if writable(root, path)? != target { return Err("File target changed after review.".into()); }
+                    ensure_write_parents(root, &target, cancel, |dir| {
+                        let _ = tx.send(Event::WorkspaceChanged(Some(dir)));
+                    })?;
+                    check_cancel(cancel)?;
+                    if writable(root, path)? != target { return Err("File target changed during directory creation.".into()); }
+                    match fs::symlink_metadata(&target) {
+                        Ok(_) => return Err("File appeared during creation; use apply_anchored instead.".into()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                        Err(e) => return Err(e.to_string()),
+                    }
+                    write_atomic_inner(&target, content.as_bytes(), WriteMode::Create)
+                })?;
             let _ = tx.send(Event::WorkspaceChanged(Some(target)));
             Ok(format!("Wrote {} bytes to {path}{utility_note}", content.len()))
         }
@@ -3709,9 +3869,11 @@ mod tests {
             let mut inference_completed = false;
             for event in rx {
                 match event {
-                    Event::Approval { title, screenshot_root, reply, .. } => {
-                        assert_eq!(title, "Preview index.html");
-                        assert!(screenshot_root.is_some_and(|root| root.join("index.html").is_file()));
+                    Event::Approval { title, screenshot_root, live_edit, reply, .. } => {
+                        if live_edit.is_none() {
+                            assert_eq!(title, "Preview index.html");
+                            assert!(screenshot_root.is_some_and(|root| root.join("index.html").is_file()));
+                        }
                         reply.send(true).unwrap();
                     }
                     Event::Screenshot { artifact, .. } => { assert!(artifact.color_image().is_ok()); image_received = true; }
@@ -3857,14 +4019,18 @@ mod tests {
         assert!(!root.join("css").exists());
         config.review.enabled = true;
         config.review.workspace_edits = true;
-        assert!(execute(&root, "write_file", &args, &config, "", &tx, &cancel, 2, &gate).is_ok());
+        let (result, events) = with_approved_file_edits(|tx| execute(&root, "write_file", &args, &config, "", tx, &cancel, 2, &gate));
+        assert!(result.is_ok());
+        assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: 2, .. })));
         assert_eq!(fs::read_to_string(&target).unwrap(), "body { color: white; }");
         // Existing directories and concurrent creation of a shared parent are safe.
         let jobs: Vec<_> = ["assets/styles/a.css", "assets/styles/b.css"].iter().enumerate().map(|(i, path)| ToolJob {
             id: i.to_string(), name: "write_file".into(), args: Ok(json!({"path":path,"content":"ok"})), activity_id: i as u64 + 3,
         }).collect();
         assert_eq!(wave_end(&root, &jobs, 0, 4), 2);
-        let results = execute_batch(&root, &jobs, &config, "", &tx, &cancel).unwrap();
+        let (results, events) = with_approved_file_edits(|tx| execute_batch(&root, &jobs, &config, "", tx, &cancel));
+        let results = results.unwrap();
+        assert_eq!(events.iter().filter(|event| matches!(event, Event::LiveReady { .. })).count(), 2);
         assert!(results.iter().all(|v| v.message["content"].as_str().unwrap().starts_with("Wrote ")));
         assert_eq!(fs::read_to_string(root.join("assets/styles/a.css")).unwrap(), "ok");
         assert_eq!(fs::read_to_string(root.join("assets/styles/b.css")).unwrap(), "ok");
@@ -4240,7 +4406,10 @@ mod tests {
         assert!(read.ends_with("[End of file]"));
         let rev = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
         let args = json!({"path":"a.rs","revision":rev,"start":2,"old_text":"same","text":"changed"});
-        let result = execute(&root, "apply_anchored", &args, &config, "", &tx, &cancel, 2, &gate).unwrap();
+        let (result, events) = with_approved_file_edits(|tx| execute(&root, "apply_anchored", &args, &config, "", tx, &cancel, 2, &gate));
+        let result = result.unwrap();
+        assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: 2, .. })));
+        assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
         assert!(result.contains("Updated source anchors"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "same\nchanged\nkeep\n");
         assert!(execute(&root, "apply_anchored", &args, &config, "", &tx, &cancel, 3, &gate).is_err());
@@ -4354,11 +4523,17 @@ mod tests {
         let config = Config::default();
         assert!(config.auto_approve_workspace);
         let cancel = AtomicBool::new(false); let gate = Mutex::new(());
-        assert!(execute(&root, "write_file", &json!({"path":"package.json","content":"{}"}), &config, "", &tx, &cancel, 1, &gate).is_ok());
+        let (write, writes) = with_approved_file_edits(|tx| execute(&root, "write_file", &json!({"path":"package.json","content":"{}"}), &config, "", tx, &cancel, 1, &gate));
+        assert!(write.is_ok());
+        assert!(writes.iter().any(|event| matches!(event, Event::LiveReady { id: 1, .. })));
+        assert!(!writes.iter().any(|event| matches!(event, Event::Approval { .. })));
         let read = execute(&root, "read_file", &json!({"path":"package.json"}), &config, "", &tx, &cancel, 2, &gate).unwrap();
         let revision = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
         let anchor: usize = read.lines().nth(1).unwrap().split('|').next().unwrap().parse().unwrap();
-        assert!(execute(&root, "apply_anchored", &json!({"path":"package.json","revision":revision,"ranges":[{"start":anchor}],"texts":["{\"name\":\"test\"}"]}), &config, "", &tx, &cancel, 3, &gate).is_ok());
+        let (patch, patches) = with_approved_file_edits(|tx| execute(&root, "apply_anchored", &json!({"path":"package.json","revision":revision,"ranges":[{"start":anchor}],"texts":["{\"name\":\"test\"}"]}), &config, "", tx, &cancel, 3, &gate));
+        assert!(patch.is_ok());
+        assert!(patches.iter().any(|event| matches!(event, Event::LiveReady { id: 3, .. })));
+        assert!(!patches.iter().any(|event| matches!(event, Event::Approval { .. })));
         assert!(execute(&root, "write_file", &json!({"path":"package.json","content":"{}","overwrite":true}), &config, "", &tx, &cancel, 4, &gate).is_err());
         assert_eq!(fs::read_to_string(root.join("package.json")).unwrap(), "{\"name\":\"test\"}");
         assert!(execute(&root, "write_file", &json!({"path":"../outside.json","content":"{}"}), &config, "", &tx, &cancel, 4, &gate).is_err());
