@@ -48,23 +48,8 @@ pub(crate) struct Begin {
     pub strategy: Strategy,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LineKind {
-    Same,
-    Added,
-    Removed,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct DiffLine {
-    pub kind: LineKind,
-    pub old: Option<usize>,
-    pub new: Option<usize>,
-}
-
 #[derive(Debug)]
 pub(crate) struct Diff {
-    pub lines: Vec<DiffLine>,
     pub added: usize,
     pub removed: usize,
 }
@@ -82,16 +67,9 @@ impl Diff {
             .count();
         let a = &old[prefix..old.len() - suffix];
         let b = &new[prefix..new.len() - suffix];
-        let mut lines = Vec::with_capacity(old.len().saturating_add(new.len()));
-        for i in 0..prefix {
-            lines.push(DiffLine {
-                kind: LineKind::Same,
-                old: Some(i),
-                new: Some(i),
-            });
-        }
-        // Bound the LCS table for large unrelated documents. The fallback is
-        // still an exact diff, with the changed middle represented as a block.
+
+        // Bound the LCS table for large unrelated documents. The fallback
+        // counts the changed middle as a block without allocating diff rows.
         let width = b.len() + 1;
         let cells = (a.len() + 1).checked_mul(width).filter(|n| *n <= 1_000_000);
         let mut table = cells.map(|n| vec![0u32; n]);
@@ -106,14 +84,11 @@ impl Diff {
                 }
             }
         }
+
         let (mut i, mut j) = (0, 0);
+        let (mut added, mut removed) = (0, 0);
         while i < a.len() || j < b.len() {
             if i < a.len() && j < b.len() && a[i] == b[j] {
-                lines.push(DiffLine {
-                    kind: LineKind::Same,
-                    old: Some(prefix + i),
-                    new: Some(prefix + j),
-                });
                 i += 1;
                 j += 1;
             } else if i < a.len()
@@ -122,63 +97,15 @@ impl Diff {
                         .as_ref()
                         .is_none_or(|t| t[(i + 1) * width + j] >= t[i * width + j + 1]))
             {
-                lines.push(DiffLine {
-                    kind: LineKind::Removed,
-                    old: Some(prefix + i),
-                    new: None,
-                });
+                removed += 1;
                 i += 1;
             } else {
-                lines.push(DiffLine {
-                    kind: LineKind::Added,
-                    old: None,
-                    new: Some(prefix + j),
-                });
+                added += 1;
                 j += 1;
             }
         }
-        for k in 0..suffix {
-            lines.push(DiffLine {
-                kind: LineKind::Same,
-                old: Some(old.len() - suffix + k),
-                new: Some(new.len() - suffix + k),
-            });
-        }
-        let added = lines.iter().filter(|l| l.kind == LineKind::Added).count();
-        let removed = lines.iter().filter(|l| l.kind == LineKind::Removed).count();
-        Self {
-            lines,
-            added,
-            removed,
-        }
-    }
 
-    pub fn unified(&self, original: &str, working: &str) -> String {
-        let old: Vec<_> = original.split_inclusive('\n').collect();
-        let new: Vec<_> = working.split_inclusive('\n').collect();
-        let mut out = String::from("--- original\n+++ modified\n");
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            out,
-            "@@ -{},{} +{},{} @@",
-            usize::from(!old.is_empty()),
-            old.len(),
-            usize::from(!new.is_empty()),
-            new.len()
-        );
-        for line in &self.lines {
-            let (prefix, text) = match line.kind {
-                LineKind::Same => (' ', old[line.old.unwrap()]),
-                LineKind::Removed => ('-', old[line.old.unwrap()]),
-                LineKind::Added => ('+', new[line.new.unwrap()]),
-            };
-            out.push(prefix);
-            out.push_str(text);
-            if !text.ends_with('\n') {
-                out.push_str("\n\\ No newline at end of file\n");
-            }
-        }
-        out
+        Self { added, removed }
     }
 }
 
@@ -814,9 +741,6 @@ mod tests {
         assert_eq!(b.revision, 4);
         let (_, diff) = b.finish().unwrap();
         assert_eq!((diff.added, diff.removed), (4, 3));
-        assert!(diff
-            .unified(&b.begin.original, &b.working)
-            .contains("+THREE\n"));
         assert!(b.edit(edit(1, 2, "bad\n")).is_err());
         b.approve().unwrap();
         assert!(b.approve().is_err());
@@ -1015,16 +939,19 @@ mod tests {
     }
 
     #[test]
-    fn diff_keeps_unchanged_lines_and_handles_missing_final_newline() {
+    fn diff_counts_added_and_removed_lines_without_rendering_rows() {
         let old = "a\nb\nc\nd";
         let new = "a\nB\nc\nD\n";
-        let d = Diff::between(old, new);
-        assert_eq!((d.added, d.removed), (2, 2));
-        assert_eq!(
-            d.lines.iter().filter(|l| l.kind == LineKind::Same).count(),
-            2
-        );
-        assert!(d.unified(old, new).contains("No newline at end of file"));
-        assert!(Diff::between("", "").lines.is_empty());
+        let diff = Diff::between(old, new);
+        assert_eq!((diff.added, diff.removed), (2, 2));
+
+        let insertion = Diff::between("a\n", "a\nb\n");
+        assert_eq!((insertion.added, insertion.removed), (1, 0));
+
+        let deletion = Diff::between("a\nb\n", "a\n");
+        assert_eq!((deletion.added, deletion.removed), (0, 1));
+
+        let unchanged = Diff::between("", "");
+        assert_eq!((unchanged.added, unchanged.removed), (0, 0));
     }
 }
