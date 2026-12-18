@@ -105,7 +105,7 @@ fn live_edit_can_call_a_utility_mid_draft() {
     }
 }
 
-fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
+fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, thread::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let config = Config {
@@ -124,7 +124,7 @@ fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
         } else {
             [prefix, "42\\n\"}"].concat()
         };
-        for round in 0..3 {
+        for round in 0..if include_main_review { 4 } else { 3 } {
             let started = Instant::now();
             let mut socket = loop {
                 match listener.accept() {
@@ -139,13 +139,15 @@ fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
                 }
             };
             let body = request(&mut socket);
-            let names: Vec<_> = body["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|t| t["function"]["name"].as_str().unwrap())
-                .collect();
-            assert_eq!(names, ["current_time", "calculator"]);
+            if round < 3 {
+                let names: Vec<_> = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["function"]["name"].as_str().unwrap())
+                    .collect();
+                assert_eq!(names, ["current_time", "calculator"]);
+            }
             if round == 0 {
                 respond(
                     &mut socket,
@@ -169,7 +171,7 @@ fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
                         json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
                     ],
                 );
-            } else {
+            } else if round == 2 {
                 let messages = body["messages"].as_array().unwrap();
                 assert_eq!(messages[5]["tool_call_id"], "time1");
                 let date = messages[5]["content"].as_str().unwrap();
@@ -182,6 +184,18 @@ fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
                         json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
                     ],
                 );
+            } else {
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages[0]["role"], "system");
+                assert!(messages[0]["content"].as_str().unwrap().contains("mandatory review"));
+                assert!(messages[1]["content"].as_str().unwrap().contains("Proposed source"));
+                respond(
+                    &mut socket,
+                    &[
+                        json!({"choices":[{"index":0,"delta":{"content":"{\\"decision\\":\\"approve\\"}"}}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    ],
+                );
             }
         }
     });
@@ -189,7 +203,7 @@ fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
 }
 
 fn live_edit_with_utilities(strategy: &'static str) {
-    let (config, model) = utility_model(strategy);
+    let (config, model) = utility_model(strategy, false);
     let original = "value = 0\n";
     let plan = live_edit::Plan::new(original, strategy, 8192, "Update value", None, None).unwrap();
     let mut buffer = live_edit::Buffer::new(
@@ -225,7 +239,7 @@ fn new_file_draft_can_call_utilities_before_writing() {
     let dir = std::env::temp_dir().join(format!("agenthera-draft-{}", crate::history::new_id()));
     fs::create_dir(&dir).unwrap();
     let root = dir.canonicalize().unwrap();
-    let (config, model) = utility_model("full");
+    let (config, model) = utility_model("full", true);
     let cancel = AtomicBool::new(false);
     let gate = Mutex::new(());
     let (result, events) = with_approved_file_edits(|tx| execute(
