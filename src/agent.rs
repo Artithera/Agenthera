@@ -2966,6 +2966,11 @@ Each object replaces original lines in the half-open range [start,end): start is
     check_cancel(cancel)?;
     decoder.finish()?;
     if strategy == live_edit::Strategy::Full {
+        // The provider completed normally and the stream decoder is closed.
+        // Strip only a balanced document-level wrapper, then publish the cleaned
+        // source before deterministic validation so the editor never retains fences.
+        let answer = live_edit::strip_balanced_outer_markdown_fence(&answer)
+            .unwrap_or(answer);
         if let Some(change) = buffer.reconcile_full(&answer)? {
             publish(change)?;
         }
