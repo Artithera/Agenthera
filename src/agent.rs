@@ -2455,9 +2455,9 @@ fn should_fallback_to_main_model(uses_main_model: bool, output_revision: u64, er
 
 fn coding_delegation_guidance(windows: bool) -> &'static str {
     if windows {
-        "New files: write_file with path and instruction. live_edit only edits existing files; read_file first. Honor command file deltas and active project root."
+        "New source files: write_file with path and instruction, including missing parents. Existing files: read_file then apply_anchored or live_edit. Honor command file deltas and active project root."
     } else {
-        "New files: write_file with path and instruction. Never use live_edit to create files. Existing files: read_file then apply_anchored. Honor command file deltas and active project root."
+        "New source files: write_file with path and instruction, including missing parents. Existing files: read_file then apply_anchored. Never create files with live_edit. Honor command file deltas and active project root."
     }
 }
 
@@ -5552,9 +5552,9 @@ mod tests {
         assert!(write["function"]["description"].as_str().unwrap().contains("never overwrites"));
         assert!(write["function"]["description"].as_str().unwrap().contains("apply_anchored"));
 
-        assert!(coding_delegation_guidance(true).contains("live_edit only edits existing files"));
+        assert!(coding_delegation_guidance(true).contains("Existing files: read_file then apply_anchored or live_edit"));
         assert!(coding_delegation_guidance(true).contains("write_file with path and instruction"));
-        assert!(coding_delegation_guidance(false).contains("live_edit only edits existing files"));
+        assert!(coding_delegation_guidance(false).contains("Existing files: read_file then apply_anchored"));
         assert!(coding_delegation_guidance(false).contains("write_file with path and instruction"));
         let write_description = by_name("write_file")["function"]["description"].as_str().unwrap();
         assert!(write_description.contains("missing parents"));
