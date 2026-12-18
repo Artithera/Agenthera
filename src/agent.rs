@@ -859,7 +859,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             vec![TurnWork::result(job, response.unwrap_or_else(|e| format!("Error: {e}")), success, tx)]
         } else { work.execute(&root, &jobs, config, &objective, tx, cancel, &messages)? };
         reported_tools = reported_tools.saturating_add(results.len());
-        work.observe(&root, &jobs, &results);
+        work.observe(&jobs, &results);
         work.retain_command_outputs(&jobs, &mut results, capacity);
         if let Some(store) = &mut memory {
             let records = jobs.iter().zip(&results).map(|(job, result)| crate::agent_memory::Action::from_result(&job.name, job.args.as_ref().ok(), &result.message)).collect();
@@ -1320,8 +1320,7 @@ impl TurnWork {
         }
     }
 
-    fn observe(&mut self, root: &Path, jobs: &[ToolJob], results: &[JobResult]) {
-        self.observe_filesystem_results(root, jobs, results);
+    fn observe(&mut self, jobs: &[ToolJob], results: &[JobResult]) {
         let mut progress = false;
         let mut recovery = None;
         for (job, result) in jobs.iter().zip(results) {
@@ -4088,11 +4087,11 @@ mod tests {
         let failed = work.execute(&root,std::slice::from_ref(&patch),&config,"",&tx,&cancel,&messages).unwrap();
         assert!(!failed[0].success);
         assert!(failed[0].message["content"].as_str().unwrap().contains("Source recovery:"));
-        work.observe(&root,&[patch],&failed);
+        work.observe(&[patch],&failed);
         let fresh = work.execute(&root,std::slice::from_ref(&read),&config,"",&tx,&cancel,&messages).unwrap();
         assert!(fresh[0].success);
         assert!(fresh[0].message["content"].as_str().unwrap().contains("2|      image"));
-        work.observe(&root,&[read],&fresh);
+        work.observe(&[read],&fresh);
         assert!(work.refresh_paths.is_empty());
         let explicit = ToolJob { id:"explicit".into(),name:"read_file".into(),args:Ok(json!({"path":"index.html","start_line":2,"end_line":2,"refresh":true})),activity_id:3 };
         assert!(TurnWork::reuse_read(&root,&explicit,&config,&messages).is_none());
