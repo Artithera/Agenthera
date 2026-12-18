@@ -2398,7 +2398,7 @@ fn reply_bubble(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Messag
                         ui.visuals_mut().override_text_color = None;
                         ui.visuals_mut().widgets.noninteractive.fg_stroke.color = TEXT;
                     }
-                    if advisor.is_some() || !message.animation.render(ui, cache, &markdown) {
+                    if advisor.is_some() || !message.animation.render(ui, &markdown) {
                         render_message(ui, cache, &markdown);
                     }
                 }
