@@ -18,7 +18,7 @@ fn run_case(outcome: Outcome) {
     let dir = std::env::temp_dir().join(format!("agenthera-live-{}", crate::history::new_id()));
     fs::create_dir(&dir).unwrap();
     let root = dir.canonicalize().unwrap();
-    let file = root.join("example.rs");
+    let file = root.join("example.txt");
     let original = "old\nkeep\n";
     fs::write(&file, original).unwrap();
 
@@ -105,7 +105,7 @@ fn run_case(outcome: Outcome) {
         };
         live_edit_file(
             &root,
-            &json!({"path":"example.rs","instruction":"Replace old","strategy":strategy}),
+            &json!({"path":"example.txt","instruction":"Replace old","strategy":strategy}),
             &config,
             "Replace old",
             LiveEditControl {
@@ -211,7 +211,7 @@ fn live_edit_streams_partial_source_and_progress_before_completion() {
     let dir = std::env::temp_dir().join(format!("agenthera-live-stream-{}", crate::history::new_id()));
     fs::create_dir(&dir).unwrap();
     let root = dir.canonicalize().unwrap();
-    let file = root.join("example.rs");
+    let file = root.join("example.txt");
     fs::write(&file, "old\nkeep\n").unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let config = Config {
@@ -249,7 +249,7 @@ fn live_edit_streams_partial_source_and_progress_before_completion() {
     });
     let (tx, rx) = mpsc::sync_channel(128);
     let worker = thread::spawn(move || live_edit_file(
-        &root, &json!({"path":"example.rs","instruction":"Replace old","strategy":"incremental"}),
+        &root, &json!({"path":"example.txt","instruction":"Replace old","strategy":"incremental"}),
         &config, "Replace old", LiveEditControl {
             tx: &tx, cancel: &AtomicBool::new(false), id: 44, approval_gate: &Mutex::new(()),
         },
