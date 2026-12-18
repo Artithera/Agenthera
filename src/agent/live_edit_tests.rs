@@ -19,24 +19,10 @@ fn request(socket: &mut TcpStream) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
-fn approve_main_model_review(listener: &TcpListener) {
-    let (mut socket, _) = listener.accept().unwrap();
-    let body = request(&mut socket);
-    assert!(body["messages"][0]["content"].as_str().unwrap().contains("mandatory review"));
-    assert!(body["messages"][1]["content"].as_str().unwrap().contains("Proposed source"));
-    socket.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-    ).unwrap();
-    let decision = json!({"choices":[{"index":0,"delta":{"content":r#"{"decision":"approve"}"#}}]});
-    let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
-    socket.write_all(format!("data: {decision}\n\ndata: {finish}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Outcome {
-    Approve,
-    FullApprove,
-    Reject,
+    Incremental,
+    Full,
     External,
     Cancel,
     Interrupted,
@@ -61,36 +47,16 @@ fn run_case(outcome: Outcome) {
     };
     let model = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&mut socket);
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                length = n.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).unwrap();
-        let request: Value = serde_json::from_slice(&body).unwrap();
-        let full = matches!(
-            outcome,
-            Outcome::FullApprove | Outcome::Filtered | Outcome::Length
-        );
-        let source = request["messages"][1]["content"].as_str().unwrap();
+        let request_body = request(&mut socket);
+        let full = matches!(outcome, Outcome::Full | Outcome::Filtered | Outcome::Length);
+        let source = request_body["messages"][1]["content"].as_str().unwrap();
         assert!(source.contains(if full { "old\nkeep\n" } else { "1|old" }));
-        let names: Vec<_> = request["tools"].as_array().unwrap().iter()
+        let names: Vec<_> = request_body["tools"].as_array().unwrap().iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["current_time", "calculator"]);
-        drop(reader);
-        socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-            )
-            .unwrap();
+        socket.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        ).unwrap();
         let chunks = if matches!(outcome, Outcome::Interrupted) {
             vec![r#"{"start":1,"end":2,"text":"unfinished"#]
         } else if full {
@@ -98,16 +64,16 @@ fn run_case(outcome: Outcome) {
         } else {
             vec![r#"{"start":1,"end":2,"text":"雪 "#, r#"\ud83d\ude80\n"}"#]
         };
-        for chunk in chunks {
+        for (index, chunk) in chunks.into_iter().enumerate() {
             let event = format!(
                 "data: {}\n\n",
                 json!({"choices":[{"index":0,"delta":{"content":chunk}}]})
             );
-            // Exercise UTF 8 and SSE framing across transport boundaries.
             for byte in event.as_bytes() {
-                if socket.write_all(&[*byte]).is_err() {
-                    return;
-                }
+                if socket.write_all(&[*byte]).is_err() { return; }
+            }
+            if index == 0 && matches!(outcome, Outcome::External | Outcome::Cancel) {
+                thread::sleep(Duration::from_millis(80));
             }
         }
         let finish = match outcome {
@@ -120,26 +86,22 @@ fn run_case(outcome: Outcome) {
             json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]})
         );
         let _ = socket.write_all(event.as_bytes());
-        if matches!(outcome, Outcome::Approve | Outcome::FullApprove | Outcome::Reject | Outcome::External) {
-            approve_main_model_review(&listener);
-        }
     });
     let (tx, rx) = mpsc::sync_channel(128);
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
+    let worker_root = root.clone();
+    let worker_config = config.clone();
     let worker = thread::spawn(move || {
-        let strategy = if matches!(
-            outcome,
-            Outcome::FullApprove | Outcome::Filtered | Outcome::Length
-        ) {
+        let strategy = if matches!(outcome, Outcome::Full | Outcome::Filtered | Outcome::Length) {
             "full"
         } else {
             "incremental"
         };
         live_edit_file(
-            &root,
+            &worker_root,
             &json!({"path":"example.txt","instruction":"Replace old","strategy":strategy}),
-            &config,
+            &worker_config,
             "Replace old",
             LiveEditControl {
                 tx: &tx,
@@ -150,7 +112,7 @@ fn run_case(outcome: Outcome) {
         )
     });
     let mut ready = false;
-    let mut approved_prompt = false;
+    let mut approval_prompt = false;
     let mut changes = 0;
     let mut specialist_changes = 0;
     let mut ended = None;
@@ -159,39 +121,30 @@ fn run_case(outcome: Outcome) {
             Event::LiveBegin(begin) => {
                 assert_eq!(begin.id, 42);
                 assert_eq!(&*begin.original, original);
-                assert_eq!(fs::read_to_string(&file).unwrap(), original);
             }
             Event::LiveChange { change, .. } => {
                 assert_eq!(change.revision, changes + 1);
                 changes += 1;
-                assert_eq!(fs::read_to_string(&file).unwrap(), original);
-                if matches!(outcome, Outcome::Cancel) {
-                    cancel.store(true, Ordering::Relaxed);
-                }
             }
             Event::SubagentLiveChange { change, .. } => {
                 specialist_changes += 1;
                 assert_eq!(change.revision, changes + 1);
                 changes += 1;
-                assert_eq!(fs::read_to_string(&file).unwrap(), original);
                 if matches!(outcome, Outcome::Cancel) {
                     cancel.store(true, Ordering::Relaxed);
+                }
+                if matches!(outcome, Outcome::External) && specialist_changes == 1 {
+                    fs::write(&file, "external\n").unwrap();
                 }
             }
             Event::LiveReady { diff, .. } => {
                 ready = true;
                 assert_eq!((diff.added, diff.removed), (1, 1));
-                assert_eq!(fs::read_to_string(&file).unwrap(), original);
-                if matches!(outcome, Outcome::External) {
-                    fs::write(&file, "external\n").unwrap();
-                }
+                assert_eq!(fs::read_to_string(&file).unwrap(), "雪 🚀\nkeep\n");
             }
-            Event::Approval {
-                live_edit, reply, ..
-            } => {
-                approved_prompt = true;
-                assert_eq!(live_edit, Some(42));
-                let _ = reply.send(!matches!(outcome, Outcome::Reject | Outcome::Cancel));
+            Event::Approval { reply, .. } => {
+                approval_prompt = true;
+                let _ = reply.send(true);
             }
             Event::LiveEnded { status, .. } => {
                 ended = Some(status);
@@ -202,23 +155,17 @@ fn run_case(outcome: Outcome) {
     }
     let result = worker.join().unwrap();
     model.join().unwrap();
-    // Even when the provider stops mid-response, complete incremental edit
-    // fragments may already have been applied and acknowledged by the center editor.
     assert!(specialist_changes >= 1);
+    assert!(!approval_prompt, "Generated live edits must not request user approval.");
     let disk = fs::read_to_string(&file).unwrap();
     match outcome {
-        Outcome::Approve | Outcome::FullApprove => {
-            assert!(ready && approved_prompt && result.is_ok() && changes >= 1);
+        Outcome::Incremental | Outcome::Full => {
+            assert!(ready && result.is_ok() && changes >= 1);
             assert_eq!(ended, Some(live_edit::Status::Committed));
             assert_eq!(disk, "雪 🚀\nkeep\n");
         }
-        Outcome::Reject => {
-            assert!(ready && approved_prompt && result.is_err());
-            assert_eq!(ended, Some(live_edit::Status::Rejected));
-            assert_eq!(disk, original);
-        }
         Outcome::External => {
-            assert!(ready && approved_prompt && result.is_err());
+            assert!(!ready && result.is_err());
             assert_eq!(ended, Some(live_edit::Status::Failed));
             assert_eq!(disk, "external\n");
         }
@@ -229,7 +176,7 @@ fn run_case(outcome: Outcome) {
             assert_eq!(disk, original);
         }
         Outcome::Interrupted | Outcome::Filtered | Outcome::Length => {
-            assert!(!ready && !approved_prompt && result.is_err());
+            assert!(!ready && result.is_err());
             assert_eq!(ended, Some(live_edit::Status::Failed));
             assert_eq!(disk, original);
         }
@@ -238,11 +185,10 @@ fn run_case(outcome: Outcome) {
 }
 
 #[test]
-fn live_edit_lifecycle_commits_only_after_approval_and_revision_check() {
+fn live_edit_saves_valid_source_automatically_and_preserves_safety_guards() {
     for outcome in [
-        Outcome::Approve,
-        Outcome::FullApprove,
-        Outcome::Reject,
+        Outcome::Incremental,
+        Outcome::Full,
         Outcome::External,
         Outcome::Cancel,
         Outcome::Interrupted,
@@ -254,7 +200,7 @@ fn live_edit_lifecycle_commits_only_after_approval_and_revision_check() {
 }
 
 #[test]
-fn live_edit_streams_reasoning_and_partial_specialist_source_before_completion() {
+fn live_edit_streams_partial_specialist_source_before_automatic_save() {
     let dir = std::env::temp_dir().join(format!("agenthera-live-stream-{}", crate::history::new_id()));
     fs::create_dir(&dir).unwrap();
     let root = dir.canonicalize().unwrap();
@@ -270,18 +216,7 @@ fn live_edit_streams_reasoning_and_partial_specialist_source_before_completion()
     let (resume, wait) = mpsc::channel();
     let model = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&mut socket);
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            if line == "\r\n" { break; }
-            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                length = n.trim().parse().unwrap();
-            }
-        }
-        reader.read_exact(&mut vec![0; length]).unwrap();
-        drop(reader);
+        let _body = request(&mut socket);
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
         let mut delta = |value: Value| {
             let event = json!({"choices":[{"index":0,"delta":value}]});
@@ -293,13 +228,20 @@ fn live_edit_streams_reasoning_and_partial_specialist_source_before_completion()
         delta(json!({"content":"\"}"}));
         let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
         socket.write_all(format!("data: {finish}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
-        approve_main_model_review(&listener);
     });
     let (tx, rx) = mpsc::sync_channel(128);
+    let worker_root = root.clone();
+    let worker_config = config.clone();
     let worker = thread::spawn(move || live_edit_file(
-        &root, &json!({"path":"example.txt","instruction":"Replace old","strategy":"incremental"}),
-        &config, "Replace old", LiveEditControl {
-            tx: &tx, cancel: &AtomicBool::new(false), id: 44, approval_gate: &Mutex::new(()),
+        &worker_root,
+        &json!({"path":"example.txt","instruction":"Replace old","strategy":"incremental"}),
+        &worker_config,
+        "Replace old",
+        LiveEditControl {
+            tx: &tx,
+            cancel: &AtomicBool::new(false),
+            id: 44,
+            approval_gate: &Mutex::new(()),
         },
     ));
     let mut visible = "old\nkeep\n".to_owned();
@@ -323,18 +265,18 @@ fn live_edit_streams_reasoning_and_partial_specialist_source_before_completion()
     let _ = resume.send(());
     assert!(reasoning && generating);
     assert_eq!(visible, "new\nkeep\n");
-    assert_eq!(fs::read_to_string(&file).unwrap(), "old\nkeep\n");
-    let mut rejected = false;
+    let mut ended = None;
     for event in rx {
         match event {
-            Event::Approval { reply, .. } => { let _ = reply.send(false); }
-            Event::LiveEnded { status, .. } => { rejected = status == live_edit::Status::Rejected; break; }
+            Event::Approval { .. } => panic!("Automatic live coding must not request approval."),
+            Event::LiveEnded { status, .. } => { ended = Some(status); break; }
             _ => {}
         }
     }
-    assert!(rejected && worker.join().unwrap().is_err());
+    assert_eq!(ended, Some(live_edit::Status::Committed));
+    assert!(worker.join().unwrap().is_ok());
     model.join().unwrap();
-    assert_eq!(fs::read_to_string(file).unwrap(), "old\nkeep\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new\nkeep\n");
     fs::remove_dir_all(dir).unwrap();
 }
 

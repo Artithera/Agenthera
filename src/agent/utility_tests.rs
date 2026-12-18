@@ -170,7 +170,7 @@ fn live_edit_can_call_a_utility_mid_draft() {
     }
 }
 
-fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, thread::JoinHandle<()>) {
+fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let config = Config {
@@ -189,7 +189,7 @@ fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, 
         } else {
             [prefix, "42\\n\"}"].concat()
         };
-        for round in 0..if include_main_review { 4 } else { 3 } {
+        for round in 0..3 {
             let started = Instant::now();
             let mut socket = loop {
                 match listener.accept() {
@@ -204,15 +204,13 @@ fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, 
                 }
             };
             let body = request(&mut socket);
-            if round < 3 {
-                let names: Vec<_> = body["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|t| t["function"]["name"].as_str().unwrap())
-                    .collect();
-                assert_eq!(names, ["current_time", "calculator"]);
-            }
+            let names: Vec<_> = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["current_time", "calculator"]);
             if round == 0 {
                 respond(
                     &mut socket,
@@ -237,7 +235,7 @@ fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, 
                         json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
                     ],
                 );
-            } else if round == 2 {
+            } else {
                 let messages = body["messages"].as_array().unwrap();
                 assert_eq!(messages[5]["tool_call_id"], "time1");
                 let date = messages[5]["content"].as_str().unwrap();
@@ -250,18 +248,6 @@ fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, 
                         json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
                     ],
                 );
-            } else {
-                let messages = body["messages"].as_array().unwrap();
-                assert_eq!(messages[0]["role"], "system");
-                assert!(messages[0]["content"].as_str().unwrap().contains("mandatory review"));
-                assert!(messages[1]["content"].as_str().unwrap().contains("Proposed source"));
-                respond(
-                    &mut socket,
-                    &[
-                        json!({"choices":[{"index":0,"delta":{"content":r#"{"decision":"approve"}"#}}]}),
-                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                    ],
-                );
             }
         }
     });
@@ -269,7 +255,7 @@ fn utility_model(strategy: &'static str, include_main_review: bool) -> (Config, 
 }
 
 fn live_edit_with_utilities(strategy: &'static str) {
-    let (config, model) = utility_model(strategy, false);
+    let (config, model) = utility_model(strategy);
     let original = "value = 0\n";
     let plan = live_edit::Plan::new(original, strategy, 8192, "Update value", None, None).unwrap();
     let mut buffer = live_edit::Buffer::new(
@@ -307,6 +293,111 @@ fn live_edit_with_utilities(strategy: &'static str) {
     assert!(events.iter().any(|event| matches!(event,
         Event::LiveProgress { progress: live_edit::Progress::Reasoning(bytes), .. } if *bytes > 0
     )));
+}
+
+#[test]
+fn generated_rust_file_streams_and_saves_without_review_or_approval() {
+    let dir = std::env::temp_dir().join(format!("agenthera-autosave-rust-{}", crate::history::new_id()));
+    fs::create_dir(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = Config {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        context_capacity: 8192,
+        ..Config::default()
+    };
+    let expected = "pub fn answer() -> u32 { 42 }\n";
+    let model = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let body = request(&mut socket);
+        assert_eq!(body["reasoning_effort"], "none");
+        respond(
+            &mut socket,
+            &[
+                json!({"choices":[{"index":0,"delta":{"content":"pub fn answer() -> "}}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"u32 { 42 }\\n"}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ],
+        );
+        listener.set_nonblocking(true).unwrap();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(250) {
+            match listener.accept() {
+                Ok(_) => panic!("A main-model review request was unexpectedly sent."),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                Err(error) => panic!("Unexpected listener error: {error}"),
+            }
+        }
+    });
+    let cancel = AtomicBool::new(false);
+    let gate = Mutex::new(());
+    let (result, events) = with_approved_file_edits(|tx| execute(
+        &root,
+        "write_file",
+        &json!({"path":"src/lib.rs","instruction":"Create a function named answer that returns 42."}),
+        &config,
+        "Create a minimal Rust library.",
+        tx,
+        &cancel,
+        701,
+        &gate,
+    ));
+    model.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), expected);
+    let streamed: String = events.iter().filter_map(|event| match event {
+        Event::SubagentLiveChange { id: 701, change, .. } => Some(change.text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(streamed, expected);
+    assert!(events.iter().any(|event| matches!(event, Event::LiveEnded { id: 701, status: live_edit::Status::Committed, .. })));
+    assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
+    assert!(!events.iter().any(|event| matches!(event, Event::SubagentStarted { title, .. } if title.starts_with("Main model review"))));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_generated_rust_is_never_saved_or_approved() {
+    let dir = std::env::temp_dir().join(format!("agenthera-autosave-invalid-{}", crate::history::new_id()));
+    fs::create_dir(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = Config {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        context_capacity: 8192,
+        ..Config::default()
+    };
+    let model = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let _ = request(&mut socket);
+        respond(
+            &mut socket,
+            &[
+                json!({"choices":[{"index":0,"delta":{"content":"pub fn broken( {\\n"}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ],
+        );
+    });
+    let cancel = AtomicBool::new(false);
+    let gate = Mutex::new(());
+    let (result, events) = with_approved_file_edits(|tx| execute(
+        &root,
+        "write_file",
+        &json!({"path":"src/lib.rs","instruction":"Create a Rust module."}),
+        &config,
+        "Create a Rust module.",
+        tx,
+        &cancel,
+        702,
+        &gate,
+    ));
+    model.join().unwrap();
+    assert!(result.unwrap_err().contains("Rust source has a syntax error"));
+    assert!(!root.join("src").exists());
+    assert!(!root.join("src/lib.rs").exists());
+    assert!(events.iter().any(|event| matches!(event, Event::LiveEnded { id: 702, status: live_edit::Status::Failed, .. })));
+    assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -363,11 +454,11 @@ fn reasoning_only_coding_response_never_enters_the_source_preview() {
 }
 
 #[test]
-fn new_file_draft_can_call_utilities_before_writing() {
+fn new_file_draft_can_call_utilities_before_automatic_save() {
     let dir = std::env::temp_dir().join(format!("agenthera-draft-{}", crate::history::new_id()));
     fs::create_dir(&dir).unwrap();
     let root = dir.canonicalize().unwrap();
-    let (config, model) = utility_model("full", true);
+    let (config, model) = utility_model("full");
     let cancel = AtomicBool::new(false);
     let gate = Mutex::new(());
     let (result, events) = with_approved_file_edits(|tx| execute(
@@ -383,17 +474,16 @@ fn new_file_draft_can_call_utilities_before_writing() {
     ));
     model.join().unwrap();
     result.unwrap();
-    assert_eq!(
-        fs::read_to_string(root.join("value.txt")).unwrap(),
-        "value = 42\n"
-    );
-    assert!(events.iter().any(|event| matches!(event, Event::LiveChange { id: u64::MAX, .. })));
+    assert_eq!(fs::read_to_string(root.join("value.txt")).unwrap(), "value = 42\n");
     let streamed: String = events.iter().filter_map(|event| match event {
         Event::SubagentLiveChange { id: u64::MAX, specialist_id, change, .. } if *specialist_id > 0 => Some(change.text.as_str()),
         _ => None,
     }).collect();
     assert_eq!(streamed, "value = 42\n");
     assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: u64::MAX, .. })));
+    assert!(events.iter().any(|event| matches!(event, Event::LiveEnded { id: u64::MAX, status: live_edit::Status::Committed, .. })));
+    assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
+    assert!(!events.iter().any(|event| matches!(event, Event::SubagentStarted { title, .. } if title.starts_with("Main model review"))));
     let invalid = with_approved_file_edits(|tx| execute(
         &root,
         "write_file",
