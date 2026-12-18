@@ -590,7 +590,7 @@ fn has_new_duplicate_declaration_block(original: &str, working: &str) -> bool {
     })
 }
 
-fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), String> {
+pub(crate) fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), String> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     match extension.as_str() {
         "rs" => {
