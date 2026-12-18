@@ -409,6 +409,8 @@ struct LiveFile {
     detail: String,
     invalid: bool,
     follow: bool,
+    follow_reanchor: bool,
+    follow_offset: f32,
     progress: Progress,
     added: usize,
     removed: usize,
@@ -434,6 +436,8 @@ impl LiveFile {
             detail: String::new(),
             invalid: false,
             follow: true,
+            follow_reanchor: true,
+            follow_offset: 0.0,
             progress: Progress::Connecting,
             added: 0,
             removed: 0,
@@ -482,6 +486,18 @@ fn should_pause_follow(scroll_delta_y: f32, pointer: Option<egui::Pos2>, viewpor
     scroll_delta_y != 0.0 && pointer.is_some_and(|pointer| viewport.contains(pointer))
 }
 
+fn follow_scroll_target(follow: bool, reanchor: bool, last_bottom: f32) -> Option<f32> {
+    (follow && reanchor).then_some(last_bottom.max(0.0))
+}
+
+fn max_scroll_offset(content_height: f32, viewport_height: f32) -> f32 {
+    (content_height - viewport_height).max(0.0)
+}
+
+fn is_at_scroll_bottom(offset: f32, content_height: f32, viewport_height: f32) -> bool {
+    offset + 1.0 >= max_scroll_offset(content_height, viewport_height)
+}
+
 fn display_offset(raw: &str, offset: usize) -> Option<usize> {
     let prefix = raw.get(..offset)?;
     Some(prefix.len().saturating_sub(prefix.match_indices("\r\n").count()))
@@ -499,6 +515,7 @@ struct File {
 }
 
 const FILE_LIMIT: usize = 512 * 1024;
+const LINE_NUMBER_COLOR: Color32 = Color32::from_rgb(110, 114, 122);
 
 fn line_numbers(text: &str) -> String {
     let count = text.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -998,7 +1015,7 @@ impl Editor {
             });
         }
         let mut decision = None;
-        let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow) =
+        let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow, mut live_follow_reanchor, mut live_follow_offset) =
             match &mut self.tabs[index] {
                 Tab::Live(live) => {
                     let id = live.id;
@@ -1007,9 +1024,9 @@ impl Editor {
                     let invalid = live.invalid;
                     let progress = live.progress;
                     let counts = (live.added, live.removed);
-                    (&mut live.file, Some(id), Some(status), Some(detail), invalid, Some(progress), Some(counts), Some(&mut live.follow))
+                    (&mut live.file, Some(id), Some(status), Some(detail), invalid, Some(progress), Some(counts), Some(&mut live.follow), Some(&mut live.follow_reanchor), Some(&mut live.follow_offset))
                 }
-                Tab::File(file) => (file, None, None, None, false, None, None, None),
+                Tab::File(file) => (file, None, None, None, false, None, None, None, None, None),
             };
         let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let mut save = false;
@@ -1054,7 +1071,12 @@ impl Editor {
                     };
                     ui.label(RichText::new(progress).size(12.0).color(MUTED));
                     if let Some(follow) = live_follow.as_deref_mut() {
-                        ui.checkbox(follow, "Follow");
+                        let response = ui.checkbox(follow, "Follow");
+                        if response.changed() && *follow {
+                            if let Some(reanchor) = live_follow_reanchor.as_deref_mut() {
+                                *reanchor = true;
+                            }
+                        }
                     }
                 }
                 if !live_detail.as_deref().unwrap_or("").is_empty() {
@@ -1109,14 +1131,24 @@ impl Editor {
             if let Some(follow) = live_follow.as_deref_mut() {
                 *follow = false;
             }
+            if let Some(reanchor) = live_follow_reanchor.as_deref_mut() {
+                *reanchor = false;
+            }
         }
         let follow = live_status == Some(Status::Generating)
             && live_follow.as_deref().copied().unwrap_or(false);
-        egui::ScrollArea::both()
+        let reanchor = live_follow_reanchor.as_deref().copied().unwrap_or(false);
+        let last_bottom = live_follow_offset.as_deref().copied().unwrap_or(0.0);
+        let scroll_area = egui::ScrollArea::both()
             .id_salt(("source", &file.path))
             .auto_shrink([false, false])
-            .stick_to_bottom(follow)
-            .show(ui, |ui| {
+            .stick_to_bottom(follow);
+        let scroll_area = if let Some(offset) = follow_scroll_target(follow, reanchor, last_bottom) {
+            scroll_area.vertical_scroll_offset(offset)
+        } else {
+            scroll_area
+        };
+        let scroll_output = scroll_area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             ui.horizontal_top(|ui| {
                 ui.add(
@@ -1124,7 +1156,7 @@ impl Editor {
                         RichText::new(&file.numbers)
                             .monospace()
                             .size(17.0)
-                            .color(MUTED),
+                            .color(LINE_NUMBER_COLOR),
                     )
                     .selectable(false),
                 );
@@ -1158,6 +1190,22 @@ impl Editor {
                 }
             });
         });
+        let bottom_offset = max_scroll_offset(
+            scroll_output.content_size.y,
+            scroll_output.inner_rect.height(),
+        );
+        if let Some(offset) = live_follow_offset.as_deref_mut() {
+            *offset = bottom_offset;
+        }
+        if follow {
+            if let Some(reanchor) = live_follow_reanchor.as_deref_mut() {
+                *reanchor = !is_at_scroll_bottom(
+                    scroll_output.state.clamped_offset().y,
+                    scroll_output.content_size.y,
+                    scroll_output.inner_rect.height(),
+                );
+            }
+        }
         if save && !busy && live_status.is_none() && file.dirty() {
             self.save(index);
         }
@@ -1168,6 +1216,29 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_number_gutter_uses_a_fixed_neutral_grey() {
+        assert_eq!(LINE_NUMBER_COLOR, Color32::from_rgb(110, 114, 122));
+    }
+
+    #[test]
+    fn follow_reanchors_after_content_grows_while_paused() {
+        let old_bottom = max_scroll_offset(1_000.0, 400.0);
+        assert_eq!(old_bottom, 600.0);
+        assert_eq!(follow_scroll_target(true, true, old_bottom), Some(old_bottom));
+
+        // If the document grows between the user's last frame and re-enabling
+        // Follow, the first target may be stale. Keep re-anchoring until the
+        // measured viewport reaches the new bottom.
+        assert!(!is_at_scroll_bottom(old_bottom, 1_200.0, 400.0));
+        let new_bottom = max_scroll_offset(1_200.0, 400.0);
+        assert_eq!(follow_scroll_target(true, true, new_bottom), Some(800.0));
+        assert!(is_at_scroll_bottom(new_bottom, 1_200.0, 400.0));
+
+        assert_eq!(follow_scroll_target(true, false, new_bottom), None);
+        assert_eq!(follow_scroll_target(false, true, new_bottom), None);
+    }
 
     #[test]
     fn live_follow_pauses_only_for_user_scroll_inside_the_editor_viewport() {
