@@ -2,8 +2,8 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7; see LICENSE and LICENSE-TERMS.md.
 
 //! Workspace navigation, source tabs and the interface's small vector icons.
-use super::{highlighted_job, live_editor, BG, BORDER, CARD, MUTED, PURPLE, RED, SIDE, TEXT};
-use crate::live_edit::{Begin, Change, Status, Strategy};
+use super::{highlighted_job, BG, BORDER, CARD, MUTED, PURPLE, RED, SIDE, TEXT};
+use crate::live_edit::{Begin, Change, Progress, Status, Strategy};
 use eframe::egui::{self, Color32, FontId, Frame, Rect, RichText, Stroke, Vec2};
 use std::{
     path::{Path, PathBuf},
@@ -410,6 +410,7 @@ struct LiveFile {
     invalid: bool,
     follow: bool,
     jump_to: Option<usize>,
+    progress: Progress,
 }
 
 impl LiveFile {
@@ -434,6 +435,7 @@ impl LiveFile {
             invalid: false,
             follow: true,
             jump_to: None,
+            progress: Progress::Connecting,
         }
     }
 
@@ -719,11 +721,19 @@ impl Editor {
         self.notice.clear();
     }
 
-    pub fn open_live(&mut self, id: u64, path: PathBuf) {
+    pub fn focus_live(&mut self, id: u64) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) {
             self.selected = Some(index);
-        } else if let Some(index) = self.tabs.iter().position(|tab| tab.path() == path) {
-            self.selected = Some(index);
+        }
+    }
+
+    pub fn has_live(&self, id: u64) -> bool {
+        self.tabs.iter().any(|tab| tab.live_id() == Some(id))
+    }
+
+    pub fn live_progress(&mut self, id: u64, progress: Progress) {
+        if let Some(Tab::Live(live)) = self.tabs.iter_mut().find(|tab| tab.live_id() == Some(id)) {
+            live.progress = progress;
         }
     }
 
@@ -807,12 +817,7 @@ impl Editor {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, live: &mut live_editor::Editors, busy: bool, pending: Option<u64>) -> Option<bool> {
-        for index in (0..self.tabs.len()).rev() {
-            if matches!(&self.tabs[index], Tab::Live(view) if !live.contains(view.id)) {
-                self.close(index);
-            }
-        }
+    pub fn show(&mut self, ui: &mut egui::Ui, busy: bool, pending: Option<u64>) -> Option<bool> {
         if let Some(id) = pending {
             let selected = self.selected.and_then(|i| self.tabs.get(i))
                 .is_some_and(|tab| tab.live_id() == Some(id));
@@ -820,10 +825,10 @@ impl Editor {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Live edit awaiting review").color(PURPLE));
                     if ui.button("Review").clicked() {
-                        if let Some(path) = live.path(id).map(Path::to_owned) { self.open_live(id, path); }
+                        self.focus_live(id);
                     }
                 });
-                if !live.contains(id) && ui.button("Reject unavailable edit").clicked() { return Some(false); }
+                if !self.has_live(id) && ui.button("Reject unavailable edit").clicked() { return Some(false); }
             }
         }
         let mut close = None;
@@ -984,16 +989,17 @@ impl Editor {
                 }
             });
         }
-        let (file, live_status, live_detail, live_invalid, mut live_follow, live_jump) =
+        let (file, live_status, live_detail, live_invalid, live_progress, mut live_follow, live_jump) =
             match &mut self.tabs[index] {
                 Tab::Live(live) => {
                     let status = live.status;
                     let detail = live.detail.clone();
                     let invalid = live.invalid;
+                    let progress = live.progress;
                     let jump = live.jump_to.take();
-                    (&mut live.file, Some(status), Some(detail), invalid, Some(&mut live.follow), jump)
+                    (&mut live.file, Some(status), Some(detail), invalid, Some(progress), Some(&mut live.follow), jump)
                 }
-                Tab::File(file) => (file, None, None, false, None, None),
+                Tab::File(file) => (file, None, None, false, None, None, None),
             };
         let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let mut save = false;
@@ -1024,6 +1030,13 @@ impl Editor {
                 };
                 ui.colored_label(if live_invalid { RED } else { PURPLE }, label);
                 if status == Status::Generating {
+                    let progress = match live_progress.unwrap_or(Progress::Connecting) {
+                        Progress::Connecting => "Connecting to model".to_owned(),
+                        Progress::Reasoning(bytes) => format!("Reasoning · {bytes} bytes"),
+                        Progress::Generating(bytes) => format!("Editing · {bytes} bytes"),
+                        Progress::Utility => "Running utility".to_owned(),
+                    };
+                    ui.label(RichText::new(progress).size(12.0).color(MUTED));
                     if let Some(follow) = live_follow.as_deref_mut() {
                         ui.checkbox(follow, "Follow");
                     }
