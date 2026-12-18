@@ -18,8 +18,8 @@ Press **Esc** at any time while control is active, even when another application
 - **Linux X11:** desktop capture and input through X11 and XTEST. The libX11 and libXtst runtime libraries are required.
 - **Wayland:** not supported. Wayland intentionally restricts global input monitoring and arbitrary desktop capture; Agenthera refuses to start Computer Use in a Wayland session.
 - Linux text entry currently supports ASCII only. Windows supports Unicode text input.
-- Computer Use enumerates active displays and captures one monitor at a time. Start with `computer(action="monitors")` to obtain each monitor's index, name, position, native resolution and screenshot resolution. The primary monitor is the default.
-- Pass the selected `monitor` index to `screenshot`, `click`, `double_click`, `right_click`, `move`, `drag` and `scroll`. Coordinates are pixels in the most recently attached screenshot for that monitor, not global desktop coordinates. Agenthera maps them to native display coordinates, including negative monitor origins and screenshot downscaling.
+- Computer Use enumerates active displays and captures one monitor at a time. Start with `computer(action="monitors")` to obtain each monitor's index, name, position, native resolution and screenshot resolution. The primary monitor is the default. Use `computer(action="overview")` for a downscaled, read only view of the full virtual desktop when you need spatial orientation.
+- Pass the selected `monitor` index to `screenshot`, `click`, `double_click`, `right_click`, `move`, `drag` and `scroll`. Coordinates are pixels in the most recently attached screenshot for that monitor, not global desktop coordinates. Agenthera maps them to native display coordinates, including negative monitor origins and screenshot downscaling. Never use overview image coordinates for interaction; capture the selected monitor first.
 - Different monitor resolutions and arrangements are supported. On Windows, per monitor DPI awareness is requested before the application creates its windows.
 - Secure desktops, elevated windows, protected content and applications that block synthetic input may not be accessible.
 

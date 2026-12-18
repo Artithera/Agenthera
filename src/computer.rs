@@ -235,6 +235,10 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
             "Detected {} active display monitor(s). The attached screenshot shows monitor {}. Use a returned monitor index for subsequent screenshots and pointer actions. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
             monitors.len(), monitor.index, monitor_report(&monitors)
         ),
+        "overview" => {
+            let (width, height) = virtual_desktop_size()?;
+            format!("Captured the full virtual desktop overview ({}x{} native pixels; downscaled for orientation only). Use action=screenshot with a monitor index before any coordinate action.", width, height)
+        }
         "screenshot" => format!("Captured monitor {} ({}x{} native pixels; {}x{} screenshot pixels).", monitor.index, monitor.width, monitor.height, image_size.0, image_size.1),
         "move" => {
             let (x,y) = point(args, "x", "y", &monitor, image_size, &shared)?;
@@ -308,7 +312,8 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
         _ => return Err(format!("Unsupported computer action: {action}.")),
     };
     check(&shared)?;
-    Ok((report, capture(&monitor)?))
+    let preview = if action == "overview" { capture_overview()? } else { capture(&monitor)? };
+    Ok((report, preview))
 }
 
 fn select_monitor(monitors: &[Monitor], args: &Value) -> Result<Monitor, String> {
@@ -544,6 +549,37 @@ fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
     Err("Computer Use is supported on Windows and Linux X11 only.".into())
+}
+
+#[cfg(windows)]
+fn virtual_desktop_size() -> Result<(i32, i32), String> {
+    let (width, height) = dimensions()?;
+    if width <= 0 || height <= 0 { return Err("Virtual desktop dimensions unavailable.".into()); }
+    Ok((width, height))
+}
+
+#[cfg(target_os = "linux")]
+fn virtual_desktop_size() -> Result<(i32, i32), String> {
+    let (width, height) = dimensions()?;
+    if width <= 0 || height <= 0 { return Err("X11 desktop dimensions unavailable.".into()); }
+    Ok((width, height))
+}
+
+#[cfg(windows)]
+fn capture_overview() -> Result<Preview, String> {
+    let (width, height) = virtual_desktop_size()?;
+    let monitor = Monitor {
+        index: 0, name: "Virtual desktop overview".into(),
+        x: unsafe { GetSystemMetrics(76) }, y: unsafe { GetSystemMetrics(77) },
+        width, height, primary: false,
+    };
+    capture(&monitor)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_overview() -> Result<Preview, String> {
+    let (width, height) = virtual_desktop_size()?;
+    capture(&Monitor { index: 0, name: "X11 root overview".into(), x: 0, y: 0, width, height, primary: true })
 }
 
 #[cfg(windows)]
