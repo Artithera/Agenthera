@@ -409,7 +409,6 @@ struct LiveFile {
     detail: String,
     invalid: bool,
     follow: bool,
-    jump_to: Option<usize>,
     progress: Progress,
     added: usize,
     removed: usize,
@@ -436,7 +435,6 @@ impl LiveFile {
             detail: String::new(),
             invalid: false,
             follow: true,
-            jump_to: None,
             progress: Progress::Connecting,
             added: 0,
             removed: 0,
@@ -479,8 +477,6 @@ impl LiveFile {
         self.file.last_edit = Some(Instant::now());
         self.file.dirty = false;
         self.revision = change.revision;
-        let cursor = start + inserted.len();
-        self.jump_to = Some(self.file.text[..cursor].bytes().filter(|b| *b == b'\n').count());
     }
 }
 
@@ -996,7 +992,7 @@ impl Editor {
             });
         }
         let mut decision = None;
-        let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow, live_jump) =
+        let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow) =
             match &mut self.tabs[index] {
                 Tab::Live(live) => {
                     let id = live.id;
@@ -1005,10 +1001,9 @@ impl Editor {
                     let invalid = live.invalid;
                     let progress = live.progress;
                     let counts = (live.added, live.removed);
-                    let jump = live.jump_to.take();
-                    (&mut live.file, Some(id), Some(status), Some(detail), invalid, Some(progress), Some(counts), Some(&mut live.follow), jump)
+                    (&mut live.file, Some(id), Some(status), Some(detail), invalid, Some(progress), Some(counts), Some(&mut live.follow))
                 }
-                Tab::File(file) => (file, None, None, None, false, None, None, None, None),
+                Tab::File(file) => (file, None, None, None, false, None, None, None),
             };
         let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let mut save = false;
@@ -1109,19 +1104,23 @@ impl Editor {
             job.wrap.max_width = f32::INFINITY;
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
-        let mut scroll = egui::ScrollArea::both()
-            .id_salt(("source", &file.path))
-            .auto_shrink([false, false]);
-        if live_status == Some(Status::Generating)
-            && live_follow.as_deref().copied().unwrap_or(false)
-        {
-            if let Some(line) = live_jump {
-                scroll = scroll.vertical_scroll_offset(
-                    (line as f32 * 23.0 - ui.available_height() * 0.7).max(0.0),
-                );
+        let viewport = ui.available_rect_before_wrap();
+        let user_scrolled = ui.input(|input| {
+            input.raw_scroll_delta.y != 0.0
+                && input.pointer.hover_pos().is_some_and(|pointer| viewport.contains(pointer))
+        });
+        if user_scrolled {
+            if let Some(follow) = live_follow.as_deref_mut() {
+                *follow = false;
             }
         }
-        scroll.show(ui, |ui| {
+        let follow = live_status == Some(Status::Generating)
+            && live_follow.as_deref().copied().unwrap_or(false);
+        egui::ScrollArea::both()
+            .id_salt(("source", &file.path))
+            .auto_shrink([false, false])
+            .stick_to_bottom(follow)
+            .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             ui.horizontal_top(|ui| {
                 ui.add(
