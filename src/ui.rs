@@ -1089,7 +1089,7 @@ impl Agenthera {
                 Event::LiveProgress { id, progress } => self.ide.editor.live_progress(id, progress),
                 Event::LiveDraftClosed { id } => self.ide.editor.close_live_draft(id),
                 Event::LiveChange { id, change } => self.ide.editor.live_change(id, change),
-                Event::LiveReady { id, diff: _ } => self.ide.editor.live_ready(id),
+                Event::LiveReady { id, diff } => self.ide.editor.live_ready(id, diff.added, diff.removed),
                 Event::LiveEnded { id, status, detail } => {
                     self.ide.editor.end_live(id, status, detail);
                     if status == crate::live_edit::Status::Committed { self.ide.editor.disk_changed(None); }
