@@ -1123,17 +1123,17 @@ mod tests {
         let begin = Begin {
             id: 19,
             path: PathBuf::from("example.rs"),
-            original: std::sync::Arc::from("one\\r\\ntwo\\r\\n"),
+            original: std::sync::Arc::from("one\r\ntwo\r\n"),
             original_revision: "revision".into(),
             strategy: crate::live_edit::Strategy::Incremental,
         };
         let mut live = LiveFile::new(begin);
         live.change(Change { range: 5..8, text: "T".into(), revision: 1 });
-        assert_eq!(live.file.text, "one\\nT\\n");
+        assert_eq!(live.file.text, "one\nT\n");
         live.change(Change { range: 5..6, text: "TWO".into(), revision: 2 });
-        assert_eq!(live.file.text, "one\\nTWO\\n");
-        assert_eq!(live.raw, "one\\r\\nTWO\\r\\n");
-        assert_eq!(live.file.numbers, "1\\n2\\n3");
+        assert_eq!(live.file.text, "one\nTWO\n");
+        assert_eq!(live.raw, "one\r\nTWO\r\n");
+        assert_eq!(live.file.numbers, "1\n2\n3");
         assert!(!live.invalid);
     }
 
@@ -1142,7 +1142,7 @@ mod tests {
         let begin = Begin {
             id: 20,
             path: PathBuf::from("example.rs"),
-            original: std::sync::Arc::from("one\\ntwo\\n"),
+            original: std::sync::Arc::from("one\ntwo\n"),
             original_revision: "revision".into(),
             strategy: crate::live_edit::Strategy::Incremental,
         };
@@ -1178,7 +1178,7 @@ mod tests {
                 Tab::Live(LiveFile::new(Begin {
                     id: 4,
                     path: PathBuf::from("other.rs"),
-                    original: std::sync::Arc::from("old\\n"),
+                    original: std::sync::Arc::from("old\n"),
                     original_revision: "abc".into(),
                     strategy: crate::live_edit::Strategy::Incremental,
                 })),
