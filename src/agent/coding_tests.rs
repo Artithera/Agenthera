@@ -127,15 +127,17 @@ fn coding_subagent_fallback_does_not_retry_the_same_main_model() {
 #[test]
 fn system_prompt_directs_substantive_code_generation_to_subagents() {
     let windows = coding_delegation_guidance(true);
-    assert!(windows.contains("write_file instruction"));
+    assert!(windows.contains("command filesystem deltas"));
+    assert!(windows.contains("verified-new paths"));
     assert!(windows.contains("live_edit"));
-    assert!(windows.contains("main model"));
     assert!(windows.contains("apply_anchored"));
+    assert!(windows.contains("Never reinitialize"));
 
     let other_platform = coding_delegation_guidance(false);
-    assert!(other_platform.contains("write_file instruction"));
-    assert!(other_platform.contains("main model"));
-    assert!(other_platform.contains("live commits are unavailable"));
+    assert!(other_platform.contains("command filesystem deltas"));
+    assert!(other_platform.contains("verified-new paths"));
+    assert!(other_platform.contains("apply_anchored"));
+    assert!(other_platform.contains("Never reinitialize"));
 }
 
 #[test]
