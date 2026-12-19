@@ -7,14 +7,23 @@ pub(crate) mod ide;
 mod workspace_ui;
 
 use crate::agent::{self, Config, Event};
-use crate::runtime::{self, Runtime};
 use crate::history::{self, History};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
-use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, Vec2};
-use serde_json::json;
+use crate::runtime::{self, Runtime};
+use eframe::egui::{
+    self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, Vec2,
+};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use std::{path::Path, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, time::{Duration, Instant}};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{HashSet, VecDeque};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
 
 const BG: Color32 = Color32::from_rgb(16, 18, 22);
 const SIDE: Color32 = Color32::from_rgb(20, 22, 27);
@@ -184,8 +193,14 @@ impl Default for RunHistory {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Session {
     pub(crate) id: String,
-    title: String, messages: Vec<Message>, pinned: bool, custom_title: bool,
-    created: u64, updated: u64, draft: String, run: RunHistory,
+    title: String,
+    messages: Vec<Message>,
+    pinned: bool,
+    custom_title: bool,
+    created: u64,
+    updated: u64,
+    draft: String,
+    run: RunHistory,
     #[serde(default)]
     pub(crate) archived: bool,
     #[serde(default)]
@@ -212,7 +227,11 @@ impl Session {
     }
     fn model_history(&self) -> Vec<Value> {
         let mut history = Vec::new();
-        for message in self.messages.iter().skip(self.archived_through.min(self.messages.len())) {
+        for message in self
+            .messages
+            .iter()
+            .skip(self.archived_through.min(self.messages.len()))
+        {
             match message.role.as_str() {
                 "user" | "assistant" => {
                     history.push(json!({"role":message.role,"content":message.text}));
@@ -257,7 +276,8 @@ impl Session {
                         output.push_str(&format!("\n\nReview:\n{review}"));
                     }
                     if let Some(vision) = &tool.screenshot_vision {
-                        output.push_str(&format!("\n\nScreenshot interpretation status:\n{vision}"));
+                        output
+                            .push_str(&format!("\n\nScreenshot interpretation status:\n{vision}"));
                     }
                     if tool.screenshot_artifact.is_some() || !tool.screenshots.is_empty() {
                         output.push_str("\n\n[The original screenshot artifact is retained in the saved chat; the image bytes are not replayed as text context.]");
@@ -279,7 +299,10 @@ impl Session {
                 "subagent" | "progress" | "reasoning" | "error" => {
                     let mut content = format!("{}\n{}", message.role, message.text);
                     if let Some(agent) = &message.subagent {
-                        content.push_str(&format!("\nAdvisor: {}\nReasoning:\n{}\nResponse:\n{}", agent.title, agent.reasoning, agent.response));
+                        content.push_str(&format!(
+                            "\nAdvisor: {}\nReasoning:\n{}\nResponse:\n{}",
+                            agent.title, agent.reasoning, agent.response
+                        ));
                         if let Some(result) = &agent.result {
                             content.push_str(&format!("\nResult: {}", result.detail));
                         }
@@ -614,7 +637,10 @@ pub struct Agenthera {
     last_inference: Option<crate::stream::InferenceMetrics>,
     model_request: Option<ModelRequestProgress>,
     recent_request_durations: VecDeque<Duration>,
-    context_used: u64, context_capacity: u64, context_estimated: bool, compactions: u32,
+    context_used: u64,
+    context_capacity: u64,
+    context_estimated: bool,
+    compactions: u32,
     status: String,
     failed: bool,
 }
@@ -953,24 +979,29 @@ impl Agenthera {
     }
 
     fn model_request_panel(&self, ui: &mut egui::Ui) {
-        let Some(request) = &self.model_request else { return; };
+        let Some(request) = &self.model_request else {
+            return;
+        };
         let elapsed = request.started.elapsed();
         let typical = typical_request_duration(&self.recent_request_durations);
         let remaining = request_eta(typical, elapsed);
         let fraction = request_progress_fraction(typical, elapsed);
         let progress_label = match (typical, remaining) {
-            (Some(_), Some(eta)) => format!(
-                "Estimated request progress · ETA {}",
-                format_duration(eta)
-            ),
+            (Some(_), Some(eta)) => {
+                format!("Estimated request progress · ETA {}", format_duration(eta))
+            }
             (Some(duration), None) => format!(
                 "Past recent typical duration · median {}",
                 format_duration(duration)
             ),
-            (None, _) => "Calibrating request timing · ETA available after two completed requests".into(),
+            (None, _) => {
+                "Calibrating request timing · ETA available after two completed requests".into()
+            }
         };
 
-        let output = self.live_answer.or(self.live_reasoning)
+        let output = self
+            .live_answer
+            .or(self.live_reasoning)
             .and_then(|index| self.sessions[self.selected].messages.get(index))
             .and_then(|message| message.meter.label(false));
         let context = format!(
@@ -989,10 +1020,14 @@ impl Agenthera {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(format!(
-                            "Model request {} / {}",
-                            request.round, request.max_rounds
-                        )).strong().color(PURPLE));
+                        ui.label(
+                            RichText::new(format!(
+                                "Model request {} / {}",
+                                request.round, request.max_rounds
+                            ))
+                            .strong()
+                            .color(PURPLE),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             muted(ui, &request.model);
                         });
@@ -1007,7 +1042,13 @@ impl Agenthera {
                     ui.horizontal_wrapped(|ui| {
                         muted(ui, format!("Elapsed · {}", format_duration(elapsed)));
                         ui.separator();
-                        muted(ui, format!("Round budget · {} of {} used", request.round, request.max_rounds));
+                        muted(
+                            ui,
+                            format!(
+                                "Round budget · {} of {} used",
+                                request.round, request.max_rounds
+                            ),
+                        );
                     });
                     ui.horizontal_wrapped(|ui| {
                         muted(ui, context);
@@ -1020,11 +1061,14 @@ impl Agenthera {
                         }
                     });
                     if let (Some(duration), Some(eta)) = (typical, remaining) {
-                        muted(ui, format!(
-                            "ETA is based on the median of {} previous model requests ({})",
-                            self.recent_request_durations.len().min(5),
-                            format_duration(duration.saturating_sub(eta)),
-                        ));
+                        muted(
+                            ui,
+                            format!(
+                                "ETA is based on the median of {} previous model requests ({})",
+                                self.recent_request_durations.len().min(5),
+                                format_duration(duration.saturating_sub(eta)),
+                            ),
+                        );
                     }
                 });
         });
@@ -2081,7 +2125,11 @@ fn centered(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui)) 
 fn format_duration(duration: Duration) -> String {
     let seconds = duration.as_secs_f64();
     if seconds >= 60.0 {
-        format!("{}m {:02}s", duration.as_secs() / 60, duration.as_secs() % 60)
+        format!(
+            "{}m {:02}s",
+            duration.as_secs() / 60,
+            duration.as_secs() % 60
+        )
     } else if seconds >= 10.0 {
         format!("{seconds:.0}s")
     } else {
@@ -3175,7 +3223,10 @@ fn file_output(ui: &mut egui::Ui, id: &str, text: &str, path: Option<&str>) {
     render_output(ui, id, text, Some(path.unwrap_or("")), true, "Source");
 }
 
-fn tool_result_presentation(name: &str, output: &str) -> (String, Option<&'static str>, &'static str) {
+fn tool_result_presentation(
+    name: &str,
+    output: &str,
+) -> (String, Option<&'static str>, &'static str) {
     let label = match name {
         "run_command" | "read_command_output" => "Console output",
         "web_search" => "Search results",
@@ -3201,7 +3252,14 @@ fn tool_result_output(ui: &mut egui::Ui, id: &str, name: &str, output: &str) {
     render_output(ui, id, &text, language, false, label);
 }
 
-fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>, numbered: bool, label: &str) {
+fn render_output(
+    ui: &mut egui::Ui,
+    id: &str,
+    text: &str,
+    language: Option<&str>,
+    numbered: bool,
+    label: &str,
+) {
     ui.push_id(id, |ui| {
         Frame::default().fill(TEXT_BLOCK).corner_radius(5).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3341,10 +3399,13 @@ mod activity_tests {
     #[test]
     fn model_history_excludes_messages_already_saved_in_context_archives() {
         let mut chat = session();
-        chat.messages.push(Message::new("user", "Archived task".into()));
-        chat.messages.push(Message::new("assistant", "Archived answer".into()));
+        chat.messages
+            .push(Message::new("user", "Archived task".into()));
+        chat.messages
+            .push(Message::new("assistant", "Archived answer".into()));
         chat.archived_through = chat.messages.len();
-        chat.messages.push(Message::new("user", "Current follow-up".into()));
+        chat.messages
+            .push(Message::new("user", "Current follow-up".into()));
 
         let history = chat.model_history();
         assert_eq!(history.len(), 1);
@@ -3360,8 +3421,10 @@ mod activity_tests {
     #[test]
     fn model_history_reconstructs_persisted_tool_calls_and_results() {
         let mut chat = session();
-        chat.messages.push(Message::new("user", "Inspect the workspace".into()));
-        chat.messages.push(Message::new("assistant", "I will inspect it.".into()));
+        chat.messages
+            .push(Message::new("user", "Inspect the workspace".into()));
+        chat.messages
+            .push(Message::new("assistant", "I will inspect it.".into()));
         let mut card = ToolCard {
             id: 42,
             title: "Read src/main.rs".into(),
@@ -3388,11 +3451,20 @@ mod activity_tests {
         assert_eq!(history[0]["role"], "user");
         assert_eq!(history[1]["role"], "assistant");
         assert_eq!(history[2]["tool_calls"][0]["function"]["name"], "read_file");
-        assert_eq!(history[2]["tool_calls"][0]["function"]["arguments"], r#"{"path":"src/main.rs"}"#);
+        assert_eq!(
+            history[2]["tool_calls"][0]["function"]["arguments"],
+            r#"{"path":"src/main.rs"}"#
+        );
         assert_eq!(history[3]["role"], "tool");
         assert_eq!(history[3]["tool_call_id"], "ui-tool-42");
-        assert!(history[3]["content"].as_str().unwrap().contains("Source contents"));
-        assert!(history[3]["content"].as_str().unwrap().contains("Read approved"));
+        assert!(history[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Source contents"));
+        assert!(history[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Read approved"));
 
         card.name.clear();
         let _ = card;
@@ -3409,17 +3481,16 @@ mod activity_tests {
         assert!(json.contains("\n  \"results\": ["));
         assert!(json.contains("https://example.org"));
 
-        let (console, language, label) = tool_result_presentation(
-            "run_command",
-            "Finished test profile\nexit: exit code: 0",
-        );
+        let (console, language, label) =
+            tool_result_presentation("run_command", "Finished test profile\nexit: exit code: 0");
         assert_eq!(language, None);
         assert_eq!(label, "Console output");
         assert!(console.contains("exit: exit code: 0"));
 
         let (_, _, label) = tool_result_presentation("computer", "Screenshot captured");
         assert_eq!(label, "Desktop response");
-        let (_, _, label) = tool_result_presentation("search_context", "Relevant archived passages");
+        let (_, _, label) =
+            tool_result_presentation("search_context", "Relevant archived passages");
         assert_eq!(label, "Retrieved context passages");
         let (_, _, label) = tool_result_presentation("read_context", "Exact archive lines");
         assert_eq!(label, "Archived context excerpt");
@@ -3435,10 +3506,16 @@ mod activity_tests {
             Duration::from_secs(30),
             Duration::from_secs(10),
         ]);
-        assert_eq!(typical_request_duration(&samples), Some(Duration::from_secs(30)));
+        assert_eq!(
+            typical_request_duration(&samples),
+            Some(Duration::from_secs(30))
+        );
 
         samples.pop_back();
-        assert_eq!(typical_request_duration(&samples), Some(Duration::from_secs(30)));
+        assert_eq!(
+            typical_request_duration(&samples),
+            Some(Duration::from_secs(30))
+        );
 
         let one_sample = VecDeque::from([Duration::from_secs(20)]);
         assert_eq!(typical_request_duration(&one_sample), None);
@@ -3459,10 +3536,22 @@ mod activity_tests {
 
     #[test]
     fn request_progress_fraction_is_bounded_and_calibrates_without_samples() {
-        assert_eq!(request_progress_fraction(None, Duration::from_secs(12)), 0.18);
-        assert_eq!(request_progress_fraction(Some(Duration::from_secs(20)), Duration::ZERO), 0.02);
-        assert_eq!(request_progress_fraction(Some(Duration::from_secs(20)), Duration::from_secs(10)), 0.5);
-        assert_eq!(request_progress_fraction(Some(Duration::from_secs(20)), Duration::from_secs(60)), 0.98);
+        assert_eq!(
+            request_progress_fraction(None, Duration::from_secs(12)),
+            0.18
+        );
+        assert_eq!(
+            request_progress_fraction(Some(Duration::from_secs(20)), Duration::ZERO),
+            0.02
+        );
+        assert_eq!(
+            request_progress_fraction(Some(Duration::from_secs(20)), Duration::from_secs(10)),
+            0.5
+        );
+        assert_eq!(
+            request_progress_fraction(Some(Duration::from_secs(20)), Duration::from_secs(60)),
+            0.98
+        );
     }
 
     #[test]
