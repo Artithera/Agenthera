@@ -4,7 +4,7 @@
 //! Workspace navigation, source tabs and the interface's small vector icons.
 use super::{highlighted_job, BG, BORDER, CARD, GREEN, MUTED, PURPLE, RED, SIDE, TEXT};
 use crate::live_edit::{Begin, Change, Progress, Status, Strategy};
-use eframe::egui::{self, Color32, FontId, Frame, Rect, RichText, Stroke, Vec2};
+use eframe::egui::{self, Align, Color32, FontId, Frame, Layout, Rect, RichText, Stroke, Vec2};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
