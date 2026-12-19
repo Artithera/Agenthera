@@ -5708,7 +5708,6 @@ mod tests {
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
         assert!(description.contains("app-scoped client area"));
-        assert!(description.contains("Required for target discovery and all screenshot, view and input actions on multi-display systems"));
         assert!(description.contains("latest full target screenshot for the selected monitor"));
         assert!(description.contains("Zoom is visual-only"));
         assert!(description.contains("post-action screenshot"));
@@ -5716,6 +5715,7 @@ mod tests {
         assert!(description.contains("fresh visual retargeting"));
         assert!(description.contains("Esc to revoke control"));
         let schema = computer_tool()["function"]["parameters"]["properties"].clone();
+        assert!(schema["monitor"]["description"].as_str().unwrap().contains("Required for target discovery and all screenshot, view and input actions on multi-display systems"));
         assert_eq!(schema["settle_ms"]["minimum"], 0);
         assert_eq!(schema["settle_ms"]["maximum"], 5000);
         assert!(schema["settle_ms"]["description"].as_str().unwrap().contains("800"));
