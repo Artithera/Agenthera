@@ -769,9 +769,9 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         "move" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
-            move_to(mapped.desktop.0, mapped.desktop.1)?;
+            move_pointer_lerp(&shared, mapped.desktop)?;
             format!(
-                "Moved pointer to screenshot coordinate ({}, {}) in {target_label}.\n{}",
+                "Moved pointer smoothly to screenshot coordinate ({}, {}) in {target_label}.\n{}",
                 mapped.screenshot.0, mapped.screenshot.1,
                 coordinate_diagnostic(&monitor, mapped)?
             )
@@ -779,7 +779,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         "click" | "double_click" | "right_click" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
-            move_to(mapped.desktop.0, mapped.desktop.1)?;
+            move_pointer_lerp(&shared, mapped.desktop)?;
             let button = if action == "right_click" {
                 3
             } else {
@@ -811,24 +811,11 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             let end = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(end.screenshot);
             let input = Held::Button(1);
-            move_to(start.desktop.0, start.desktop.1)?;
+            move_pointer_lerp(&shared, start.desktop)?;
             hold(&shared, input)?;
-            let mut result = Ok(());
-            for step in 1..=12 {
-                if let Err(error) = check(&shared) {
-                    result = Err(error);
-                    break;
-                }
-                let x = start.desktop.0
-                    + ((end.desktop.0 - start.desktop.0) as f64 * step as f64 / 12.0).round() as i32;
-                let y = start.desktop.1
-                    + ((end.desktop.1 - start.desktop.1) as f64 * step as f64 / 12.0).round() as i32;
-                if let Err(error) = move_to(x, y) {
-                    result = Err(error);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(12));
-            }
+            let result = cursor_position().and_then(|drag_start| {
+                move_pointer_lerp_from(&shared, drag_start, end.desktop)
+            });
             release(&shared, input);
             result?;
             format!(
@@ -840,7 +827,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         "scroll" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
-            move_to(mapped.desktop.0, mapped.desktop.1)?;
+            move_pointer_lerp(&shared, mapped.desktop)?;
             let direction = args["direction"].as_str().unwrap_or("down");
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1, 20) as u32;
             scroll(direction, amount)?;
@@ -1384,6 +1371,59 @@ struct MappedPoint {
     desktop: (i32, i32),
 }
 
+fn lerp_point(start: (i32, i32), end: (i32, i32), progress: f64) -> (i32, i32) {
+    let progress = progress.clamp(0.0, 1.0);
+    let interpolate = |from: i32, to: i32| {
+        (f64::from(from) + (f64::from(to) - f64::from(from)) * progress).round() as i32
+    };
+    (interpolate(start.0, end.0), interpolate(start.1, end.1))
+}
+
+fn pointer_movement_duration(start: (i32, i32), end: (i32, i32)) -> Duration {
+    let dx = f64::from(end.0) - f64::from(start.0);
+    let dy = f64::from(end.1) - f64::from(start.1);
+    Duration::from_millis((dx.hypot(dy) * 0.16).round().clamp(80.0, 360.0) as u64)
+}
+
+fn move_pointer_lerp(shared: &Shared, target: (i32, i32)) -> Result<(), String> {
+    check(shared)?;
+    let start = cursor_position()?;
+    move_pointer_lerp_from(shared, start, target)
+}
+
+fn move_pointer_lerp_from(
+    shared: &Shared,
+    start: (i32, i32),
+    target: (i32, i32),
+) -> Result<(), String> {
+    check(shared)?;
+    if start == target {
+        return Ok(());
+    }
+
+    let duration = pointer_movement_duration(start, target);
+    let started = Instant::now();
+    let mut previous = start;
+    loop {
+        check(shared)?;
+        let elapsed = started.elapsed();
+        let progress = (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0);
+        let position = lerp_point(start, target, progress);
+        if position != previous {
+            move_to(position.0, position.1)?;
+            previous = position;
+        }
+        if progress >= 1.0 {
+            return Ok(());
+        }
+        thread::sleep(
+            duration
+                .saturating_sub(elapsed)
+                .min(Duration::from_millis(16)),
+        );
+    }
+}
+
 fn point(
     args: &Value,
     x: &str,
@@ -1917,6 +1957,23 @@ fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null())
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_lerp_uses_linear_interpolation_and_exact_endpoints() {
+        assert_eq!(lerp_point((-100, 20), (100, 220), 0.0), (-100, 20));
+        assert_eq!(lerp_point((-100, 20), (100, 220), 0.25), (-50, 70));
+        assert_eq!(lerp_point((-100, 20), (100, 220), 0.5), (0, 120));
+        assert_eq!(lerp_point((-100, 20), (100, 220), 1.0), (100, 220));
+        assert_eq!(lerp_point((10, 20), (30, 40), 2.0), (30, 40));
+    }
+
+    #[test]
+    fn pointer_movement_duration_scales_with_distance_and_is_bounded() {
+        assert_eq!(pointer_movement_duration((0, 0), (1, 1)), Duration::from_millis(80));
+        assert_eq!(pointer_movement_duration((0, 0), (500, 0)), Duration::from_millis(80));
+        assert_eq!(pointer_movement_duration((0, 0), (1_000, 0)), Duration::from_millis(160));
+        assert_eq!(pointer_movement_duration((0, 0), (5_000, 0)), Duration::from_millis(360));
+    }
     #[test]
     fn capture_region_validation_rejects_empty_overflowing_and_out_of_bounds_rectangles() {
         let m = Monitor {
