@@ -812,14 +812,18 @@ mod tests {
     #[test]
     #[ignore = "manual microbenchmark; run with cargo test --release benchmark_tool_call_validation_throughput -- --ignored --nocapture"]
     fn benchmark_tool_call_validation_throughput() {
-        let calls = (0..16).map(|index| json!({
-            "id": format!("call_{index}"),
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "arguments": format!(r#"{{"path":"src/module_{index}.rs"}}"#)
-            }
-        })).collect::<Vec<_>>();
+        let calls = (0..16)
+            .map(|index| {
+                json!({
+                    "id": format!("call_{index}"),
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": format!(r#"{{"path":"src/module_{index}.rs"}}"#)
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
         let iterations = 2_000usize;
         let started = std::time::Instant::now();
         for _ in 0..iterations {
@@ -834,7 +838,6 @@ mod tests {
             calls.len(),
         );
     }
-
 }
 
 #[cfg(test)]

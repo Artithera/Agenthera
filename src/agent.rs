@@ -210,7 +210,6 @@ fn utility_tools() -> Vec<Value> {
     ]
 }
 
-
 fn schema_type_matches(expected: &str, value: &Value) -> bool {
     match expected {
         "object" => value.is_object(),
@@ -242,7 +241,11 @@ fn validate_schema_value(schema: &Value, value: &Value, path: &str) -> Result<()
         if !options.contains(value) {
             return Err(format!(
                 "{path} must be one of {}",
-                options.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")
+                options
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
     }
@@ -309,9 +312,10 @@ fn validate_schema_value(schema: &Value, value: &Value, path: &str) -> Result<()
 }
 
 fn validate_tool_arguments(definitions: &[Value], name: &str, args: &Value) -> Result<(), String> {
-    let definition = definitions.iter().find(|definition| {
-        definition["function"]["name"].as_str() == Some(name)
-    }).ok_or_else(|| format!("Tool {name} is not available in this request"))?;
+    let definition = definitions
+        .iter()
+        .find(|definition| definition["function"]["name"].as_str() == Some(name))
+        .ok_or_else(|| format!("Tool {name} is not available in this request"))?;
     if !args.is_object() {
         return Err("Tool arguments must be a JSON object".into());
     }
@@ -1209,18 +1213,31 @@ impl TurnWork {
         Some(blake3::hash(format!("{}\0{args}", job.name).as_bytes()).to_hex().to_string())
     }
 
-    fn duplicate_computer_action(job: &ToolJob, seen: &mut std::collections::HashSet<String>) -> bool {
+    fn duplicate_computer_action(
+        job: &ToolJob,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> bool {
         job.name == "computer" && Self::key(job).is_some_and(|key| !seen.insert(key))
     }
 
     fn clear_computer_failures(&mut self, job: &ToolJob, fresh_image: bool) {
-        let action = job.args.as_ref().ok().and_then(|args| args["action"].as_str()).unwrap_or("");
-        let monitor = job.args.as_ref().ok().and_then(|args| args["monitor"].as_u64());
+        let action = job
+            .args
+            .as_ref()
+            .ok()
+            .and_then(|args| args["action"].as_str())
+            .unwrap_or("");
+        let monitor = job
+            .args
+            .as_ref()
+            .ok()
+            .and_then(|args| args["monitor"].as_u64());
         if action == "monitors" {
             self.invalid_computer_actions.clear();
         } else if fresh_image {
             if let Some(monitor) = monitor {
-                self.invalid_computer_actions.retain(|_, (failed_monitor, _)| *failed_monitor != Some(monitor));
+                self.invalid_computer_actions
+                    .retain(|_, (failed_monitor, _)| *failed_monitor != Some(monitor));
             }
         }
     }
@@ -1892,7 +1909,6 @@ fn execute_job(
     JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":result}), success, image }
 }
 
-
 fn tool_error_category(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
@@ -1932,17 +1948,27 @@ fn tool_error_category(error: &str) -> &'static str {
 fn is_transient_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     [
-        "timed out", "timeout", "connection reset", "connection refused",
-        "temporarily unavailable", "try again", "http 429", "http 500",
-        "http 502", "http 503", "http 504",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "temporarily unavailable",
+        "try again",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
 }
 
 fn retryable_read_tool(name: &str, error: &str) -> bool {
-    matches!(name, "web_search" | "web_open" | "search_repositories" | "discover_releases")
-        && is_transient_error(error)
+    matches!(
+        name,
+        "web_search" | "web_open" | "search_repositories" | "discover_releases"
+    ) && is_transient_error(error)
 }
 
 fn format_tool_error(name: &str, error: &str) -> String {
@@ -1978,7 +2004,10 @@ fn execute_job_with_retry(
         if !retryable_read_tool(&job.name, output) || cancel.load(Ordering::Relaxed) {
             break;
         }
-        status(tx, format!("Retrying transient {} read ({attempt}/2)", job.name));
+        status(
+            tx,
+            format!("Retrying transient {} read ({attempt}/2)", job.name),
+        );
         let delay = Duration::from_millis(200 * attempt);
         let until = Instant::now() + delay;
         while Instant::now() < until {
@@ -1993,8 +2022,12 @@ fn execute_job_with_retry(
 }
 
 fn execute_batch(
-    root: &Path, jobs: &[ToolJob], config: &Config, objective: &str,
-    tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool,
+    root: &Path,
+    jobs: &[ToolJob],
+    config: &Config,
+    objective: &str,
+    tx: &mpsc::SyncSender<Event>,
+    cancel: &AtomicBool,
 ) -> Result<Vec<JobResult>, String> {
     let limit = config.max_parallel_tools.clamp(1, 8);
     let approval_gate = Mutex::new(());
@@ -5400,8 +5433,6 @@ mod tests {
         assert!(work.invalid_computer_actions.is_empty());
     }
 
-
-
     #[test]
     fn tool_argument_validation_enforces_schema_before_execution() {
         let definitions = vec![tool(
@@ -5414,21 +5445,50 @@ mod tests {
             }),
             &["path"],
         )];
-        assert!(validate_tool_arguments(&definitions, "probe", &json!({
-            "path":"src/lib.rs","count":2,"mode":"safe"
-        })).is_ok());
-        assert!(validate_tool_arguments(&definitions, "probe", &json!({
-            "path":"src/lib.rs","count":5
-        })).unwrap_err().contains("at most 4"));
-        assert!(validate_tool_arguments(&definitions, "probe", &json!({
-            "path":"src/lib.rs","extra":true
-        })).unwrap_err().contains("not a supported argument"));
-        assert!(validate_tool_arguments(&definitions, "probe", &json!({
-            "count":2
-        })).unwrap_err().contains("path is required"));
-        assert!(validate_tool_arguments(&definitions, "probe", &json!({
-            "path":42
-        })).unwrap_err().contains("must be string"));
+        assert!(validate_tool_arguments(
+            &definitions,
+            "probe",
+            &json!({
+                "path":"src/lib.rs","count":2,"mode":"safe"
+            })
+        )
+        .is_ok());
+        assert!(validate_tool_arguments(
+            &definitions,
+            "probe",
+            &json!({
+                "path":"src/lib.rs","count":5
+            })
+        )
+        .unwrap_err()
+        .contains("at most 4"));
+        assert!(validate_tool_arguments(
+            &definitions,
+            "probe",
+            &json!({
+                "path":"src/lib.rs","extra":true
+            })
+        )
+        .unwrap_err()
+        .contains("not a supported argument"));
+        assert!(validate_tool_arguments(
+            &definitions,
+            "probe",
+            &json!({
+                "count":2
+            })
+        )
+        .unwrap_err()
+        .contains("path is required"));
+        assert!(validate_tool_arguments(
+            &definitions,
+            "probe",
+            &json!({
+                "path":42
+            })
+        )
+        .unwrap_err()
+        .contains("must be string"));
     }
 
     #[test]
@@ -5479,10 +5539,30 @@ mod tests {
     fn independent_tools_share_a_parallel_wave_but_stateful_tools_do_not() {
         let root = Path::new(".").canonicalize().unwrap();
         let jobs = vec![
-            ToolJob { id:"a".into(), name:"calculator".into(), args:Ok(json!({"expression":"1+1"})), activity_id:1 },
-            ToolJob { id:"b".into(), name:"web_search".into(), args:Ok(json!({"query":"rust"})), activity_id:2 },
-            ToolJob { id:"c".into(), name:"web_find".into(), args:Ok(json!({"id":1,"query":"Rust"})), activity_id:3 },
-            ToolJob { id:"d".into(), name:"current_time".into(), args:Ok(json!({})), activity_id:4 },
+            ToolJob {
+                id: "a".into(),
+                name: "calculator".into(),
+                args: Ok(json!({"expression":"1+1"})),
+                activity_id: 1,
+            },
+            ToolJob {
+                id: "b".into(),
+                name: "web_search".into(),
+                args: Ok(json!({"query":"rust"})),
+                activity_id: 2,
+            },
+            ToolJob {
+                id: "c".into(),
+                name: "web_find".into(),
+                args: Ok(json!({"id":1,"query":"Rust"})),
+                activity_id: 3,
+            },
+            ToolJob {
+                id: "d".into(),
+                name: "current_time".into(),
+                args: Ok(json!({})),
+                activity_id: 4,
+            },
         ];
         assert_eq!(wave_end(&root, &jobs, 0, 4), 2);
         assert_eq!(wave_end(&root, &jobs, 2, 4), 3);
@@ -5490,9 +5570,15 @@ mod tests {
 
     #[test]
     fn transient_retries_are_limited_to_idempotent_remote_reads() {
-        assert!(retryable_read_tool("web_search", "Error: HTTP 503 temporarily unavailable"));
+        assert!(retryable_read_tool(
+            "web_search",
+            "Error: HTTP 503 temporarily unavailable"
+        ));
         assert!(retryable_read_tool("web_open", "Error: request timed out"));
-        assert!(!retryable_read_tool("run_command", "Error: connection reset"));
+        assert!(!retryable_read_tool(
+            "run_command",
+            "Error: connection reset"
+        ));
         assert!(!retryable_read_tool("write_file", "Error: HTTP 503"));
         assert!(!retryable_read_tool("web_search", "Error: invalid query"));
         assert_eq!(tool_error_category("request timed out"), "timeout");
