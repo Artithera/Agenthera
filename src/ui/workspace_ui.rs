@@ -71,6 +71,29 @@ fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> egu
     response
 }
 
+const AGENT_TOOLS_HEADER_HEIGHT: f32 = 28.0;
+
+fn agent_tools_header_rect(bounds: egui::Rect, open: bool) -> egui::Rect {
+    let height = AGENT_TOOLS_HEADER_HEIGHT.min(bounds.height().max(0.0));
+    let top = if open {
+        bounds.top()
+    } else {
+        bounds.bottom() - height
+    };
+    egui::Rect::from_min_size(
+        egui::pos2(bounds.left(), top),
+        Vec2::new(bounds.width(), height),
+    )
+}
+
+fn agent_tools_top_spacer(available_height: f32, open: bool) -> f32 {
+    if open {
+        0.0
+    } else {
+        (available_height - AGENT_TOOLS_HEADER_HEIGHT).max(0.0)
+    }
+}
+
 fn tool_row(ui: &mut egui::Ui, label: &str, glyph: Glyph, active: bool) -> egui::Response {
     Frame::default()
         .fill(if active { CARD } else { TEXT_BLOCK })
@@ -356,55 +379,135 @@ impl Agenthera {
             _ => self.config.web_browsing || !n.starts_with("web_"),
         };
         let count = self.ide.tools.iter().filter(|(n, _)| enabled(n)).count();
-        egui::CollapsingHeader::new(
-            RichText::new(format!("Agent Tools  ·  {count} enabled")).strong().color(PURPLE),
-        )
-        .id_salt("workspace_agent_tools")
-        .default_open(true)
-        .show(ui, |ui| {
-            let available_height = ui.available_height();
-            egui::ScrollArea::vertical()
-                .id_salt("workspace_agent_tools_content")
-                .max_height(available_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let limit = if self.ide.tools_expanded { usize::MAX } else { 8 };
-                    let tools: Vec<_> = self.ide.tools.iter().take(limit).cloned().collect();
-                    ui.columns(2, |columns| {
-                        for (index, (tool, description)) in tools.iter().enumerate() {
-                            let column = &mut columns[index % 2];
-                            let active = enabled(tool);
-                            let (label, _, glyph) = tool_label(tool, description);
-                            column.push_id(tool, |ui| {
-                                let response = tool_row(ui, label, glyph, active).on_hover_text(description);
-                                if response.clicked() {
-                                    self.ide.tool_detail = if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
-                                        None
+        let id = ui.make_persistent_id("workspace_agent_tools");
+        let mut section =
+            egui::containers::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                true,
+            );
+
+        // Register the click against the header's current position before laying
+        // it out. This lets a collapse move the header to the bottom immediately.
+        let bounds = ui.available_rect_before_wrap();
+        let hit_rect = agent_tools_header_rect(bounds, section.is_open());
+        let arrow_rect = egui::Rect::from_min_size(
+            hit_rect.min,
+            Vec2::new(ui.spacing().indent, hit_rect.height()),
+        );
+        let label_hit_rect = egui::Rect::from_min_max(
+            egui::pos2(arrow_rect.right(), hit_rect.top()),
+            hit_rect.right_bottom(),
+        );
+        let arrow_response = ui.interact(arrow_rect, section.id(), egui::Sense::click());
+        let label_response = ui.interact(
+            label_hit_rect,
+            section.id().with("label"),
+            egui::Sense::click(),
+        );
+        if arrow_response.clicked() || label_response.clicked() {
+            section.toggle(ui);
+        }
+
+        let top_spacer = agent_tools_top_spacer(bounds.height(), section.is_open());
+        if top_spacer > 0.0 {
+            ui.add_space(top_spacer);
+        }
+
+        let (header_rect, header_layout_response) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), AGENT_TOOLS_HEADER_HEIGHT),
+            egui::Sense::hover(),
+        );
+        if arrow_response.hovered() || label_response.hovered() {
+            ui.painter()
+                .rect_filled(header_rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+        }
+        egui::containers::collapsing_header::paint_default_icon(
+            ui,
+            section.openness(ui.ctx()),
+            &arrow_response,
+        );
+        let label_rect = egui::Rect::from_min_max(
+            egui::pos2(header_rect.left() + ui.spacing().indent, header_rect.top()),
+            header_rect.right_bottom(),
+        );
+        let mut header_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(label_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        header_ui.add(
+            egui::Label::new(
+                RichText::new(format!("Agent Tools  ·  {count} enabled"))
+                    .strong()
+                    .color(PURPLE),
+            )
+            .selectable(false),
+        );
+
+        if section.is_open() {
+            section.show_body_indented(&header_layout_response, ui, |ui| {
+                let available_height = ui.available_height().max(1.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("workspace_agent_tools_content")
+                    .max_height(available_height)
+                    .min_scrolled_height(available_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let limit = if self.ide.tools_expanded {
+                            usize::MAX
+                        } else {
+                            8
+                        };
+                        let tools: Vec<_> = self.ide.tools.iter().take(limit).cloned().collect();
+                        ui.columns(2, |columns| {
+                            for (index, (tool, description)) in tools.iter().enumerate() {
+                                let column = &mut columns[index % 2];
+                                let active = enabled(tool);
+                                let (label, _, glyph) = tool_label(tool, description);
+                                column.push_id(tool, |ui| {
+                                    let response = tool_row(ui, label, glyph, active)
+                                        .on_hover_text(description);
+                                    if response.clicked() {
+                                        self.ide.tool_detail = if self.ide.tool_detail.as_deref()
+                                            == Some(tool.as_str())
+                                        {
+                                            None
+                                        } else {
+                                            Some(tool.clone())
+                                        };
+                                    }
+                                    if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(description).size(11.0).color(MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                });
+                            }
+                        });
+                        if self.ide.tools.len() > 8
+                            && ui
+                                .add_sized(
+                                    [ui.available_width(), 24.0],
+                                    egui::Button::new(if self.ide.tools_expanded {
+                                        "Show fewer tools  ▴"
                                     } else {
-                                        Some(tool.clone())
-                                    };
-                                }
-                                if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
-                                    ui.add(egui::Label::new(RichText::new(description).size(11.0).color(MUTED)).wrap());
-                                }
-                                ui.add_space(4.0);
-                            });
+                                        "View all tools  ▾"
+                                    }),
+                                )
+                                .clicked()
+                        {
+                            self.ide.tools_expanded = !self.ide.tools_expanded;
                         }
                     });
-                    if self.ide.tools.len() > 8
-                        && ui.add_sized(
-                            [ui.available_width(), 24.0],
-                            egui::Button::new(if self.ide.tools_expanded {
-                                "Show fewer tools  ▴"
-                            } else {
-                                "View all tools  ▾"
-                            }),
-                        ).clicked()
-                    {
-                        self.ide.tools_expanded = !self.ide.tools_expanded;
-                    }
-                });
-        });
+            });
+        } else {
+            section.store(ui.ctx());
+        }
     }
 
     fn workspace_history(&mut self, ui: &mut egui::Ui) {
@@ -856,6 +959,37 @@ mod interaction_tests {
     use super::*;
     use crate::ui::ui_test_support::{frame, pointer_button};
 
+    fn agent_tools_layout_fixture(
+        ui: &mut egui::Ui,
+        open: bool,
+    ) -> (egui::Rect, egui::Rect, Option<egui::Rect>) {
+        let bounds = ui.available_rect_before_wrap();
+        let spacer = agent_tools_top_spacer(bounds.height(), open);
+        if spacer > 0.0 {
+            ui.add_space(spacer);
+        }
+        let (header, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), AGENT_TOOLS_HEADER_HEIGHT),
+            egui::Sense::hover(),
+        );
+        let body = if open {
+            let height = ui.available_height().max(1.0);
+            Some(
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.allocate_space(Vec2::new(ui.available_width(), height * 2.0));
+                    })
+                    .inner_rect,
+            )
+        } else {
+            None
+        };
+        (bounds, header, body)
+    }
+
     fn title_bar_fixture(ui: &mut egui::Ui) -> (egui::Response, egui::Response) {
         egui::Panel::top("test_title_bar")
             .resizable(false)
@@ -869,6 +1003,45 @@ mod interaction_tests {
                 }).inner;
                 (title, button)
             }).inner
+    }
+
+    #[test]
+    fn expanded_agent_tools_body_fills_remaining_section_height() {
+        let ctx = egui::Context::default();
+        let (bounds, header, body) = frame(&ctx, vec![], |ui| agent_tools_layout_fixture(ui, true));
+        let body = body.expect("expanded Agent Tools should allocate a body");
+        assert!((header.top() - bounds.top()).abs() < 1.0);
+        assert!(body.top() >= header.bottom());
+        assert!(
+            (body.bottom() - bounds.bottom()).abs() < 2.0,
+            "expanded body should reach the bottom of its section: body={body:?}, bounds={bounds:?}"
+        );
+    }
+
+    #[test]
+    fn collapsed_agent_tools_header_sits_at_section_bottom() {
+        let ctx = egui::Context::default();
+        let (bounds, header, body) =
+            frame(&ctx, vec![], |ui| agent_tools_layout_fixture(ui, false));
+        assert!(
+            body.is_none(),
+            "collapsed Agent Tools should not retain a body"
+        );
+        assert!(
+            (header.bottom() - bounds.bottom()).abs() < 1.0,
+            "collapsed header should sit at the bottom of its section: header={header:?}, bounds={bounds:?}"
+        );
+    }
+
+    #[test]
+    fn agent_tools_header_hit_region_tracks_open_and_closed_position() {
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(280.0, 320.0));
+        let expanded = agent_tools_header_rect(bounds, true);
+        let collapsed = agent_tools_header_rect(bounds, false);
+        assert!((expanded.top() - bounds.top()).abs() < f32::EPSILON);
+        assert!((collapsed.bottom() - bounds.bottom()).abs() < f32::EPSILON);
+        assert_eq!(expanded.height(), AGENT_TOOLS_HEADER_HEIGHT);
+        assert_eq!(collapsed.height(), AGENT_TOOLS_HEADER_HEIGHT);
     }
 
     #[test]
