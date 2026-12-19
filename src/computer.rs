@@ -1735,31 +1735,65 @@ fn enumerate_accessible_targets(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|error| format!("Could not start Windows UI Automation: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("Windows UI Automation stdout pipe is unavailable.")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or("Windows UI Automation stderr pipe is unavailable.")?;
+    // Drain both pipes concurrently so a larger accessibility tree cannot fill
+    // the OS pipe buffer and block PowerShell before it exits.
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stdout, &mut bytes).map(|_| bytes)
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stderr, &mut bytes).map(|_| bytes)
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    let status = loop {
         if let Err(error) = check(shared) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
             return Err(error);
         }
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err("Windows UI Automation exceeded its 5 second time limit. The target application may not be responding to accessibility queries.".into());
             }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(format!("Could not monitor Windows UI Automation: {error}"));
             }
         }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("Could not collect Windows UI Automation output: {error}"))?;
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| "Windows UI Automation stdout reader panicked.")?
+        .map_err(|error| format!("Could not read Windows UI Automation stdout: {error}"))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "Windows UI Automation stderr reader panicked.")?
+        .map_err(|error| format!("Could not read Windows UI Automation stderr: {error}"))?;
+    let output = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
     check(shared)?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
