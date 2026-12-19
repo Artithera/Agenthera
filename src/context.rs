@@ -62,11 +62,13 @@ impl Context {
         // prompt. Reserve more conservatively on the bounded retry.
         self.scale = self.scale.saturating_mul(115).div_ceil(100).min(8000);
     }
-    pub fn observe(&mut self, estimated: u64, total: u64, completion: Option<u64>) {
-        if let Some(completion) = completion {
-            let actual = total.saturating_sub(completion);
-            if estimated > 0 && actual > 0 {
-                self.scale = self.scale.saturating_mul(actual).div_ceil(estimated).clamp(250, 8000);
+    pub fn observe(&mut self, estimated: u64, total: u64, completion: Option<u64>, calibrate: bool) {
+        if calibrate {
+            if let Some(completion) = completion {
+                let actual = total.saturating_sub(completion);
+                if estimated > 0 && actual > 0 {
+                    self.scale = self.scale.saturating_mul(actual).div_ceil(estimated).clamp(250, 8000);
+                }
             }
         }
         if total >= self.capacity * 95 / 100 { self.force = true; }
@@ -227,10 +229,22 @@ mod tests {
         ];
         let mut context = Context::new(32768, &messages, None);
         let before = context.tokens(60_000);
-        context.observe(before, 10_800, Some(100));
+        context.observe(before, 10_800, Some(100), true);
         let after = context.tokens(60_000);
         assert!(after < before);
         assert!(after.abs_diff(10_700) < 100);
+    }
+
+    #[test]
+    fn image_token_overhead_does_not_contaminate_text_estimator_calibration() {
+        let messages = vec![
+            json!({"role":"system","content":"policy"}),
+            json!({"role":"user","content":"objective"}),
+        ];
+        let mut context = Context::new(32768, &messages, None);
+        let before = context.tokens(60_000);
+        context.observe(before, 20_000, Some(100), false);
+        assert_eq!(context.tokens(60_000), before);
     }
 
     #[test]

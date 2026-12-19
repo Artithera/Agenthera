@@ -852,6 +852,7 @@ fn run(
             request["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":format!("[Agenthera runtime feedback; continue the original objective]\n{reminder}")}));
         }
         let remaining = context.remaining_output(prompt);
+        let prompt_has_image = preview.is_some();
         if let Some((id, image)) = &preview {
             request["messages"].as_array_mut().unwrap().push(screenshot::image_message(image));
             let _ = tx.send(Event::ScreenshotVision { id: *id, detail: format!("Sending image to model (round {round})") });
@@ -1005,10 +1006,10 @@ fn run(
         if let Some(input) = metrics.input {
             let generated = metrics.generated.unwrap_or(0);
             let total = input.saturating_add(generated);
-            context.observe(prompt, total, Some(generated));
+            context.observe(prompt, total, Some(generated), !prompt_has_image);
             let _ = tx.send(Event::Context { used: total, capacity: capacity as u64, estimated: false, compactions: context.count() });
         } else if let Some(total) = completion.usage {
-            context.observe(prompt, total, completion.completion_tokens);
+            context.observe(prompt, total, completion.completion_tokens, !prompt_has_image);
             let _ = tx.send(Event::Context { used: total, capacity: capacity as u64, estimated: false, compactions: context.count() });
         }
         let recovering = completion.length_limited || completion.interrupted.is_some();
