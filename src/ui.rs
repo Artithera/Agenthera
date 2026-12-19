@@ -1983,8 +1983,16 @@ fn review_activity(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &mut
 
 fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) -> Option<egui::ColorImage> {
     if tool.name == "computer" {
-        muted(ui, "Latest Computer Use screenshot is open in the center preview.");
-        muted(ui, tool.screenshot_vision.as_deref().unwrap_or("Waiting for the latest screenshot."));
+        muted(
+            ui,
+            "Latest Computer Use screenshot is open in the center preview.",
+        );
+        muted(
+            ui,
+            tool.screenshot_vision
+                .as_deref()
+                .unwrap_or("Waiting for the latest screenshot."),
+        );
         return None;
     }
     let Some(artifact) = &tool.screenshot_artifact else {
@@ -2022,13 +2030,19 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) -> Option<egui:
         ));
     }
     if let Some(texture) = tool.screenshots.first() {
-        muted(ui, format!("Browser screenshot · {} × {}", dimensions[0], dimensions[1]));
+        muted(
+            ui,
+            format!("Browser screenshot · {} × {}", dimensions[0], dimensions[1]),
+        );
         let original = Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
-        let scale = (ui.available_width().max(1.0) / original.x).min(720.0 / original.y).min(1.0);
+        let scale = (ui.available_width().max(1.0) / original.x)
+            .min(720.0 / original.y)
+            .min(1.0);
         let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
         if ui.is_rect_visible(rect) {
             ui.painter().image(
-                texture.id(), rect,
+                texture.id(),
+                rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
