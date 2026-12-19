@@ -615,7 +615,7 @@ mod computer_tool_tests {
         assert!(instructions.contains("one orientation composite"));
         assert!(instructions.contains("composite is for inspection only"));
         assert!(instructions.contains("UI Automation"));
-        assert!(instructions.contains("action=click_target"));
+        assert!(instructions.contains("then use click_target"));
         assert!(instructions.contains("complete visible rectangle as bounds"));
         assert!(instructions.contains("isolated app client area"));
         assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
@@ -5851,7 +5851,7 @@ mod tests {
         assert!(description.contains("per-monitor DPI aware"));
         assert!(description.contains("one orientation composite"));
         assert!(description.contains("composite is for inspection only"));
-        assert!(description.contains("capture the chosen display at native resolution"));
+        assert!(description.contains("native-resolution screenshot before precise interaction"));
         assert!(description.contains("without monitor to capture"));
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
