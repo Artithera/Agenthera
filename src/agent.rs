@@ -1226,6 +1226,7 @@ struct TurnWork {
     web_pages: std::collections::VecDeque<(u64, String)>,
     invalid_commands: std::collections::HashMap<String, String>,
     invalid_computer_actions: std::collections::HashMap<String, (Option<u64>, String)>,
+    last_computer_click: Option<String>,
     missing_paths: std::collections::HashSet<String>,
     recovery: String,
     stalled: usize,
@@ -1334,6 +1335,35 @@ impl TurnWork {
                     .retain(|_, (failed_monitor, _)| *failed_monitor != Some(monitor));
             }
         }
+    }
+
+    fn computer_click_key(job: &ToolJob) -> Option<String> {
+        if job.name != "computer" { return None; }
+        let args = job.args.as_ref().ok()?;
+        let action = args["action"].as_str()?;
+        if !matches!(action, "click" | "double_click" | "right_click") { return None; }
+        let target = if let Some(window) = args["window_id"].as_str() {
+            format!("window:{window}")
+        } else if let Some(monitor) = args["monitor"].as_u64() {
+            format!("monitor:{monitor}")
+        } else {
+            "default-target".to_owned()
+        };
+        let x = args["x"].as_i64()?;
+        let y = args["y"].as_i64()?;
+        let button = if action == "right_click" {
+            "right"
+        } else {
+            args["button"].as_str().unwrap_or("left")
+        };
+        Some(blake3::hash(format!("{target}\0{action}\0{x}\0{y}\0{button}").as_bytes()).to_hex().to_string())
+    }
+
+    fn repeated_computer_click(&self, job: &ToolJob) -> Option<String> {
+        let key = Self::computer_click_key(job)?;
+        (self.last_computer_click.as_ref() == Some(&key)).then(|| {
+            "Repeated desktop click was not executed. The same target and coordinates were already clicked in the preceding action. Inspect the returned post-action screenshot; call view or obtain a genuinely fresh screenshot to re-identify the current control before clicking again. Use double_click for an intentional double-click.".to_owned()
+        })
     }
 
     fn repeated_computer_failure(&self, job: &ToolJob) -> Option<String> {
@@ -1481,6 +1511,7 @@ impl TurnWork {
         for (i, job) in jobs.iter().enumerate() {
             check_cancel(cancel)?;
             let duplicate_computer = Self::duplicate_computer_action(job, &mut computer_actions);
+            let repeated_click = self.repeated_computer_click(job);
             let rejected_file = !self.rejected_live_paths.is_empty() && crate::editing::is_mutation(&job.name)
                 && file_access(root, job).is_some_and(|access| self.rejected_live_paths.contains(&access.path));
             let denied = !self.denied.is_empty() && Self::key(job).is_some_and(|key| self.denied.contains(&key));
@@ -1500,6 +1531,8 @@ impl TurnWork {
                 });
             let skip = if duplicate_computer {
                 Some(("Repeated duplicate desktop action was not executed. Each desktop action must be based on the result of the preceding action.".to_owned(), false))
+            } else if let Some(repeated_click) = repeated_click {
+                Some((repeated_click, false))
             } else if rejected_file { Some(("Repeated denied action: the user rejected a live edit of this file. Wait for a new user instruction before editing it.".to_owned(), false)) }
                 else if denied { Some(("Repeated denied action: review or user approval was denied earlier in this turn. Do not request the same operation again.".to_owned(), false)) }
                 else if missing {
@@ -1553,6 +1586,16 @@ impl TurnWork {
             let Some(key) = Self::key(job) else { continue };
             let output = result.message["content"].as_str().unwrap_or("");
             if job.name == "computer" {
+                if result.success {
+                    let action = job.args.as_ref().ok().and_then(|args| args["action"].as_str()).unwrap_or("");
+                    if let Some(key) = Self::computer_click_key(job) {
+                        self.last_computer_click = Some(key);
+                    } else if matches!(action, "view" | "screenshot" | "window" | "monitors")
+                        && result.image.is_some()
+                    {
+                        self.last_computer_click = None;
+                    }
+                }
                 if output.starts_with("Repeated failed desktop action") {
                     recovery = Some(if is_stale_application_window_error(output) {
                         STALE_APPLICATION_WINDOW_RECOVERY.to_owned()
@@ -5647,6 +5690,36 @@ mod tests {
                 .unwrap_err()
                 .contains("must be an object")
         );
+    }
+
+    #[test]
+    fn repeated_click_requires_a_fresh_visual_retarget() {
+        let make_job = |id: &str, action: &str, x: u64| ToolJob {
+            id: id.into(),
+            name: "computer".into(),
+            args: Ok(json!({"action":action,"monitor":1,"x":x,"y":320})),
+            activity_id: 1,
+        };
+        let first = make_job("first", "click", 637);
+        let same = make_job("same", "click", 637);
+        let different = make_job("different", "click", 638);
+        let mut work = TurnWork::default();
+        work.last_computer_click = TurnWork::computer_click_key(&first);
+        assert!(work.repeated_computer_click(&same).is_some());
+        assert!(work.repeated_computer_click(&different).is_none());
+
+        let double = make_job("double", "double_click", 637);
+        assert!(work.repeated_computer_click(&double).is_none());
+
+        let view = make_job("view", "view", 637);
+        let result = JobResult {
+            message: json!({"content":"Zoomed view"}),
+            success: true,
+            image: Some(screenshot::Preview::test_image()),
+        };
+        work.observe(std::slice::from_ref(&view), std::slice::from_ref(&result));
+        assert!(work.last_computer_click.is_none());
+        assert!(work.repeated_computer_click(&same).is_none());
     }
 
     #[test]
