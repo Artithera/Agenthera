@@ -482,9 +482,9 @@ fn tools() -> Vec<Value> {
         tool("search_files", "Locate symbols, text or references across files. Literal, not regex. Read matches before editing; skips sensitive/generated paths.",
             json!({"path":path,"query":{"type":"string","description":"Nonempty single-line literal."},"extension":{"type":"string","description":"Optional extension, e.g. rs."},"case_sensitive":{"type":"boolean","default":true},"max_results":{"type":"integer","minimum":1,"maximum":100}}), &["path","query"]),
 
-        tool("live_edit", "Edit an existing file in a streamed buffer. Provide path and a concrete natural-language instruction, not replacement JSON. Auto uses the safer incremental protocol. For incremental strategy, the generated response itself MUST be strict JSON objects, one per line, with start/end/text; example: {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. No Markdown fences, prose or arrays. Ranges are one-based half-open against the original snapshot. Full is an explicit opt-in only for an intentional complete-file rewrite of at most 2,400 bytes, with no selected line range; never use it for localized changes or simply because a file fits the context. Validated edits are automatically saved after candidate validation and an unchanged original file revision check; sensitive file reads may still require approval.",
+        tool("live_edit", "Edit an existing file in a streamed buffer. Provide path and a concrete natural-language instruction, not replacement JSON. Auto uses the safer incremental protocol. For incremental strategy, the generated response itself MUST be strict JSON objects, one per line, with start/end/text; example: {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. No Markdown fences, prose or arrays. Ranges are one-based half-open against the original snapshot. Full is an explicit opt-in only when the instruction itself explicitly asks to rewrite the entire file or document, the file is at most 2,400 bytes, and no line range is selected; never use it for localized changes or simply because a file fits the context. Validated edits are automatically saved after candidate validation and an unchanged original file revision check; sensitive file reads may still require approval.",
             json!({"path":path,"instruction":{"type":"string","description":"Concrete change to make in this existing file. This is an instruction to Agenthera, not the JSON edit payload."},
-                "strategy":{"type":"string","enum":["auto","full","incremental"],"description":"Default auto (incremental). Use full only for an intentional complete-file rewrite of a file no larger than 2,400 bytes, with no selected line range. Do not use full for localized edits."},
+                "strategy":{"type":"string","enum":["auto","full","incremental"],"description":"Default auto (incremental). Full requires the instruction to explicitly request rewriting the entire file or document, a file no larger than 2,400 bytes, and no selected line range. Do not use full for localized edits."},
                 "start_line":{"type":"integer","minimum":1,"description":"Optional first original source line to include."},
                 "end_line":{"type":"integer","minimum":1,"description":"Optional last original source line to include, inclusive."}}), &["path","instruction"]),
         tool("write_file", "Create a new file and missing parent directories (512 KiB max). This tool never overwrites. Before creating, use list_files when existence is uncertain. If the target exists, read_file it and use live_edit to make the change; never retry write_file for an existing path. Provide path, language, and exactly one of content or instruction.",
@@ -838,7 +838,7 @@ fn run(
     // Socket read/write limits instead apply to inactivity, not elapsed generation.
     let http = model_http(Duration::from_secs(config.timeout_secs.clamp(30, 3600)));
     let edit_guidance = if cfg!(windows) {
-        "Use live_edit for every existing-file change; provide a natural-language instruction. Auto is incremental. Reserve strategy=full for an intentional complete-file rewrite of at most 2,400 bytes, without a selected line range; never use full for a localized edit. Validated edits are automatically saved."
+        "Use live_edit for every existing-file change; provide a natural-language instruction. Auto is incremental. Strategy=full is allowed only when the instruction explicitly requests rewriting the entire file or document, the file is at most 2,400 bytes, and no line range is selected; never use full for a localized edit. Validated edits are automatically saved."
     } else {
         "Existing files are read-only on this platform. Do not attempt to edit them; write_file is only for new files."
     };
@@ -1433,12 +1433,20 @@ const EXISTING_FILE_RECOVERY: &str =
     "write_file is create-only and did not overwrite the existing file. Read the exact target with read_file, then use live_edit with a concrete natural-language instruction. Do not call write_file again for this path.";
 
 const MALFORMED_LIVE_EDIT_RECOVERY: &str =
-    "The previous live_edit failed while parsing the model's incremental output; its preview was not committed to disk. Do not repeat the same failed call unchanged. First read_file to confirm the current disk source. Retry through live_edit with a natural-language instruction, not replacement JSON. Strategy=auto defaults to incremental and is preferred for localized changes; the generated response must contain only JSON objects, one per line, each with start, end and text, for example {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. Full is only for a deliberate complete-file rewrite of at most 2,400 bytes without a selected line range. Do not switch to full merely because the file fits the context. Validated live edits save automatically.";
+    "The previous live_edit failed while parsing the model's incremental output; its preview was not committed to disk. Do not repeat the same failed call unchanged. First read_file to confirm the current disk source. Retry through live_edit with a natural-language instruction, not replacement JSON. Strategy=auto defaults to incremental and is preferred for localized changes; the generated response must contain only JSON objects, one per line, each with start, end and text, for example {\\\"start\\\":12,\\\"end\\\":13,\\\"text\\\":\\\"    let value = 1;\\\\n\\\"}. Full is only for a deliberate complete-file rewrite explicitly requested by the instruction, of at most 2,400 bytes and without a selected line range. Do not switch to full merely because the file fits the context. Validated live edits save automatically.";
+
+const FULL_STRATEGY_RECOVERY: &str =
+    "Full strategy was rejected because the instruction did not explicitly request a complete-file rewrite or the file exceeds the full-strategy constraints. Retry the same natural-language task with strategy=auto (incremental); do not restate or regenerate the entire file. The model's incremental response must contain only JSON objects with start, end and text.";
 
 fn file_tool_recovery(name: &str, success: bool, output: &str) -> Option<&'static str> {
     if success { return None; }
     match name {
         "write_file" if output.contains("File already exists.") => Some(EXISTING_FILE_RECOVERY),
+        "live_edit" if output.contains("Full strategy requires the instruction")
+            || output.contains("Full editing is reserved for explicit complete-file rewrites") =>
+        {
+            Some(FULL_STRATEGY_RECOVERY)
+        }
         "live_edit" if [
             "Expected a JSON edit object.",
             "Invalid incremental edit:",
@@ -6145,8 +6153,16 @@ mod tests {
         assert!(malformed.contains("natural-language instruction"));
         assert!(malformed.contains("start, end and text"));
         assert!(malformed.contains("Strategy=auto defaults to incremental"));
-        assert!(malformed.contains("deliberate complete-file rewrite of at most 2,400 bytes"));
+        assert!(malformed.contains("deliberate complete-file rewrite explicitly requested"));
         assert!(!malformed.contains("If the whole file fits"));
+
+        let full_strategy = file_tool_recovery(
+            "live_edit",
+            false,
+            "Error: Full strategy requires the instruction to explicitly request rewriting the entire file or document.",
+        ).unwrap();
+        assert!(full_strategy.contains("strategy=auto (incremental)"));
+        assert!(full_strategy.contains("do not restate or regenerate the entire file"));
         assert!(file_tool_recovery("live_edit", true, "Edited file").is_none());
         assert!(file_tool_recovery("live_edit", false, "User denied approval.").is_none());
     }
@@ -6204,6 +6220,7 @@ mod tests {
         let live_description = live_edit["function"]["description"].as_str().unwrap();
         assert!(live_description.contains("Auto uses the safer incremental protocol"));
         assert!(live_description.contains("Full is an explicit opt-in"));
+        assert!(live_description.contains("instruction itself explicitly asks to rewrite the entire file"));
         assert!(live_edit["function"]["parameters"]["properties"]["strategy"]["description"]
             .as_str().unwrap().contains("2,400 bytes"));
         let read = tools.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
