@@ -1433,7 +1433,7 @@ const EXISTING_FILE_RECOVERY: &str =
     "write_file is create-only and did not overwrite the existing file. Read the exact target with read_file, then use live_edit with a concrete natural-language instruction. Do not call write_file again for this path.";
 
 const MALFORMED_LIVE_EDIT_RECOVERY: &str =
-    "The previous live_edit failed while parsing the model's incremental output; its preview was not committed to disk. Do not repeat the same failed call unchanged. First read_file to confirm the current disk source. Retry through live_edit with a natural-language instruction, not replacement JSON; if using incremental strategy, the generated response must contain only JSON objects, one per line, each with start, end and text, for example {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. If the whole file fits, strategy=full avoids the incremental JSON protocol. Validated live edits save automatically.";
+    "The previous live_edit failed while parsing the model's incremental output; its preview was not committed to disk. Do not repeat the same failed call unchanged. First read_file to confirm the current disk source. Retry through live_edit with a natural-language instruction, not replacement JSON. Strategy=auto defaults to incremental and is preferred for localized changes; the generated response must contain only JSON objects, one per line, each with start, end and text, for example {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. Full is only for a deliberate complete-file rewrite of at most 2,400 bytes without a selected line range. Do not switch to full merely because the file fits the context. Validated live edits save automatically.";
 
 fn file_tool_recovery(name: &str, success: bool, output: &str) -> Option<&'static str> {
     if success { return None; }
@@ -6144,6 +6144,9 @@ mod tests {
         assert!(malformed.contains("preview was not committed"));
         assert!(malformed.contains("natural-language instruction"));
         assert!(malformed.contains("start, end and text"));
+        assert!(malformed.contains("Strategy=auto defaults to incremental"));
+        assert!(malformed.contains("deliberate complete-file rewrite of at most 2,400 bytes"));
+        assert!(!malformed.contains("If the whole file fits"));
         assert!(file_tool_recovery("live_edit", true, "Edited file").is_none());
         assert!(file_tool_recovery("live_edit", false, "User denied approval.").is_none());
     }
