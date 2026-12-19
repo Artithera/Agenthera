@@ -60,10 +60,22 @@ fn parse(text: &str) -> Result<Verdict, String> {
 
 // The main agent finishes its generation before spawning this independent worker.
 // Reuse the loaded model, but never its messages, system prompt, tools or KV state.
-pub fn spawn(
-    config: &Config, root: &Path, program: &str, args: &[String],
-    objective: &str, cwd: &Path, local: &Assessment, execution_plan: &str, cancel: &AtomicBool, id: u64, events: mpsc::SyncSender<Event>,
-) -> Result<ResultData, String> {
+pub struct ReviewRequest<'a> {
+    pub config: &'a Config,
+    pub root: &'a Path,
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub objective: &'a str,
+    pub cwd: &'a Path,
+    pub local: &'a Assessment,
+    pub execution_plan: &'a str,
+    pub cancel: &'a AtomicBool,
+    pub id: u64,
+    pub events: mpsc::SyncSender<Event>,
+}
+
+pub fn spawn(request: ReviewRequest<'_>) -> Result<ResultData, String> {
+    let ReviewRequest { config, root, program, args, objective, cwd, local, execution_plan, cancel, id, events } = request;
     if cancel.load(Ordering::Relaxed) { return Err("Task cancelled.".into()); }
     let payload = json!({
         "objective": crate::context::excerpt(objective, 3000),
