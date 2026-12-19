@@ -276,6 +276,24 @@ pub(crate) struct EmbeddingConfig {
     pub api_key: Option<String>,
 }
 
+pub(crate) fn embedding_config(config: &crate::agent::Config) -> EmbeddingConfig {
+    let model = if config.context_embedding_model.trim().is_empty() {
+        config.model.clone()
+    } else {
+        config.context_embedding_model.trim().to_owned()
+    };
+    let api_key = if config.managed {
+        config.api_key.clone()
+    } else {
+        std::env::var("AGENTHERA_API_KEY").ok()
+    };
+    EmbeddingConfig {
+        endpoint: config.endpoint.clone(),
+        model,
+        api_key,
+    }
+}
+
 impl EmbeddingConfig {
     fn provider(&self) -> String {
         format!("{}|{}", self.endpoint.trim_end_matches('/'), self.model)
