@@ -1,8 +1,8 @@
 name: One time Rust formatting
 on:
-  push:
+  pull_request:
     branches:
-      - feat/computer-use-app-targeting
+      - main
 permissions:
   contents: write
 jobs:
