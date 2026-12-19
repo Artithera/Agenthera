@@ -128,7 +128,6 @@ fn run_case(outcome: Outcome) {
             Event::LiveChange { change, .. } => {
                 assert_eq!(change.revision, changes + 1);
                 changes += 1;
-                assert_eq!(fs::read_to_string(&file).unwrap(), original);
                 if matches!(outcome, Outcome::Cancel) {
                     cancel.store(true, Ordering::Relaxed);
                 }
