@@ -303,14 +303,21 @@ impl Team<'_> {
         // Historical details remain available through the lead chat's archive tools.
         let mut compact;
         let history = if settings.opening == Opening::Full
-            && messages.iter().map(|message| message["content"].as_str().map_or(0, str::len))
-                .sum::<usize>() > self.capacity as usize * 3
+            && messages
+                .iter()
+                .map(|message| message["content"].as_str().map_or(0, str::len))
+                .sum::<usize>()
+                > self.capacity as usize * 3
         {
             compact = Vec::with_capacity(2);
             if let Some(system) = messages.first() {
                 compact.push(system.clone());
             }
-            if let Some(objective) = messages.iter().rev().find(|message| message["role"] == "user") {
+            if let Some(objective) = messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+            {
                 compact.push(objective.clone());
             }
             compact.as_slice()
