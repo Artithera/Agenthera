@@ -380,7 +380,7 @@ fn map_image_point(monitor: &Monitor, image_size: (u32, u32), x: i32, y: i32) ->
         return Err("Monitor or screenshot dimensions are invalid.".into());
     }
     if x < 0 || y < 0 || x as u32 >= image_size.0 || y as u32 >= image_size.1 {
-        return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} image bounds {}x{}.", monitor.index, image_size.0, image_size.1));
+        return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} screenshot bounds {}x{} (valid x=0..{}, y=0..{}). Native resolution is {}x{}; native display pixels and global desktop coordinates are not valid tool coordinates. No desktop input was sent. Reinspect the latest screenshot and use its pixel coordinates.", monitor.index, image_size.0, image_size.1, image_size.0 - 1, image_size.1 - 1, monitor.width, monitor.height));
     }
     // Model coordinates identify a screenshot pixel. Map its center rather
     // than its upper-left edge so fractional downscaling does not bias clicks.
@@ -962,6 +962,16 @@ mod tests {
         assert_eq!(bottom_right, (638, 1258));
         assert!(bottom_right.0 < monitor.x + monitor.width);
         assert!(bottom_right.1 < monitor.y + monitor.height);
+    }
+
+    #[test]
+    fn out_of_bounds_error_distinguishes_screenshot_and_native_coordinates() {
+        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        let error = map_image_point(&monitor, (1024, 576), 25, 970).unwrap_err();
+        assert!(error.contains("screenshot bounds 1024x576"));
+        assert!(error.contains("valid x=0..1023, y=0..575"));
+        assert!(error.contains("Native resolution is 1920x1080"));
+        assert!(error.contains("No desktop input was sent"));
     }
 
     #[test]
