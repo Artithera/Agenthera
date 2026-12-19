@@ -2024,11 +2024,14 @@ fn accessible_target_rect(target: &AccessibleTarget) -> Option<(i32, i32, i32, i
     (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
 }
 
+type PixelRect = (i32, i32, i32, i32);
+type MappedPixelRects = (PixelRect, PixelRect);
+
 fn clip_desktop_rect_to_viewport(
     monitor: &Monitor,
     frame: ViewportFrame,
-    rect: (i32, i32, i32, i32),
-) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
+    rect: PixelRect,
+) -> Option<MappedPixelRects> {
     let (x, y, width, height) = rect;
     if width <= 0 || height <= 0 || frame.region.width == 0 || frame.region.height == 0 {
         return None;
@@ -2099,7 +2102,7 @@ fn format_accessible_targets(
                 format!("automation_id={}", target.automation_id)
             }
         } else {
-            target.name.replace('\r', " ").replace('\n', " ")
+            target.name.replace(['\r', '\n'], " ")
         };
         lines.push(format!(
             "target_id={id} | role={} | name={:?} | AutomationId={:?} | bounds=({x},{y}) {width}x{height} | center=({},{}) | direct_action={}",
