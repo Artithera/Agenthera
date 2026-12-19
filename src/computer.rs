@@ -32,10 +32,6 @@ struct Monitor {
 }
 
 impl Monitor {
-    fn is_application_window(&self) -> bool {
-        self.name.starts_with("window:")
-    }
-
     fn is_virtual_desktop_overview(&self) -> bool {
         matches!(
             self.name.as_str(),

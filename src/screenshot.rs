@@ -209,6 +209,7 @@ impl ScreenshotArtifact {
 
 // Attached to just the next request. Never put encoded pixels into tool text,
 // workspace checkpoints or the context compactor. Local history stores a separate attachment.
+#[cfg(test)]
 pub fn image_message(preview: &Preview) -> Value {
     image_messages(&[("Tool screenshot".into(), preview)])
 }
