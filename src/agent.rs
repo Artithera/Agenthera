@@ -5946,20 +5946,20 @@ mod tests {
     }
 
     #[test]
-    fn stale_application_window_errors_require_window_inventory_recovery() {
+    fn stale_application_window_errors_offer_desktop_or_window_recovery() {
         let diagnostic = "Application window ID \"0x20422\" is no longer available. Call computer(action=\"windows\") and select a current window_id.";
         assert_eq!(tool_error_category(diagnostic), ToolFailureCategory::NotFound);
 
         let formatted = format_tool_error("computer", diagnostic);
         assert!(formatted.contains("category=not_found"));
         assert!(formatted.contains("computer(action=\"windows\")"));
-        assert!(formatted.contains("no window_id or monitor"));
-        assert!(formatted.contains("current ID"));
-        assert!(formatted.contains("Do not switch to monitor screenshots"));
+        assert!(formatted.contains("computer(action=\"monitors\")"));
+        assert!(formatted.contains("Recover to the full desktop"));
+        assert!(formatted.contains("Never reuse the stale ID"));
     }
 
     #[test]
-    fn repeated_stale_window_action_requires_inventory_not_monitor_screenshot() {
+    fn repeated_stale_window_action_offers_full_desktop_recovery() {
         let job = ToolJob {
             id: "stale-window".into(),
             name: "computer".into(),
@@ -5974,12 +5974,13 @@ mod tests {
 
         let recovery = work.repeated_computer_failure(&job).unwrap();
         assert!(recovery.contains("computer(action=\"windows\")"));
-        assert!(recovery.contains("no window_id or monitor"));
-        assert!(recovery.contains("Do not switch to monitor screenshots"));
+        assert!(recovery.contains("computer(action=\"monitors\")"));
+        assert!(recovery.contains("Recover to the full desktop"));
+        assert!(recovery.contains("Never reuse the stale ID"));
     }
 
     #[test]
-    fn observing_stale_window_failure_sets_application_discovery_recovery() {
+    fn observing_stale_window_failure_sets_desktop_recovery() {
         let job = ToolJob {
             id: "stale-window".into(),
             name: "computer".into(),
@@ -5995,8 +5996,9 @@ mod tests {
         let mut work = TurnWork::default();
         work.observe(std::slice::from_ref(&job), std::slice::from_ref(&result));
         assert!(work.recovery.contains("computer(action=\"windows\")"));
-        assert!(work.recovery.contains("no window_id or monitor"));
-        assert!(!work.recovery.contains("monitor report"));
+        assert!(work.recovery.contains("computer(action=\"monitors\")"));
+        assert!(work.recovery.contains("Recover to the full desktop"));
+        assert!(work.recovery.contains("Never reuse the stale ID"));
     }
 
     #[test]
