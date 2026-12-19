@@ -65,15 +65,15 @@ impl Context {
     pub fn observe(&mut self, estimated: u64, total: u64, completion: Option<u64>) {
         if let Some(completion) = completion {
             let actual = total.saturating_sub(completion);
-            if estimated > 0 && actual > estimated {
-                self.scale = self.scale.saturating_mul(actual).div_ceil(estimated).clamp(1000, 8000);
+            if estimated > 0 && actual > 0 {
+                self.scale = self.scale.saturating_mul(actual).div_ceil(estimated).clamp(250, 8000);
             }
         }
         if total >= self.capacity * 95 / 100 { self.force = true; }
     }
     fn tokens(&self, bytes: u64) -> u64 {
         // Calibrate serialized bytes against provider usage.
-        (bytes.div_ceil(3) + 64).saturating_mul(self.scale).div_ceil(1000)
+        (bytes.div_ceil(4) + 64).saturating_mul(self.scale).div_ceil(1000)
     }
     fn reserve(&self, requested: Option<u32>) -> u64 {
         let preferred = (self.capacity / 4).clamp(64, 2048);
@@ -219,6 +219,20 @@ mod tests {
         assert!(context.prepare(&mut messages, &[], Some(512), 0).is_ok());
         assert_eq!(context.count(), 2);
     }
+    #[test]
+    fn measured_prompt_usage_calibrates_overestimates_downward() {
+        let messages = vec![
+            json!({"role":"system","content":"policy"}),
+            json!({"role":"user","content":"objective"}),
+        ];
+        let mut context = Context::new(32768, &messages, None);
+        let before = context.tokens(60_000);
+        context.observe(16_000, 10_800, Some(100));
+        let after = context.tokens(60_000);
+        assert!(after < before);
+        assert!(after.abs_diff(10_700) < 100);
+    }
+
     #[test]
     fn small_context_keeps_valid_prompt_when_preferred_reserve_does_not_fit() {
         let mut messages = vec![json!({"role":"system","content":"policy"}),
