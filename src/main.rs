@@ -25,6 +25,7 @@ mod live_draft;
 mod live_commit;
 mod source;
 mod screenshot;
+mod window;
 mod computer;
 mod web_browse;
 mod utilities;
