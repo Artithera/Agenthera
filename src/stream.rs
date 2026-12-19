@@ -409,7 +409,9 @@ pub fn read(
 }
 
 pub fn read_with_tools(
-    reader: impl Read, event_stream: bool, cancel: &AtomicBool,
+    reader: impl Read,
+    event_stream: bool,
+    cancel: &AtomicBool,
     publish: impl FnMut(bool, &str),
     tool_delta: impl FnMut(usize, &str, &str),
 ) -> Result<Completion, String> {
