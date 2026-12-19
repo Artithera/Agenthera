@@ -949,7 +949,9 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
                 _ => None,
             };
             if let Some(brief) = brief { tool["function"]["description"] = json!(brief); }
-            let is_computer = tool["function"]["name"] == "computer";
+            let tool_name = tool["function"]["name"].as_str().unwrap_or("");
+            let is_computer = tool_name == "computer";
+            let is_context_tool = matches!(tool_name, "search_context" | "read_context");
             if let Some(props)=tool["function"]["parameters"]["properties"].as_object_mut() {
                 for (key,value) in props {
                     if is_computer {
@@ -972,7 +974,7 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
                         if let (Some(description), Some(property)) = (description, value.as_object_mut()) {
                             property.insert("description".into(), json!(description));
                         }
-                    } else if !matches!(tool["function"]["name"].as_str(), Some("search_context" | "read_context"))
+                    } else if !is_context_tool
                         && !matches!(key.as_str(), "args"|"old_text"|"text"|"revision"|"purpose"|"allow_reextract") {
                         if let Some(p)=value.as_object_mut(){p.remove("description");}
                     }
