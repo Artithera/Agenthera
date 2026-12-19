@@ -171,6 +171,23 @@ fn explicitly_requests_full_rewrite(instruction: &str) -> bool {
 }
 
 impl Plan {
+    /// A new file is inherently a complete-document draft. It does not use
+    /// the existing-file Full strategy intent gate or its 2,400-byte limit.
+    pub fn new_file(capacity: u32) -> Result<Self, String> {
+        let budget = (capacity as usize)
+            .saturating_sub(1536)
+            .saturating_mul(2)
+            .min(256 * 1024);
+        if budget < 256 {
+            return Err("Increase model context capacity for live editing.".into());
+        }
+        Ok(Self {
+            strategy: Strategy::Full,
+            first: 0,
+            end: 0,
+        })
+    }
+
     /// Reserve room for instructions and output. Large files use a bounded
     /// original line window, optionally selected by the calling agent.
     pub fn new(
@@ -1281,6 +1298,15 @@ mod tests {
         assert!(b.append(&"x".repeat(4097)).is_err());
         assert!(b.working.is_empty());
         assert!(b.approve().is_err());
+    }
+
+    #[test]
+    fn new_files_use_complete_document_generation_without_rewrite_intent() {
+        let plan = Plan::new_file(8192).unwrap();
+        assert_eq!(plan.strategy, Strategy::Full);
+        assert_eq!(plan.bounds(), (1, 1));
+        assert!(plan.source("").is_empty());
+        assert!(Plan::new_file(512).is_err());
     }
 
     #[test]
