@@ -1458,14 +1458,8 @@ mod tests {
             image_size: (1000, 562),
         };
         assert_eq!(
-            map_view_image_point(
-                &monitor,
-                frame.region,
-                frame.image_size,
-                500,
-                281,
-                (0, 0),
-            ).unwrap(),
+            map_view_image_point(&monitor, frame.region, frame.image_size, 500, 281, (0, 0),)
+                .unwrap(),
             (1200, 660)
         );
     }
