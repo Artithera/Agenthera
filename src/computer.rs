@@ -879,22 +879,35 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         "click_target" => {
             let target_id = args["target_id"].as_str()
                 .ok_or("computer.target_id is required for action=click_target.")?;
-            let (mapped, target_description) = accessible_click_point(
-                &shared, target_id, window_target.as_ref(), &monitor, frame, desktop_origin
-            )?;
-            expected_pointer_pixel = Some(mapped.screenshot);
-            move_pointer_slerp(&shared, mapped.desktop)?;
             let button = match args["button"].as_str().unwrap_or("left") {
                 "left" => 1, "middle" => 2, "right" => 3,
                 _ => return Err("button must be left, middle or right.".into()),
             };
-            let input = Held::Button(button);
-            hold(&shared, input)?;
-            thread::sleep(Duration::from_millis(35));
-            release(&shared, input);
-            format!("Clicked UI Automation target with {} button.\n{}\n{}",
-                if button == 1 { "left" } else if button == 2 { "middle" } else { "right" },
-                target_description, coordinate_diagnostic(&monitor, mapped)?)
+            let (mapped, target_description) = accessible_click_point(
+                &shared,
+                target_id,
+                window_target.as_ref(),
+                &monitor,
+                frame,
+                desktop_origin,
+                button == 1,
+            )?;
+            if let Some(mapped) = mapped {
+                expected_pointer_pixel = Some(mapped.screenshot);
+                move_pointer_slerp(&shared, mapped.desktop)?;
+                let input = Held::Button(button);
+                hold(&shared, input)?;
+                thread::sleep(Duration::from_millis(35));
+                release(&shared, input);
+                format!(
+                    "Used UI Automation to identify and focus the target, then used a {} pixel click fallback.\n{}\n{}",
+                    if button == 1 { "left" } else if button == 2 { "middle" } else { "right" },
+                    target_description,
+                    coordinate_diagnostic(&monitor, mapped)?
+                )
+            } else {
+                format!("Executed the target's native UI Automation action directly.\n{target_description}")
+            }
         }
         "drag" => {
             let start = point(args, "from_x", "from_y", &monitor, &monitors, frame, desktop_origin, &shared)?;
@@ -932,13 +945,41 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             if text.is_empty() || text.len() > 4096 || text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
                 return Err("Text must be 1-4096 bytes and contain no control characters except newline and tab.".into());
             }
-            type_text(&shared, text)?;
-            format!("Entered {} character(s).", text.chars().count())
+            let target_report = if let Some(target_id) = args.get("target_id").and_then(Value::as_str) {
+                let report = accessible_target_action(
+                    &shared,
+                    target_id,
+                    window_target.as_ref(),
+                    "SetValue",
+                    Some(text),
+                )?;
+                if !report.contains("ValuePattern.SetValue") {
+                    type_text(&shared, text)?;
+                    format!("{report} Keyboard text entry was used because the target has no writable ValuePattern.")
+                } else {
+                    report
+                }
+            } else {
+                type_text(&shared, text)?;
+                "Typed into the currently focused control.".into()
+            };
+            format!("Entered {} character(s).\n{target_report}", text.chars().count())
         }
         "keypress" => {
             let combo = args["key"].as_str().ok_or("computer.key is required.")?;
+            let target_report = if let Some(target_id) = args.get("target_id").and_then(Value::as_str) {
+                accessible_target_action(
+                    &shared,
+                    target_id,
+                    window_target.as_ref(),
+                    "Focus",
+                    None,
+                )?
+            } else {
+                "Used the currently focused control.".into()
+            };
             press_combo(&shared, combo)?;
-            format!("Pressed {combo}.")
+            format!("Pressed {combo}.\n{target_report}")
         }
         "wait" => {
             let milliseconds = args["duration_ms"].as_u64().unwrap_or(500);
@@ -1503,6 +1544,8 @@ struct AccessibleTarget {
     name: String,
     role: String,
     automation_id: String,
+    #[serde(default)]
+    action_method: String,
     x: f64,
     y: f64,
     width: f64,
@@ -1536,6 +1579,8 @@ fn enumerate_accessible_targets(
     shared: &Shared,
     hwnd: usize,
     target_id: Option<&str>,
+    target_action: Option<&str>,
+    target_value: Option<&str>,
 ) -> Result<Vec<AccessibleTarget>, String> {
     check(shared)?;
     if let Some(id) = target_id {
@@ -1546,9 +1591,16 @@ fn enumerate_accessible_targets(
             );
         }
     }
+    let action = target_action.unwrap_or("");
+    if !matches!(action, "" | "Click" | "SetValue" | "Focus") {
+        return Err("Unsupported Windows UI Automation action.".into());
+    }
+    let value = STANDARD.encode(target_value.unwrap_or("").as_bytes());
     let command = format!(
-        "$WindowHandle = [Int64]{hwnd}\n$TargetId = '{}'\n$Maximum = 180\n{}",
+        "$WindowHandle = [Int64]{hwnd}\n$TargetId = '{}'\n$Maximum = 180\n$TargetAction = '{}'\n$TargetValue = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n{}",
         target_id.unwrap_or(""),
+        action,
+        value,
         include_str!("computer_accessibility.ps1")
     );
     let wide: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -1723,7 +1775,7 @@ fn format_accessible_targets(
     frame: ViewportFrame,
 ) -> Result<String, String> {
     let hwnd = accessibility_window_handle(window)?;
-    let targets = enumerate_accessible_targets(shared, hwnd, None)?;
+    let targets = enumerate_accessible_targets(shared, hwnd, None, None, None)?;
     let mut lines = Vec::new();
     for target in &targets {
         let Some(rect) = accessible_target_rect(target) else {
@@ -1748,8 +1800,13 @@ fn format_accessible_targets(
             target.name.replace('\r', " ").replace('\n', " ")
         };
         lines.push(format!(
-            "target_id={id} | role={} | name={:?} | bounds=({x},{y}) {width}x{height} | center=({},{})",
-            target.role, crate::context::excerpt(&name, 100), x+width/2, y+height/2
+            "target_id={id} | role={} | name={:?} | AutomationId={:?} | bounds=({x},{y}) {width}x{height} | center=({},{}) | direct_action={}",
+            target.role,
+            crate::context::excerpt(&name, 100),
+            crate::context::excerpt(&target.automation_id, 100),
+            x + width / 2,
+            y + height / 2,
+            if target.action_method.is_empty() { "query actions with click_target" } else { &target.action_method }
         ));
     }
     if lines.is_empty() {
@@ -1759,20 +1816,19 @@ fn format_accessible_targets(
         ));
     }
     Ok(format!(
-        "Windows UI Automation found {} visible interactive control(s). Each target_id is scoped to this window. Use action=click_target; Agenthera re-resolves the element and current bounds immediately before clicking. IDs become stale when the UI or target window changes.\n{}",
+        "Windows UI Automation found {} visible interactive control(s). Each target_id is scoped to this window. Prefer action=click_target to invoke the native UI Automation action pattern (Invoke, SelectionItem, Toggle, ExpandCollapse or LegacyIAccessible) directly by element ID. Use target_id with type for ValuePattern.SetValue and with keypress to focus the element. Pixel clicks are only a fallback when no native action pattern is exposed; the current visible bounds are revalidated before fallback. Refresh IDs after navigation or UI changes.\n{}",
         lines.len(), lines.join("\n")
     ))
 }
 
 #[cfg(windows)]
-fn accessible_click_point(
+fn resolve_accessible_target(
     shared: &Shared,
     target_id: &str,
     window: Option<&NativeWindow>,
-    monitor: &Monitor,
-    frame: ViewportFrame,
-    desktop_origin: (i32, i32),
-) -> Result<(MappedPoint, String), String> {
+    action: &str,
+    value: Option<&str>,
+) -> Result<AccessibleTarget, String> {
     let (hwnd_text, rest) = target_id
         .split_once('|')
         .ok_or("target_id must be copied exactly from the latest action=targets result.")?;
@@ -1785,19 +1841,57 @@ fn accessible_click_point(
     if requested_hwnd != current_hwnd {
         return Err("This target_id belongs to a different window. Refresh action=targets for the selected window and use a new ID.".into());
     }
-    let matches = enumerate_accessible_targets(shared, current_hwnd, Some(runtime_id))?;
+    let matches = enumerate_accessible_targets(
+        shared,
+        current_hwnd,
+        Some(runtime_id),
+        Some(action),
+        value,
+    )?;
     if matches.len() != 1 {
         return Err("The UI element no longer exists or its accessibility ID changed. Refresh action=targets, then choose a current target_id.".into());
     }
-    let target = &matches[0];
+    let target = matches.into_iter().next().ok_or("The UI Automation target disappeared.")?;
     let current_signature = blake3::hash(
         format!("{}\0{}\0{}", target.role, target.name, target.automation_id).as_bytes(),
     )
     .to_hex();
     if signature != &current_signature.as_str()[..16] {
-        return Err("The UI element identity changed since action=targets. Refresh the target list before clicking.".into());
+        return Err("The UI element identity changed since action=targets. Refresh the target list before acting.".into());
     }
-    let rect = accessible_target_rect(target).ok_or(
+    Ok(target)
+}
+
+#[cfg(windows)]
+fn accessible_click_point(
+    shared: &Shared,
+    target_id: &str,
+    window: Option<&NativeWindow>,
+    monitor: &Monitor,
+    frame: ViewportFrame,
+    desktop_origin: (i32, i32),
+    allow_direct: bool,
+) -> Result<(Option<MappedPoint>, String), String> {
+    let target = resolve_accessible_target(
+        shared,
+        target_id,
+        window,
+        if allow_direct { "Click" } else { "Focus" },
+        None,
+    )?;
+    if allow_direct && !target.action_method.is_empty() && target.action_method != "SetFocus" {
+        return Ok((
+            None,
+            format!(
+                "Revalidated UI Automation target role={} name={:?} AutomationId={:?}; executed {} directly on the native element. No pixel coordinates or pointer click were used.",
+                target.role,
+                crate::context::excerpt(&target.name, 100),
+                crate::context::excerpt(&target.automation_id, 100),
+                target.action_method,
+            ),
+        ));
+    }
+    let rect = accessible_target_rect(&target).ok_or(
         "The selected UI element no longer has usable visible bounds. Refresh action=targets.",
     )?;
     let (desktop_rect, _) = clip_desktop_rect_to_viewport(monitor, frame, rect)
@@ -1814,9 +1908,36 @@ fn accessible_click_point(
     )
     .ok_or("The selected UI element center could not be mapped into the current screenshot.")?;
     Ok((
-        MappedPoint { screenshot: (screenshot.0 as i32, screenshot.1 as i32), desktop },
-        format!("Revalidated UI Automation target role={} name={:?} bounds=({x},{y}) {width}x{height}; clicking its current center ({},{}).",
-            target.role, crate::context::excerpt(&target.name, 100), center.0, center.1)
+        Some(MappedPoint {
+            screenshot: (screenshot.0 as i32, screenshot.1 as i32),
+            desktop,
+        }),
+        format!(
+            "Revalidated UI Automation target role={} name={:?}; no native action pattern was available ({}). Focused it and will use its current visible bounds center ({},{}).",
+            target.role,
+            crate::context::excerpt(&target.name, 100),
+            if target.action_method.is_empty() { "no direct action" } else { &target.action_method },
+            center.0,
+            center.1,
+        ),
+    ))
+}
+
+#[cfg(windows)]
+fn accessible_target_action(
+    shared: &Shared,
+    target_id: &str,
+    window: Option<&NativeWindow>,
+    action: &str,
+    value: Option<&str>,
+) -> Result<String, String> {
+    let target = resolve_accessible_target(shared, target_id, window, action, value)?;
+    Ok(format!(
+        "Revalidated UI Automation target role={} name={:?} AutomationId={:?}; {}.",
+        target.role,
+        crate::context::excerpt(&target.name, 100),
+        crate::context::excerpt(&target.automation_id, 100),
+        if target.action_method.is_empty() { "focused native element" } else { &target.action_method },
     ))
 }
 
@@ -1838,8 +1959,20 @@ fn accessible_click_point(
     _monitor: &Monitor,
     _frame: ViewportFrame,
     _desktop_origin: (i32, i32),
-) -> Result<(MappedPoint, String), String> {
+    _allow_direct: bool,
+) -> Result<(Option<MappedPoint>, String), String> {
     Err("click_target requires Windows UI Automation. Use a screenshot bounding rectangle with action=click instead.".into())
+}
+
+#[cfg(not(windows))]
+fn accessible_target_action(
+    _shared: &Shared,
+    _target_id: &str,
+    _window: Option<&NativeWindow>,
+    _action: &str,
+    _value: Option<&str>,
+) -> Result<String, String> {
+    Err("target_id based actions require Windows UI Automation. Use visual coordinates on this platform.".into())
 }
 
 fn screenshot_bounds_center(bounds: &Value, image_size: (u32, u32)) -> Result<(i32, i32), String> {
