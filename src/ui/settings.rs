@@ -670,6 +670,16 @@ impl Agenthera {
                                 ui.add(egui::DragValue::new(&mut self.config.context_capacity).range(512..=262144).speed(256));
                             });
                             muted(ui, "Match the context window configured on the server.");
+                            ui.add_space(6.0);
+                            ui.label("Context embedding endpoint");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_endpoint)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the chat endpoint"));
+                            ui.label("Context embedding model");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the active model"));
+                            muted(ui, "Must expose an OpenAI compatible /embeddings API. Set AGENTHERA_EMBEDDING_API_KEY when authentication is required.");
                         });
                         group(ui, "Data sharing", |ui| {
                             ui.checkbox(&mut self.config.vision, "Send screenshot images to this vision model");
@@ -739,6 +749,16 @@ impl Agenthera {
                                 });
                             });
                             muted(ui, "Editing the value fixes the context size. The model limit still applies. Auto selects a size from available memory when enabled.");
+                            ui.add_space(6.0);
+                            ui.label("Vector embedding endpoint");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_endpoint)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the chat endpoint"));
+                            ui.label("Vector embedding model");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the active model"));
+                            muted(ui, "Use a local OpenAI compatible /embeddings service. A separate server avoids unloading the chat model. Set AGENTHERA_EMBEDDING_API_KEY if needed.");
                             if let Some(context) = loaded_context {
                                 muted(ui, format!("Currently loaded: {context} tokens. Changes apply after unloading and loading the model."));
                             }
@@ -752,6 +772,16 @@ impl Agenthera {
                                 });
                             });
                             muted(ui, "Match the context window configured on the external server.");
+                            ui.add_space(6.0);
+                            ui.label("Vector embedding endpoint");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_endpoint)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the chat endpoint"));
+                            ui.label("Vector embedding model");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the active model"));
+                            muted(ui, "Must expose an OpenAI compatible /embeddings API. Set AGENTHERA_EMBEDDING_API_KEY when authentication is required.");
                         });
                     }
                     if !self.config.managed {
@@ -845,6 +875,16 @@ impl Agenthera {
                             if required_flash {
                                 muted(ui, "If model loading fails with this V cache type, select f16 or use a compatible runtime.");
                             }
+                            ui.separator();
+                            ui.label("Vector embedding endpoint");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_endpoint)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the chat endpoint"));
+                            ui.label("Vector embedding model");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the active model"));
+                            muted(ui, "Use an OpenAI compatible /embeddings service. Set AGENTHERA_EMBEDDING_API_KEY if authentication is required.");
                         });
                     });
                 }

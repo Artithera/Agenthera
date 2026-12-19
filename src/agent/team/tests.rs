@@ -59,6 +59,65 @@ fn request(server: &TcpListener) -> (TcpStream, Value) {
     (socket, serde_json::from_slice(&body).unwrap())
 }
 
+fn mock_embeddings() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        // The same default-context smoke test crosses 95% on some platforms
+        // but not others because platform tool schemas differ. Do not let an
+        // unused mock embedding server keep the test process alive.
+        let started = Instant::now();
+        let (mut socket, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && started.elapsed() < Duration::from_secs(10) =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(error) => panic!("Mock embeddings listener failed: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut length = 0usize;
+        for line in reader.by_ref().lines() {
+            let header = line.unwrap();
+            if header.is_empty() {
+                break;
+            }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = value.parse().unwrap();
+            }
+        }
+        let mut payload = vec![0; length];
+        reader.read_exact(&mut payload).unwrap();
+        drop(reader);
+        let request: Value = serde_json::from_slice(&payload).unwrap();
+        let inputs = request["input"].as_array().unwrap();
+        let data: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                json!({
+                    "index": index,
+                    "embedding": [1.0f32, 0.0, 0.0, 0.0]
+                })
+            })
+            .collect();
+        let body = json!({"data":data}).to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+    });
+    (endpoint, worker)
+}
+
 fn reply(socket: TcpStream, message: Value) {
     reply_with_reason(socket, message, "stop");
 }
@@ -596,10 +655,16 @@ fn long_history_keeps_the_current_task_and_drops_old_payloads() {
     fs::create_dir(&dir).unwrap();
     config.workspace = dir.display().to_string();
     config.workspace_memory = false;
+    config.context_capacity = 16384;
+    config.active_chat_id = Some(crate::history::new_id());
+    config.active_chat_title = Some("Long Team Test".into());
+    let (embedding_endpoint, embedding_worker) = mock_embeddings();
+    config.context_embedding_endpoint = embedding_endpoint;
+    config.context_embedding_model = "mock-embedding".into();
     let (tx, rx) = mpsc::sync_channel(256);
     agent::launch(config,vec![
         json!({"role":"user","content":"Old request"}),
-        json!({"role":"assistant","content":"irrelevant ".repeat(5000)}),
+        json!({"role":"assistant","content":"irrelevant ".repeat(20_000)}),
         json!({"role":"user","content":"Current task: review the parser."}),
     ], tx, Arc::new(AtomicBool::new(false)));
     for answer in ["Inspect invalid input", "Check the grammar", "PASS", "Done"] {
@@ -610,7 +675,8 @@ fn long_history_keeps_the_current_task_and_drops_old_payloads() {
         reply(socket,json!({"content":answer}));
     }
     assert!(matches!(rx.iter().last(),Some(Event::Done(Ok(_)))));
-    fs::remove_dir(dir).unwrap();
+    embedding_worker.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -743,7 +809,13 @@ fn legacy_settings_stay_solo_and_team_preference_round_trips() {
     assert!(serde_json::from_str::<Config>(&saved).unwrap().team_mode);
     let (server, mut config) = fixture(true, false);
     // Preserve a real default-context smoke test with the full tool schema.
+    // The full tool prompt crosses the archive threshold at the default size.
     config.context_capacity = Config::default().context_capacity;
+    config.active_chat_id = Some(crate::history::new_id());
+    config.active_chat_title = Some("Default context smoke test".into());
+    let (embedding_endpoint, embedding_worker) = mock_embeddings();
+    config.context_embedding_endpoint = embedding_endpoint;
+    config.context_embedding_model = "mock-embedding".into();
     let (rx, _, dir) = launch(config);
     // Report the actual agent failure if context preparation rejects the
     // request before it reaches the mock server.
@@ -765,7 +837,8 @@ fn legacy_settings_stay_solo_and_team_preference_round_trips() {
     assert!(names.iter().any(|t| t["function"]["name"] == "environment_info"));
     reply(socket, json!({"content":"Solo"}));
     assert!(matches!(rx.iter().last(), Some(Event::Done(Ok(answer))) if answer == "Solo"));
-    fs::remove_dir(dir).unwrap();
+    embedding_worker.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "local-model-tests")]

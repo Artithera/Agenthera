@@ -280,7 +280,18 @@ pub(super) struct Team<'a> {
 }
 
 impl Team<'_> {
-    pub fn consult(&mut self, messages: &mut [Value], fallback: &mut Option<String>, tools: &[Value]) -> Result<(), String> {
+    fn context_for(&self, messages: &[Value], fallback: Option<String>) -> Context {
+        // Advisor prompts are temporary views of the lead transcript. Only the
+        // lead agent may archive and advance the durable chat history boundary.
+        Context::new(self.capacity, messages, fallback)
+    }
+
+    pub fn consult(
+        &mut self,
+        messages: &mut [Value],
+        fallback: &mut Option<String>,
+        tools: &[Value],
+    ) -> Result<(), String> {
         check_cancel(self.cancel)?;
         let settings = self.config.team_settings;
         if settings.opening == Opening::OnDemand {
@@ -288,17 +299,31 @@ impl Team<'_> {
             return Ok(());
         }
         let turns = if settings.opening == Opening::Full { settings.peer_replies.min(3) } else { 0 };
-        // Compact a long transcript once before cloning it for the three
-        // advisors. Keep the lead's history intact for its own tool budget.
+        // Advisors only need the current objective, not a replay of old turns.
+        // Historical details remain available through the lead chat's archive tools.
         let mut compact;
-        let history = if settings.opening == Opening::Full && messages.iter()
-            .map(|m| m["content"].as_str().map_or(0, str::len)).sum::<usize>() > self.capacity as usize * 3 {
-            compact = messages.to_vec();
-            let mut context = Context::new(self.capacity, &compact, fallback.clone());
-            if context.prepare(&mut compact, &[], settings.budget(self.config.max_tokens), 0).is_ok() {
-                compact.as_slice()
-            } else { &*messages }
-        } else { &*messages };
+        let history = if settings.opening == Opening::Full
+            && messages
+                .iter()
+                .map(|message| message["content"].as_str().map_or(0, str::len))
+                .sum::<usize>()
+                > self.capacity as usize * 3
+        {
+            compact = Vec::with_capacity(2);
+            if let Some(system) = messages.first() {
+                compact.push(system.clone());
+            }
+            if let Some(objective) = messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+            {
+                compact.push(objective.clone());
+            }
+            compact.as_slice()
+        } else {
+            &*messages
+        };
         let limit = (self.capacity as usize / 6).clamp(192, 1536);
         let mut reports = Vec::new();
         let mut remaining = turns;
@@ -355,13 +380,13 @@ impl Team<'_> {
         let advice = synthesis(limit);
         latest["content"] = json!(format!("{}{advice}", latest["content"].as_str().unwrap_or("")));
 
-        // Keep a shorter version through compaction only when the original
-        // objective, tool schemas and normal output reserve still fit.
+        // Keep a shorter version only when the original objective, tool schemas
+        // and normal output reserve still fit after durable archival.
         if let Some(base) = fallback {
             let short = format!("{base}{}", synthesis(limit.min(256)));
             let budget = output_budget(self.config.max_tokens);
             let mut minimal = vec![messages[0].clone(), json!({"role":"user","content":short})];
-            if Context::new(self.capacity, &minimal, None).prepare(&mut minimal, tools, budget, 0).is_ok() {
+            if self.context_for(&minimal, None).prepare(&mut minimal, tools, budget, 0).is_ok() {
                 *base = short;
             }
         }
@@ -612,7 +637,7 @@ impl Team<'_> {
         let mut left = if retry { 0 } else { budget.min(18usize.saturating_sub(self.discussion.research_used.get())) };
         let definitions: Vec<_> = super::tools().into_iter().filter(|t| {
             match t["function"]["name"].as_str() {
-                Some("list_files" | "read_file" | "search_files") => true,
+                Some("list_files" | "read_file" | "search_files" | "search_context" | "read_context") => true,
                 Some("web_search" | "web_open") => self.config.web_browsing,
                 _ => false,
             }
@@ -715,7 +740,7 @@ impl Team<'_> {
         let proposals = format!("{proposals}\n\n{}", speaker.guidance());
         let latest = messages.iter_mut().rfind(|m| m["role"] == "user").ok_or("Missing team objective.")?;
         latest["content"] = json!(format!("{}{proposals}", latest["content"].as_str().unwrap_or("")));
-        let mut context = Context::new(self.capacity, &messages, fallback.map(|s| format!("{s}{proposals}")));
+        let mut context = self.context_for(&messages, fallback.map(|s| format!("{s}{proposals}")));
         let budget = self.config.team_settings.budget(self.config.max_tokens).map(|n| if retry { n.min(192) } else { n });
         let prompt = context.prepare(&mut messages, definitions, budget, 0)?;
         let mut request = model_request(self.config, &messages, false)?;
