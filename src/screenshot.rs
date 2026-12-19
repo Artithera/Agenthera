@@ -135,29 +135,16 @@ impl Preview {
             }
         };
 
-        // Outline the marker first so it stays visible over both light and dark UI.
-        for offset in -16i32..=16 {
-            for thickness in -2i32..=2 {
-                paint(x as i32 + thickness, y as i32 + offset, [0, 0, 0]);
-                paint(x as i32 + offset, y as i32 + thickness, [0, 0, 0]);
-            }
-        }
-        for offset in -15i32..=15 {
-            if offset.abs() >= 5 {
-                paint(x as i32, y as i32 + offset, [0, 255, 255]);
-                paint(x as i32 + offset, y as i32, [0, 255, 255]);
-            }
-        }
-        for dy in -5i32..=5 {
-            for dx in -5i32..=5 {
-                let distance = dx * dx + dy * dy;
-                if distance <= 25 {
-                    paint(x as i32 + dx, y as i32 + dy, [0, 0, 0]);
-                }
-                if distance <= 9 {
-                    paint(x as i32 + dx, y as i32 + dy, [255, 230, 0]);
-                }
-            }
+        // Keep the control center unobstructed; the short broken arms show the
+        // pointer location without covering a small icon beneath the hotspot.
+        for offset in -9i32..=9 {
+            if offset.abs() < 4 { continue; }
+            paint(x as i32 - 1, y as i32 + offset, [0, 0, 0]);
+            paint(x as i32 + 1, y as i32 + offset, [0, 0, 0]);
+            paint(x as i32 + offset, y as i32 - 1, [0, 0, 0]);
+            paint(x as i32 + offset, y as i32 + 1, [0, 0, 0]);
+            paint(x as i32, y as i32 + offset, [0, 255, 255]);
+            paint(x as i32 + offset, y as i32, [0, 255, 255]);
         }
     }
 
@@ -964,9 +951,9 @@ mod tests {
         ));
         preview.mark_pointer(20, 15);
         assert_eq!(preview.dimensions(), (40, 30));
-        assert_eq!(preview.0.get_pixel(20, 15).0, [255, 230, 0]);
-        assert_eq!(preview.0.get_pixel(20, 4).0, [0, 255, 255]);
-        assert_eq!(preview.0.get_pixel(5, 15).0, [0, 255, 255]);
+        assert_eq!(preview.0.get_pixel(20, 15).0, [40, 40, 40]);
+        assert_eq!(preview.0.get_pixel(20, 8).0, [0, 255, 255]);
+        assert_eq!(preview.0.get_pixel(13, 15).0, [0, 255, 255]);
     }
 
     #[test]
@@ -974,7 +961,7 @@ mod tests {
         let mut preview = Preview::test_image();
         preview.mark_pointer(0, 0);
         assert_eq!(preview.dimensions(), (2, 2));
-        assert_eq!(preview.0.get_pixel(0, 0).0, [255, 230, 0]);
+        assert_eq!(preview.0.get_pixel(0, 0).0, [0, 0, 0]);
     }
 
     #[test]
