@@ -2955,23 +2955,8 @@ impl eframe::App for Agenthera {
         // Keep the active permission request above other application windows.
         self.approval(&ctx);
         self.workspace_window_controls(ui);
-        if crate::computer::active() {
-            let mut stop_control = false;
-            egui::Area::new(egui::Id::unique("computer-control-indicator"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
-                .order(egui::Order::Foreground)
-                .show(&ctx, |ui| {
-                    Frame::default().fill(CARD).stroke(Stroke::new(1.0, RED))
-                        .corner_radius(8).inner_margin(10).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Agenthera controls desktop").strong().color(RED));
-                                if ui.button("Stop control").clicked() { stop_control = true; }
-                            });
-                            muted(ui, "Press Esc anytime to stop and cancel this task.");
-                        });
-                });
-            if stop_control { self.stop(); }
-        }
+        // Windows desktop control is indicated by click-through purple edge overlays on every monitor.
+        // Escape remains the global emergency stop; no persistent UI card obscures the workspace.
     }
 }
 
