@@ -2008,6 +2008,18 @@ mod tests {
     }
 
     #[test]
+    fn stale_window_selection_requires_fresh_inventory_before_other_actions() {
+        assert!(stale_application_window_error(
+            "Application window ID \\"0x20422\\" is no longer available."
+        ));
+        assert!(require_fresh_window_inventory("screenshot", true).is_err());
+        assert!(require_fresh_window_inventory("monitors", true).is_err());
+        assert!(require_fresh_window_inventory("click", true).is_err());
+        assert!(require_fresh_window_inventory("windows", true).is_ok());
+        assert!(require_fresh_window_inventory("screenshot", false).is_ok());
+    }
+
+    #[test]
     fn emergency_escape_cancels_agent_task() {
         let task_cancel = Arc::new(AtomicBool::new(false));
         let shared = Shared {
