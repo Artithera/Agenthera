@@ -629,14 +629,16 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     };
 
     let requested_window = args.get("window_id").and_then(Value::as_str);
-    if action == "monitors" && monitor_inventory_required {
-        if !capture_all_monitors_by_default(args) {
+    if action == "monitors" {
+        if monitor_inventory_required && !capture_all_monitors_by_default(args) {
             return Err("The first monitors action must omit monitor so Agenthera can capture every active display in one composite desktop image at 25% width and height per display. Select an individual monitor only after this initial capture.".into());
         }
-        if requested_window.is_some() {
-            return Err("Do not pass window_id for a desktop-wide action.".into());
+        if capture_all_monitors_by_default(args) {
+            if requested_window.is_some() {
+                return Err("Do not pass window_id for a desktop-wide action.".into());
+            }
+            return capture_all_monitors(&shared, &monitors, desktop_origin);
         }
-        return capture_all_monitors(&shared, &monitors, desktop_origin);
     }
     if action == "windows" {
         if requested_window.is_some() || args.get("monitor").is_some_and(|value| !value.is_null()) {
