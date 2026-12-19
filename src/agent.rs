@@ -449,9 +449,12 @@ fn resolved_objective(history: &[Value]) -> String {
     latest.to_owned()
 }
 
-fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool)
-    -> Result<String, String>
-{
+fn run(
+    config: &Config,
+    mut history: Vec<Value>,
+    tx: &mpsc::SyncSender<Event>,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
     let root = fs::canonicalize(&config.workspace).map_err(|e| format!("Workspace: {e}"))?;
     if !root.is_dir() { return Err("Workspace is not a directory.".into()); }
     if config.model.trim().is_empty() { return Err("Set a model ID in Settings.".into()); }
@@ -971,8 +974,20 @@ struct TurnContext<'a> {
 }
 
 impl<'a> TurnContext<'a> {
-    fn new(root: &'a Path, config: &'a Config, objective: &'a str, tx: &'a mpsc::SyncSender<Event>, cancel: &'a AtomicBool) -> Self {
-        Self { root, config, objective, tx, cancel }
+    fn new(
+        root: &'a Path,
+        config: &'a Config,
+        objective: &'a str,
+        tx: &'a mpsc::SyncSender<Event>,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            root,
+            config,
+            objective,
+            tx,
+            cancel,
+        }
     }
 }
 
@@ -1173,8 +1188,19 @@ impl TurnWork {
         JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":output}), success, image: None }
     }
 
-    fn execute(&mut self, context: &TurnContext<'_>, jobs: &[ToolJob], messages: &[Value]) -> Result<Vec<JobResult>, String> {
-        let TurnContext { root, config, objective, tx, cancel } = context;
+    fn execute(
+        &mut self,
+        context: &TurnContext<'_>,
+        jobs: &[ToolJob],
+        messages: &[Value],
+    ) -> Result<Vec<JobResult>, String> {
+        let TurnContext {
+            root,
+            config,
+            objective,
+            tx,
+            cancel,
+        } = context;
         let mut results = Vec::with_capacity(jobs.len());
         let mut start = 0;
         for (i, job) in jobs.iter().enumerate() {
@@ -1547,8 +1573,13 @@ fn screenshot_request(root: &Path, args: &Value) -> Result<(Value, Option<String
 }
 
 fn execute_job(
-    root: &Path, job: &ToolJob, config: &Config, objective: &str,
-    tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, approval_gate: &Mutex<()>,
+    root: &Path,
+    job: &ToolJob,
+    config: &Config,
+    objective: &str,
+    tx: &mpsc::SyncSender<Event>,
+    cancel: &AtomicBool,
+    approval_gate: &Mutex<()>,
 ) -> JobResult {
     let name = job.name.as_str();
     let mut correction = None;
@@ -2011,7 +2042,21 @@ struct CommandReview<'a> {
 }
 
 fn review_command(request: CommandReview<'_>) -> Result<(), String> {
-    let CommandReview { config, root, cwd, program, args, objective, resolved, verified, plan_detail, tx, cancel, activity_id, approval_gate } = request;
+    let CommandReview {
+        config,
+        root,
+        cwd,
+        program,
+        args,
+        objective,
+        resolved,
+        verified,
+        plan_detail,
+        tx,
+        cancel,
+        activity_id,
+        approval_gate,
+    } = request;
     let _guard=approval_gate.lock().map_err(|_|"Approval gate poisoned.")?;
     check_cancel(cancel)?;
     let assessment=review::resolved_command(config.review,root,cwd,program,args,resolved,verified);
@@ -2025,9 +2070,18 @@ fn review_command(request: CommandReview<'_>) -> Result<(), String> {
         detail:format!("Review exact command before execution.\n{local_detail}")});
     status(tx,format!("Independent reviewer assessing {program}"));
     let _=tx.send(Event::ToolReview{id:activity_id,detail:format!("{local_detail}\nReview in progress...")});
-    let result=review_agent::spawn(review_agent::ReviewRequest {
-        config, root, program, args, objective, cwd, local: &assessment, execution_plan: plan_detail,
-        cancel, id, events: tx.clone(),
+    let result = review_agent::spawn(review_agent::ReviewRequest {
+        config,
+        root,
+        program,
+        args,
+        objective,
+        cwd,
+        local: &assessment,
+        execution_plan: plan_detail,
+        cancel,
+        id,
+        events: tx.clone(),
     });
     let (allowed,denied,detail,success,tokens,completion_tokens,reviewer_risk,recommendation,reviewer_reason)=match result{
         Ok(result)=>{
@@ -2420,7 +2474,13 @@ fn generate_live(
     instruction: &str,
     options: LiveGenerationOptions<'_>,
 ) -> Result<(), String> {
-    let LiveGenerationOptions { objective, config, tx, cancel, preview } = options;
+    let LiveGenerationOptions {
+        objective,
+        config,
+        tx,
+        cancel,
+        preview,
+    } = options;
     let id = buffer.begin.id;
     let source = plan.source(&buffer.begin.original);
     let (first, end) = plan.bounds();
@@ -2613,8 +2673,20 @@ struct ToolExecutionContext<'a> {
     approval_gate: &'a Mutex<()>,
 }
 
-fn execute(context: &ToolExecutionContext<'_>, name: &str, args: &Value, activity_id: u64) -> Result<String, String> {
-    let ToolExecutionContext { root, config, objective, tx, cancel, approval_gate } = *context;
+fn execute(
+    context: &ToolExecutionContext<'_>,
+    name: &str,
+    args: &Value,
+    activity_id: u64,
+) -> Result<String, String> {
+    let ToolExecutionContext {
+        root,
+        config,
+        objective,
+        tx,
+        cancel,
+        approval_gate,
+    } = *context;
     check_cancel(cancel)?;
     if crate::utilities::is_tool(name) { return crate::utilities::call(name, args); }
     if let Some(scope) = &config.semantic {
@@ -3710,11 +3782,15 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut work = TurnWork::default();
         let context = TurnContext::new(&root, &config, "", &tx, &cancel);
-        let failed = work.execute(&context, std::slice::from_ref(&patch), &messages).unwrap();
+        let failed = work
+            .execute(&context, std::slice::from_ref(&patch), &messages)
+            .unwrap();
         assert!(!failed[0].success);
         assert!(failed[0].message["content"].as_str().unwrap().contains("Source recovery:"));
         work.observe(&[patch],&failed);
-        let fresh = work.execute(&context, std::slice::from_ref(&read), &messages).unwrap();
+        let fresh = work
+            .execute(&context, std::slice::from_ref(&read), &messages)
+            .unwrap();
         assert!(fresh[0].success);
         assert!(fresh[0].message["content"].as_str().unwrap().contains("2|      image"));
         work.observe(&[read],&fresh);
@@ -3902,11 +3978,12 @@ mod tests {
         let job=ToolJob{id:"call".into(),name:"list_files".into(),args:Ok(json!({"path":"missing"})),activity_id:1};
         let mut work=TurnWork::default();
         let (tx,_rx)=mpsc::sync_channel(32);
-        let run=|work:&mut TurnWork| {
+        let run = |work: &mut TurnWork| {
             let config = Config::default();
             let cancel = AtomicBool::new(false);
             let context = TurnContext::new(&root, &config, "", &tx, &cancel);
-            work.execute(&context, std::slice::from_ref(&job), &[]).unwrap()
+            work.execute(&context, std::slice::from_ref(&job), &[])
+                .unwrap()
         };
         let results=run(&mut work);
         assert!(!results[0].success);
@@ -4480,7 +4557,11 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(128);
         let mut work = TurnWork::default();
         let run = |work: &mut TurnWork, job: &ToolJob| {
-            { let config = Config::default(); let cancel = AtomicBool::new(false); let context = TurnContext::new(&root, &config, "", &tx, &cancel); work.execute(&context, std::slice::from_ref(job), &[]).unwrap() }
+            let config = Config::default();
+            let cancel = AtomicBool::new(false);
+            let context = TurnContext::new(&root, &config, "", &tx, &cancel);
+            work.execute(&context, std::slice::from_ref(job), &[])
+                .unwrap()
         };
         let calls = [
             json!(["-3", "ls -la \"Sample File! (USA).iso\""]),
@@ -4721,7 +4802,7 @@ mod tests {
     }
 
     #[test]
-    fn every_command_review_is_independent_of_file_auto_approval(){
+    fn every_command_review_is_independent_of_file_auto_approval() {
         use std::io::{BufRead,BufReader,Read,Write};
         let dir=std::env::temp_dir().join(format!("agenthera-review-gate-{}",crate::history::new_id()));
         fs::create_dir_all(dir.join("workspace")).unwrap();
