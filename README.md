@@ -94,6 +94,14 @@ For example:
 
 In **Settings → Inference**, Auto can choose the managed model context size or use a token count you enter. The model limit still applies. Changes take effect the next time the model loads.
 
+### Durable context archives and vector retrieval
+
+When a conversation approaches 95% of the configured context window, Agenthera writes the complete prior conversation and structured tool history to a numbered Markdown archive under `.agenthera/contexts/<chat-id>/context#-<chat-name>.md`. The system instructions and current objective remain live; already archived messages are not resent on later turns.
+
+Each archive is chunked and embedded through an OpenAI compatible `/v1/embeddings` endpoint. Normalized float32 vectors and passage line ranges are persisted in the per-chat `vectors.db` index. The `search_context` tool retrieves semantically similar passages by cosine similarity; `read_context` loads exact line ranges from the Markdown source. The vector index can be rebuilt from those archives.
+
+Configure **Vector embedding endpoint** and **Vector embedding model** in **Settings → Inference → Context**. Blank values reuse the chat endpoint and model, which only works when that server exposes a compatible embeddings API. A dedicated local embedding server is recommended when the chat server does not support embeddings. Set `AGENTHERA_EMBEDDING_API_KEY` if the embedding endpoint requires authentication. If archive writing or vector indexing fails, Agenthera does not clear the live conversation context. The Markdown archives stay local to the workspace, but text is sent to the configured embedding endpoint to create and search vectors.
+
 ## Safety and permissions
 
 Agenthera's tools can read and modify project files and execute commands. Understand the execution boundary before approving work:
