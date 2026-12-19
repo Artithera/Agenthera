@@ -1466,6 +1466,39 @@ mod tests {
     }
 
     #[test]
+    fn full_preview_reconciliation_removes_stale_streamed_closing_lines() {
+        let expected = "<section>\n</section>\n";
+        let begin = Begin {
+            id: 22,
+            path: PathBuf::from("index.html"),
+            original: std::sync::Arc::from("<section>\nold\n</section>\n"),
+            original_revision: "revision".into(),
+            strategy: Strategy::Full,
+        };
+        let mut live = LiveFile::new(begin);
+        let streamed = "<section>\n</section>\n</section>\n";
+        live.change(Change {
+            range: 0..0,
+            text: streamed.into(),
+            revision: 1,
+        });
+        assert_eq!(live.file.text, streamed);
+
+        let raw_len = live.raw.len();
+        live.change(Change {
+            range: 0..raw_len,
+            text: expected.into(),
+            revision: 2,
+        });
+        assert_eq!(live.file.text, expected);
+        assert_eq!(live.raw, expected);
+        assert_eq!(live.file.numbers, "1\n2\n3");
+        assert!(!live.invalid);
+        refresh_editor_job(&mut live.file);
+        assert_eq!(live.file.job.text, expected);
+    }
+
+    #[test]
     fn center_editor_rejects_out_of_order_live_changes_without_corrupting_text() {
         let begin = Begin {
             id: 20,

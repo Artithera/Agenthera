@@ -190,7 +190,12 @@ fn utility_model(strategy: &'static str) -> (Config, thread::JoinHandle<()>) {
 fn live_edit_with_utilities(strategy: &'static str) {
     let (config, model) = utility_model(strategy);
     let original = "value = 0\n";
-    let plan = live_edit::Plan::new(original, strategy, 8192, "Update value", None, None).unwrap();
+    let instruction = if strategy == "full" {
+        "Rewrite the entire file to set the value using the calculator"
+    } else {
+        "Update value"
+    };
+    let plan = live_edit::Plan::new(original, strategy, 8192, instruction, None, None).unwrap();
     let mut buffer = live_edit::Buffer::new(
         1,
         PathBuf::from("value.txt"),
@@ -203,7 +208,7 @@ fn live_edit_with_utilities(strategy: &'static str) {
     generate_live(
         &mut buffer,
         &plan,
-        "Update value",
+        instruction,
         LiveGenerationOptions {
             objective: "Update value",
             config: &config,
