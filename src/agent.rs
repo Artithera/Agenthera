@@ -5749,10 +5749,10 @@ mod tests {
     #[test]
     fn stale_application_window_error_detector_accepts_runtime_guard_diagnostics() {
         assert!(is_stale_application_window_error(
-            "The previous application window ID is stale. The next Computer Use action must be computer(action=\\"windows\\")."
+            "The previous application window ID is stale. The next Computer Use action must be computer(action=\"windows\")."
         ));
         assert!(is_stale_application_window_error(
-            "Application window ID \\"0x20422\\" is no longer available."
+            "Application window ID \"0x20422\" is no longer available."
         ));
     }
 
