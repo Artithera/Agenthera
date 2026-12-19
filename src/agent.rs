@@ -6218,7 +6218,10 @@ mod tests {
         assert_eq!(continuation_overlap("if ready {\n}\n", "}\nelse {"), 2);
         assert_eq!(continuation_overlap("<section>\n</p>\n", "</p>\nnext"), 5);
         assert_eq!(continuation_overlap("first\n}", "}"), 1);
-        assert_eq!(continuation_overlap("prefix\nclosing\n", "closing\nnext"), 8);
+        assert_eq!(
+            continuation_overlap("prefix\nclosing\n", "closing\nnext"),
+            8
+        );
     }
 
     #[test]
@@ -6237,13 +6240,21 @@ mod tests {
         assert!(!names.contains("edit_file") && !names.contains("apply_patch"));
         assert!(!names.contains("apply_anchored"));
         assert_eq!(names.contains("live_edit"), cfg!(windows));
-        let live_edit = tools.iter().find(|t| t["function"]["name"] == "live_edit").unwrap();
+        let live_edit = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "live_edit")
+            .unwrap();
         let live_description = live_edit["function"]["description"].as_str().unwrap();
         assert!(live_description.contains("Auto uses the safer incremental protocol"));
         assert!(live_description.contains("Full is an explicit opt-in"));
-        assert!(live_description.contains("instruction itself explicitly asks to rewrite the entire file"));
-        assert!(live_edit["function"]["parameters"]["properties"]["strategy"]["description"]
-            .as_str().unwrap().contains("2,400 bytes"));
+        assert!(live_description
+            .contains("instruction itself explicitly asks to rewrite the entire file"));
+        assert!(
+            live_edit["function"]["parameters"]["properties"]["strategy"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("2,400 bytes")
+        );
         let read = tools.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
         assert_eq!(read["function"]["parameters"]["properties"]["offset"]["type"], "integer");
         assert_eq!(read["function"]["parameters"]["properties"]["binary"]["type"], "boolean");
