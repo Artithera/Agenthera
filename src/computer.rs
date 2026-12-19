@@ -1613,8 +1613,10 @@ fn enumerate_accessible_targets(
 ) -> Result<Vec<AccessibleTarget>, String> {
     check(shared)?;
     if let Some(id) = target_id {
-        if id.is_empty() || id.len() > 256 || !id.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
-        {
+        let valid_runtime_id = !id.is_empty()
+            && id.len() <= 256
+            && id.split('.').all(|part| !part.is_empty() && part.parse::<i32>().is_ok());
+        if !valid_runtime_id {
             return Err(
                 "target_id is invalid. Refresh action=targets and use an exact returned ID.".into(),
             );
