@@ -309,7 +309,6 @@ pub(super) fn action_icon(
 
 pub(super) struct Workspace {
     pub section: Section,
-    pub tools_expanded: bool,
     pub tool_detail: Option<String>,
     pub tools: Vec<(String, String)>,
     pub branch: Option<String>,
@@ -342,7 +341,6 @@ impl Default for Workspace {
         });
         Self {
             section: Section::Workspace,
-            tools_expanded: false,
             tool_detail: None,
             tools,
             branch: None,
