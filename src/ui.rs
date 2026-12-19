@@ -1507,15 +1507,36 @@ impl Agenthera {
                         ui.add_space(if compact_tool { 2.0 } else { f32::from(chat.spacing) });
                         ui.push_id(i, |ui| {
                             if message.role == "user" {
-                                chat_message(ui, &mut self.markdown, message, Some(&self.profile), chat.avatars);
+                                let spacing = if chat.avatars { ui.spacing().item_spacing.x } else { 0.0 };
+                                let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
+                                let bubble = message_bubble_width(ui, &message.text, max_bubble);
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space((width - bubble - avatar - spacing * 2.0).max(0.0));
+                                    ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                                        ui.set_width(bubble);
+                                        ui.set_max_width(bubble);
+                                        card().inner_margin(10).show(ui, |ui| {
+                                            ui.set_max_width((bubble - 22.0).max(1.0));
+                                            render_message(ui, &mut self.markdown, &message.text);
+                                        });
+                                    });
+                                    if chat.avatars { self.profile.show(ui, avatar); }
+                                });
                             } else if compact_tool {
-                                tool_step(ui, message);
+                                let card_width = (width * 0.82).max(width.min(240.0));
+                                centered(ui, card_width, |ui| {
+                                    activity_card(ui, false, false, |ui| tool_step(ui, message));
+                                });
                             } else if !is_advisor && matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
                                 let patching = message.tool.as_ref().is_some_and(|tool| is_patch_tool(&tool.name, &tool.title));
                                 let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
                                 let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || tool.name == "computer" || tool.title.starts_with("Screenshot "));
-                                let card_width = width;
+                                let card_width = if writing || editing {
+                                    width
+                                } else {
+                                    (width * 0.82).max(width.min(240.0))
+                                };
                                 centered(ui, card_width, |ui| {
                                     let review_count = message.tool.as_ref().map_or(0, |t| t.reviewers.len());
                                     activity_card(ui, false, review_count > 0, |ui| {
@@ -1639,8 +1660,6 @@ impl Agenthera {
                                         }
                                     }
                                 });
-                            } else if message.subagent.is_none() {
-                                chat_message(ui, &mut self.markdown, message, None, chat.avatars);
                             } else {
                                 reply_bubble(ui, &mut self.markdown, message, width, avatar);
                             }
@@ -1837,24 +1856,6 @@ fn message_bubble_width(ui: &egui::Ui, text: &str, maximum: f32) -> f32 {
 
 fn render_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
     CommonMarkViewer::new().syntax_theme_dark("base16-ocean.dark").show(ui, cache, text);
-}
-
-fn chat_message(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &Message, profile: Option<&crate::profile::Profile>, avatars: bool) {
-    ui.horizontal(|ui| {
-        if avatars {
-            if let Some(profile) = profile { profile.show(ui, 25.0); }
-            else { ide::icon(ui, ide::Glyph::Logo, 25.0, PURPLE); }
-        }
-        let label = if profile.is_some() { "You" } else if message.role == "error" { "Task error" } else { "Agenthera" };
-        ui.label(RichText::new(label).strong().color(if message.role == "error" { RED } else { TEXT }));
-        if let Some(metrics) = message.meter.label(false) { muted(ui, metrics); }
-    });
-    card().inner_margin(10).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if profile.is_some() || !message.animation.render(ui, cache, &message.text) {
-            render_message(ui, cache, &message.text);
-        }
-    });
 }
 
 fn tool_step(ui: &mut egui::Ui, message: &mut Message) {

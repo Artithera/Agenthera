@@ -362,41 +362,48 @@ impl Agenthera {
         .id_salt("workspace_agent_tools")
         .default_open(true)
         .show(ui, |ui| {
-            let limit = if self.ide.tools_expanded { usize::MAX } else { 8 };
-            let tools: Vec<_> = self.ide.tools.iter().take(limit).cloned().collect();
-            ui.columns(2, |columns| {
-                for (index, (tool, description)) in tools.iter().enumerate() {
-                    let column = &mut columns[index % 2];
-                    let active = enabled(tool);
-                    let (label, _, glyph) = tool_label(tool, description);
-                    column.push_id(tool, |ui| {
-                        let response = tool_row(ui, label, glyph, active).on_hover_text(description);
-                        if response.clicked() {
-                            self.ide.tool_detail = if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
-                                None
-                            } else {
-                                Some(tool.clone())
-                            };
+            let available_height = ui.available_height();
+            egui::ScrollArea::vertical()
+                .id_salt("workspace_agent_tools_content")
+                .max_height(available_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let limit = if self.ide.tools_expanded { usize::MAX } else { 8 };
+                    let tools: Vec<_> = self.ide.tools.iter().take(limit).cloned().collect();
+                    ui.columns(2, |columns| {
+                        for (index, (tool, description)) in tools.iter().enumerate() {
+                            let column = &mut columns[index % 2];
+                            let active = enabled(tool);
+                            let (label, _, glyph) = tool_label(tool, description);
+                            column.push_id(tool, |ui| {
+                                let response = tool_row(ui, label, glyph, active).on_hover_text(description);
+                                if response.clicked() {
+                                    self.ide.tool_detail = if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
+                                        None
+                                    } else {
+                                        Some(tool.clone())
+                                    };
+                                }
+                                if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
+                                    ui.add(egui::Label::new(RichText::new(description).size(11.0).color(MUTED)).wrap());
+                                }
+                                ui.add_space(4.0);
+                            });
                         }
-                        if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
-                            ui.add(egui::Label::new(RichText::new(description).size(11.0).color(MUTED)).wrap());
-                        }
-                        ui.add_space(4.0);
                     });
-                }
-            });
-            if self.ide.tools.len() > 8
-                && ui.add_sized(
-                    [ui.available_width(), 24.0],
-                    egui::Button::new(if self.ide.tools_expanded {
-                        "Show fewer tools  ▴"
-                    } else {
-                        "View all tools  ▾"
-                    }),
-                ).clicked()
-            {
-                self.ide.tools_expanded = !self.ide.tools_expanded;
-            }
+                    if self.ide.tools.len() > 8
+                        && ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::Button::new(if self.ide.tools_expanded {
+                                "Show fewer tools  ▴"
+                            } else {
+                                "View all tools  ▾"
+                            }),
+                        ).clicked()
+                    {
+                        self.ide.tools_expanded = !self.ide.tools_expanded;
+                    }
+                });
         });
     }
 
