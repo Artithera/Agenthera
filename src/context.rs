@@ -217,7 +217,7 @@ mod tests {
                 assert!(messages[..i].iter().any(|m| m["tool_calls"].as_array().is_some_and(|calls| calls.iter().any(|c| c["id"] == message["tool_call_id"]))));
             }
         }
-        context.observe(used, 4000, Some(200));
+        context.observe(used, 4000, Some(200), true);
         assert!(context.prepare(&mut messages, &[], Some(512), 0).is_ok());
         assert_eq!(context.count(), 2);
     }
