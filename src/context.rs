@@ -243,6 +243,7 @@ fn archive_markdown(
     identity: &ArchiveIdentity,
     filename: &str,
     previous: Option<&str>,
+    snapshot: &str,
     messages: &[Value],
 ) -> Result<String, String> {
     let now = SystemTime::now()
@@ -251,7 +252,7 @@ fn archive_markdown(
         .as_secs();
     let safe_name = identity.chat_name.replace('\r', " ").replace('\n', " ");
     let mut output = format!(
-        "# Conversation context archive\n\n- Chat: {safe_name}\n- Archive: {filename}\n- Created (Unix): {now}\n- Messages: {}\n",
+        "# Conversation context archive\n\n- Chat: {safe_name}\n- Archive: {filename}\n- Created (Unix): {now}\n- Snapshot: {snapshot}\n- Messages: {}\n",
         messages.len()
     );
     if let Some(previous) = previous {
@@ -339,6 +340,14 @@ fn save_archive(
     let directory = context_directory(workspace, &identity.chat_id, true)?
         .ok_or("Cannot create context archive directory.")?;
     let files = archive_files(&directory)?;
+    let snapshot_bytes = serde_json::to_vec(messages).map_err(|error| error.to_string())?;
+    let snapshot = blake3::hash(&snapshot_bytes).to_hex().to_string();
+    if let Some(latest) = files.last() {
+        let previous = read_archive(&latest.path)?;
+        if previous.lines().any(|line| line == format!("- Snapshot: {snapshot}")) {
+            return Ok(format!(".agenthera/contexts/{}/{}", identity.chat_id, latest.name));
+        }
+    }
     if files.len() >= MAX_ARCHIVES {
         return Err(format!("This chat already has {MAX_ARCHIVES} context archives; refusing to discard or overwrite history."));
     }
@@ -349,6 +358,7 @@ fn save_archive(
         identity,
         &filename,
         files.last().map(|file| file.name.as_str()),
+        &snapshot,
         messages,
     )?;
     write_new_private(&path, content.as_bytes())?;
@@ -798,15 +808,13 @@ pub(crate) fn search_archives(
     if archives.is_empty() {
         return Ok("No archived context exists for this chat yet.".into());
     }
-    let mut database = load_vector_database(&directory, &embedding.provider())?;
-    if database.records.is_empty() {
-        let identity = ArchiveIdentity {
-            chat_id: chat_id.to_owned(),
-            chat_name: "chat".into(),
-        };
-        index_archives(workspace, &identity, embedding)?;
-        database = load_vector_database(&directory, &embedding.provider())?;
-    }
+    let identity = ArchiveIdentity {
+        chat_id: chat_id.to_owned(),
+        chat_name: "chat".into(),
+    };
+    // Index newly added archives even when an earlier index already exists.
+    index_archives(workspace, &identity, embedding)?;
+    let database = load_vector_database(&directory, &embedding.provider())?;
     if database.records.is_empty() {
         return Err(
             "Context archives exist but the vector database has no indexed passages.".into(),
@@ -1056,6 +1064,11 @@ impl Context {
         let embedding = self.embedding.as_ref().ok_or(
             "A vector embedding model is not configured; the full live context was preserved.",
         )?;
+        // Recover any archive left by a previous failed indexing attempt
+        // before writing this snapshot, preventing duplicate numbered copies.
+        index_archives(workspace, identity, embedding).map_err(|error| {
+            format!("Could not finish indexing an existing context archive: {error}. The full live context was preserved.")
+        })?;
         let archive_messages = messages[1..].to_vec();
         let archive_path = save_archive(workspace, identity, &archive_messages)?;
         index_archives(workspace, identity, embedding).map_err(|error| {
@@ -1225,6 +1238,25 @@ mod tests {
         assert_eq!(cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]), Some(1.0));
         assert_eq!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]), Some(0.0));
         assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), None);
+    }
+
+    #[test]
+    fn saving_identical_context_reuses_the_existing_archive() {
+        let root = temp_workspace();
+        fs::create_dir_all(&root).unwrap();
+        let id = identity();
+        let messages = vec![
+            json!({"role":"user","content":"Preserve all earlier work"}),
+            json!({"role":"assistant","content":"This is the full response."}),
+        ];
+        let first = save_archive(&root, &id, &messages).unwrap();
+        let second = save_archive(&root, &id, &messages).unwrap();
+        assert_eq!(first, second);
+        let directory = context_directory(&root, &id.chat_id, false).unwrap().unwrap();
+        assert_eq!(archive_files(&directory).unwrap().len(), 1);
+        let archive = fs::read_to_string(root.join(first)).unwrap();
+        assert!(archive.lines().any(|line| line.starts_with("- Snapshot: ")));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
