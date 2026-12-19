@@ -1866,7 +1866,7 @@ mod tests {
         let error = map_image_point(&monitor, (1024, 576), 25, 970).unwrap_err();
         assert!(error.contains("screenshot bounds 1024x576"));
         assert!(error.contains("valid x=0..1023, y=0..575"));
-        assert!(error.contains("Native resolution is 1920x1080"));
+        assert!(error.contains("Native target size is 1920x1080"));
         assert!(error.contains("No desktop input was sent"));
     }
 
