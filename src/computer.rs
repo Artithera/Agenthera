@@ -1188,8 +1188,16 @@ fn capture_all_monitors(
             y.saturating_add(desktop_origin.1),
         )
     });
-    let desktop_left = monitors.iter().map(|monitor| i64::from(monitor.x)).min().unwrap();
-    let desktop_top = monitors.iter().map(|monitor| i64::from(monitor.y)).min().unwrap();
+    let desktop_left = monitors
+        .iter()
+        .map(|monitor| i64::from(monitor.x))
+        .min()
+        .unwrap();
+    let desktop_top = monitors
+        .iter()
+        .map(|monitor| i64::from(monitor.y))
+        .min()
+        .unwrap();
     let mut displays = Vec::with_capacity(monitors.len());
     let mut details = Vec::with_capacity(monitors.len());
 
@@ -1251,18 +1259,14 @@ fn capture_all_monitors(
         }) {
             let local_x = i64::from(cursor_x) - i64::from(monitor.x);
             let local_y = i64::from(cursor_y) - i64::from(monitor.y);
-            let (scaled_width, scaled_height) = Preview::quarter_resolution(
-                monitor.width as u32,
-                monitor.height as u32,
-            );
+            let (scaled_width, scaled_height) =
+                Preview::quarter_resolution(monitor.width as u32, monitor.height as u32);
             let composite_x = (i64::from(monitor.x) - desktop_left + 2) / 4;
             let composite_y = (i64::from(monitor.y) - desktop_top + 2) / 4;
             let pointer_x = composite_x
-                + ((local_x * 2 + 1) * i64::from(scaled_width)
-                    / (2 * i64::from(monitor.width)));
+                + ((local_x * 2 + 1) * i64::from(scaled_width) / (2 * i64::from(monitor.width)));
             let pointer_y = composite_y
-                + ((local_y * 2 + 1) * i64::from(scaled_height)
-                    / (2 * i64::from(monitor.height)));
+                + ((local_y * 2 + 1) * i64::from(scaled_height) / (2 * i64::from(monitor.height)));
             preview.mark_pointer(pointer_x as u32, pointer_y as u32);
         }
     }
