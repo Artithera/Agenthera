@@ -1438,6 +1438,9 @@ const MALFORMED_LIVE_EDIT_RECOVERY: &str =
 const FULL_STRATEGY_RECOVERY: &str =
     "Full strategy was rejected because the instruction did not explicitly request a complete-file rewrite or the file exceeds the full-strategy constraints. Retry the same natural-language task with strategy=auto (incremental); do not restate or regenerate the entire file. The model's incremental response must contain only JSON objects with start, end and text.";
 
+const DUPLICATE_DECLARATION_RECOVERY: &str =
+    "The candidate contains a genuinely repeated declaration-bearing block. The transaction was not committed. Read the current source, keep existing declarations and unchanged surrounding code only once, and retry the requested localized change with strategy=auto (incremental). Do not repeat the same full-file response or weaken candidate validation.";
+
 fn file_tool_recovery(name: &str, success: bool, output: &str) -> Option<&'static str> {
     if success { return None; }
     match name {
@@ -1447,6 +1450,9 @@ fn file_tool_recovery(name: &str, success: bool, output: &str) -> Option<&'stati
             || output.contains("Full editing is reserved for explicit complete-file rewrites") =>
         {
             Some(FULL_STRATEGY_RECOVERY)
+        }
+        "live_edit" if output.contains("Generated source repeats a declaration block") => {
+            Some(DUPLICATE_DECLARATION_RECOVERY)
         }
         "live_edit" if [
             "Expected a JSON edit object.",
@@ -6169,6 +6175,15 @@ mod tests {
             false,
             "Error: Full editing requires an unbounded complete-file rewrite with no selected line range.",
         ).is_some());
+
+        let duplicate = file_tool_recovery(
+            "live_edit",
+            false,
+            "Error: Generated source repeats a declaration block that was not duplicated in the original file. No changes saved.",
+        ).unwrap();
+        assert!(duplicate.contains("genuinely repeated declaration-bearing block"));
+        assert!(duplicate.contains("strategy=auto (incremental)"));
+        assert!(duplicate.contains("Do not repeat the same full-file response"));
         assert!(file_tool_recovery("live_edit", true, "Edited file").is_none());
         assert!(file_tool_recovery("live_edit", false, "User denied approval.").is_none());
     }
