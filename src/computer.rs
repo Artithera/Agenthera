@@ -54,19 +54,8 @@ struct Monitor {
 }
 
 impl Monitor {
-    fn is_virtual_desktop_overview(&self) -> bool {
-        matches!(
-            self.name.as_str(),
-            "Virtual desktop overview" | "X11 root overview"
-        )
-    }
-
     fn image_size(&self) -> (u32, u32) {
-        if self.is_virtual_desktop_overview() {
-            Preview::scaled_overview_resolution(self.width as u32, self.height as u32)
-        } else {
-            (self.width as u32, self.height as u32)
-        }
+        Preview::quarter_resolution(self.width as u32, self.height as u32)
     }
 
     fn description(&self) -> String {
@@ -191,12 +180,8 @@ impl CaptureRegion {
         }
         Ok(self)
     }
-    fn image_size(self, monitor: &Monitor) -> (u32, u32) {
-        if monitor.is_virtual_desktop_overview() {
-            Preview::scaled_overview_resolution(self.width, self.height)
-        } else {
-            (self.width, self.height)
-        }
+    fn image_size(self, _monitor: &Monitor) -> (u32, u32) {
+        Preview::quarter_resolution(self.width, self.height)
     }
 }
 
@@ -947,7 +932,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     let mut view_rectangle = None;
     let report = match action {
         "monitors" => format!(
-            "Captured monitor {} at full native resolution. This image replaces the previous Computer Use capture set. Inspect the entire screen before choosing a target. On multi-display systems, pass monitor: N explicitly on subsequent screenshot, view and input actions to keep targeting the intended display. Call action=monitors with a different monitor index to inspect another display. Coordinates are exact pixels in this image, not global desktop coordinates.\n{}",
+            "Captured monitor {} at 25% of native width and height. This image replaces the previous Computer Use capture set. Inspect the entire screen before choosing a target. On multi-display systems, pass monitor: N explicitly on subsequent screenshot, view and input actions to keep targeting the intended display. Call action=monitors with a different monitor index to inspect another display. Coordinates are exact pixels in this image, not global desktop coordinates.\n{}",
             monitor.index, monitor_report(&monitors)
         ),
         "overview" => {
@@ -955,13 +940,13 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             format!("Captured the full virtual desktop overview ({}x{} native pixels; downscaled for orientation only). Use action=screenshot with a monitor index before any coordinate action.", width, height)
         }
         "window" => format!(
-            "Focused application window '{}' ({}) and captured its client area at desktop bounds ({}, {}) {}x{} pixels; attached screenshot is {}x{} pixels.",
+            "Focused application window '{}' ({}) and captured its client area at desktop bounds ({}, {}) {}x{} native pixels; attached screenshot is {}x{} pixels (25% of native width and height).",
             window_target.as_ref().map(|window| window.title.as_str()).unwrap_or(""),
             window_target.as_ref().map(|window| window.id.as_str()).unwrap_or(""),
             monitor.x, monitor.y, monitor.width, monitor.height, frame.image_size.0, frame.image_size.1
         ),
         "screenshot" => format!(
-            "Captured {target_label} viewport at target-local native offset ({}, {}) with size {}x{} pixels; target desktop origin=({}, {}), captured desktop rectangle=({}, {}) {}x{}; attached screenshot is {}x{} pixels.",
+            "Captured {target_label} viewport at target-local native offset ({}, {}) with size {}x{} native pixels; target desktop origin=({}, {}), captured desktop rectangle=({}, {}) {}x{}; attached screenshot is {}x{} pixels at 25% scale.",
             frame.region.x, frame.region.y, frame.region.width, frame.region.height,
             monitor.x, monitor.y,
             monitor.x.saturating_add(frame.region.x as i32),
@@ -1202,7 +1187,8 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         capture_overview()?
     } else {
         capture(&monitor, capture_frame.region, desktop_origin)?
-    };
+    }
+    .into_quarter_resolution();
     if action == "monitors" {
         *shared
             .monitor_inventory_required
@@ -1591,14 +1577,6 @@ fn window_monitor(window: &NativeWindow, displays: &[Monitor]) -> Monitor {
         dpi_y: display.map_or(96, |item| item.dpi_y),
     }
 }
-fn capture_preview(monitor: &Monitor, image: RgbImage) -> Preview {
-    if monitor.is_virtual_desktop_overview() {
-        Preview::from_rgb_overview(image)
-    } else {
-        Preview::from_rgb_native(image)
-    }
-}
-
 fn window_report(windows: &[NativeWindow]) -> String {
     if windows.is_empty() {
         return "No application windows with usable bounds were detected. Use action=monitors for desktop wide inspection or refresh the window list after opening the target app.".into();
@@ -2024,9 +2002,12 @@ fn accessible_target_rect(target: &AccessibleTarget) -> Option<(i32, i32, i32, i
     (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
 }
 
+#[cfg(any(windows, test))]
 type PixelRect = (i32, i32, i32, i32);
+#[cfg(any(windows, test))]
 type MappedPixelRects = (PixelRect, PixelRect);
 
+#[cfg(any(windows, test))]
 fn clip_desktop_rect_to_viewport(
     monitor: &Monitor,
     frame: ViewportFrame,
@@ -3002,7 +2983,7 @@ fn capture(
     for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
         rgb.put_pixel(i as u32 % w as u32, i as u32 / w as u32, Rgb([pixel[2], pixel[1], pixel[0]]));
     }
-    Ok(capture_preview(monitor, rgb))
+    Ok(Preview::from_rgb_native(rgb))
 }
 
 #[cfg(target_os = "linux")]
@@ -3058,7 +3039,7 @@ fn capture(
         }
         XDestroyImage(image);
         XCloseDisplay(display);
-        Ok(capture_preview(monitor, rgb))
+        Ok(Preview::from_rgb_native(rgb))
     }
 }
 
@@ -3745,8 +3726,8 @@ mod tests {
             dpi_y: 96,
         };
         let full = CaptureRegion::full(&m).unwrap();
-        assert_eq!(full.image_size(&m), (3840, 2160));
-        let first = image_rect_to_region(&m, full, full.image_size(&m), 320, 180, 640, 360).unwrap();
+        assert_eq!(full.image_size(&m), (960, 540));
+        let first = image_rect_to_region(&m, full, full.image_size(&m), 80, 45, 160, 90).unwrap();
         assert_eq!(
             first,
             CaptureRegion {
@@ -3757,7 +3738,7 @@ mod tests {
             }
         );
         let second =
-            image_rect_to_region(&m, first, first.image_size(&m), 256, 144, 256, 144).unwrap();
+            image_rect_to_region(&m, first, first.image_size(&m), 64, 36, 64, 36).unwrap();
         assert_eq!(
             second,
             CaptureRegion {
@@ -3767,10 +3748,10 @@ mod tests {
                 height: 144
             }
         );
-        assert_eq!(second.image_size(&m), (256, 144));
+        assert_eq!(second.image_size(&m), (64, 36));
     }
     #[test]
-    fn monitor_screenshot_preview_preserves_native_resolution() {
+    fn computer_use_monitor_previews_use_quarter_resolution() {
         let monitor = Monitor {
             index: 0,
             name: "primary".into(),
@@ -3782,8 +3763,14 @@ mod tests {
             dpi_x: 96,
             dpi_y: 96,
         };
-        let preview = capture_preview(&monitor, RgbImage::new(3840, 2160));
-        assert_eq!(preview.dimensions(), (3840, 2160));
+        let preview = Preview::from_rgb_native(RgbImage::new(3840, 2160))
+            .into_quarter_resolution();
+        assert_eq!(preview.dimensions(), (960, 540));
+        assert_eq!(monitor.image_size(), preview.dimensions());
+        assert_eq!(
+            ViewportFrame::predicted(CaptureRegion::full(&monitor).unwrap(), &monitor).image_size,
+            (960, 540)
+        );
     }
 
     #[test]
@@ -3800,17 +3787,15 @@ mod tests {
             minimized: false,
         };
         let target = window_monitor(&window, &[]);
-        let frame = ViewportFrame {
-            region: CaptureRegion::full(&target).unwrap(),
-            image_size: (1280, 800),
-        };
+        let frame = ViewportFrame::predicted(CaptureRegion::full(&target).unwrap(), &target);
+        assert_eq!(frame.image_size, (320, 200));
         assert_eq!(
             map_view_image_point(
                 &target,
                 frame.region,
                 frame.image_size,
-                640,
-                400,
+                160,
+                100,
                 (-1280, -100)
             )
             .unwrap(),
@@ -3839,11 +3824,11 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
-            // The captured region is attached at its native dimensions.
-            image_size: (1920, 1080),
+            // The captured region is attached at one quarter of its native dimensions.
+            image_size: (480, 270),
         };
         assert_eq!(
-            map_view_image_point(&monitor, frame.region, frame.image_size, 960, 540, (0, 0),)
+            map_view_image_point(&monitor, frame.region, frame.image_size, 240, 135, (0, 0),)
                 .unwrap(),
             (1200, 660)
         );
