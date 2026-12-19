@@ -5032,7 +5032,8 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(description.contains("its attached image is a screenshot of the selected monitor"));
-        assert!(description.contains("every action except monitors and overview must include the monitor index"));
+        assert!(description
+            .contains("every action except monitors and overview must include the monitor index"));
         assert!(description.contains("Keep the same monitor index on every subsequent action"));
         assert!(description.contains("Alt+Tab"));
         assert!(description.contains("do not call action=screenshot before each input"));
