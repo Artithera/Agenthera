@@ -791,7 +791,13 @@ fn legacy_settings_stay_solo_and_team_preference_round_trips() {
     assert!(serde_json::from_str::<Config>(&saved).unwrap().team_mode);
     let (server, mut config) = fixture(true, false);
     // Preserve a real default-context smoke test with the full tool schema.
+    // The full tool prompt crosses the archive threshold at the default size.
     config.context_capacity = Config::default().context_capacity;
+    config.active_chat_id = Some(crate::history::new_id());
+    config.active_chat_title = Some("Default context smoke test".into());
+    let (embedding_endpoint, embedding_worker) = mock_embeddings();
+    config.context_embedding_endpoint = embedding_endpoint;
+    config.context_embedding_model = "mock-embedding".into();
     let (rx, _, dir) = launch(config);
     // Report the actual agent failure if context preparation rejects the
     // request before it reaches the mock server.
@@ -813,7 +819,8 @@ fn legacy_settings_stay_solo_and_team_preference_round_trips() {
     assert!(names.iter().any(|t| t["function"]["name"] == "environment_info"));
     reply(socket, json!({"content":"Solo"}));
     assert!(matches!(rx.iter().last(), Some(Event::Done(Ok(answer))) if answer == "Solo"));
-    fs::remove_dir(dir).unwrap();
+    embedding_worker.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "local-model-tests")]
