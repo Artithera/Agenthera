@@ -998,8 +998,9 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
     }
     let archive_identity = config.active_chat_id.clone().zip(config.active_chat_title.clone())
         .map(|(chat_id, chat_name)| crate::context::ArchiveIdentity { chat_id, chat_name });
+    let embedding = crate::context::embedding_config(config);
     let mut context = crate::context::Context::new_for_chat(
-        capacity, &messages, fallback, Some(&root), archive_identity,
+        capacity, &messages, fallback, Some(&root), archive_identity, Some(embedding),
     );
     let mut overflow_retries = 0;
     let mut verification = Verification::default();
@@ -1041,7 +1042,7 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
             note
         } else { String::new() };
         if context.count() != before {
-            status(tx, format!("Context compaction #{}: retained current objective and recent tool results; older context summarized.", context.count()));
+            status(tx, format!("Context archive #{} indexed; only system instructions, the current objective and archive reference remain in the prompt.", context.count()));
         }
         let _ = tx.send(Event::Context { used: prompt, capacity: capacity as u64, estimated: true, compactions: context.count() });
         let _ = tx.send(Event::RoundStarted);
@@ -3492,7 +3493,9 @@ fn execute(
     }
     let review_settings = config.review;
     match name {
-        "search_context" => crate::context::search_archives(root, config.active_chat_id.as_deref(), args),
+        "search_context" => crate::context::search_archives(
+            root, config.active_chat_id.as_deref(), args, &crate::context::embedding_config(config),
+        ),
         "read_context" => crate::context::read_archive_range(root, config.active_chat_id.as_deref(), args, config.context_capacity),
         "chat_history" => {
             let workspace = crate::history::workspace_path(&config.workspace)?;
