@@ -941,7 +941,7 @@ impl Context {
 
     pub fn new_for_chat_with_embedding(
         capacity: u32,
-        messages: &[Value],
+        _messages: &[Value],
         fallback: Option<String>,
         workspace: Option<&Path>,
         identity: Option<ArchiveIdentity>,
