@@ -202,8 +202,8 @@ mod tests {
         let mut messages = vec![json!({"role":"system","content":"policy"}),
             json!({"role":"user","content":"old".repeat(4000)}), json!({"role":"assistant","content":"prior answer"}),
             json!({"role":"user","content":objective}),
-            json!({"role":"assistant","tool_calls":[{"id":"old","function":{"name":"write_file","arguments":json!({"path":"a.rs","content":"x".repeat(9000)}).to_string()}}]}),
-            json!({"role":"tool","tool_call_id":"old","content":"Wrote 9000 bytes to a.rs"}),
+            json!({"role":"assistant","tool_calls":[{"id":"old","function":{"name":"write_file","arguments":json!({"path":"a.rs","content":"x".repeat(20_000)}).to_string()}}]}),
+            json!({"role":"tool","tool_call_id":"old","content":"Wrote 20000 bytes to a.rs"}),
             json!({"role":"assistant","tool_calls":[{"id":"recent","function":{"name":"read_file","arguments":"{\"path\":\"b.rs\"}"}}]}),
             json!({"role":"tool","tool_call_id":"recent","content":"fn main() {}"})];
         let mut context = Context::new(4096, &messages, None);
@@ -211,7 +211,7 @@ mod tests {
         assert!(used < 4096 * 95 / 100);
         assert_eq!(context.count(), 1);
         assert!(messages[1]["content"].as_str().unwrap().contains(objective));
-        assert!(messages[1]["content"].as_str().unwrap().contains("Wrote 9000 bytes to a.rs"));
+        assert!(messages[1]["content"].as_str().unwrap().contains("Wrote 20000 bytes to a.rs"));
         for (i, message) in messages.iter().enumerate() {
             if role(message) == "tool" {
                 assert!(messages[..i].iter().any(|m| m["tool_calls"].as_array().is_some_and(|calls| calls.iter().any(|c| c["id"] == message["tool_call_id"]))));
@@ -251,7 +251,7 @@ mod tests {
     fn small_context_keeps_valid_prompt_when_preferred_reserve_does_not_fit() {
         let mut messages = vec![json!({"role":"system","content":"policy"}),
             json!({"role":"user","content":"objective"})];
-        let tools = vec![json!({"schema":"x".repeat(9600)})];
+        let tools = vec![json!({"schema":"x".repeat(13_000)})];
         let original = messages.clone();
         let mut context = Context::new(4096, &messages, None);
         let used = context.prepare(&mut messages, &tools, Some(2048), 0).unwrap();

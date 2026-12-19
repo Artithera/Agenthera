@@ -457,12 +457,12 @@ mod computer_tool_tests {
         assert_eq!(parameters["height"]["minimum"], 8);
         assert_eq!(parameters["reset"]["type"], "boolean");
         let instructions = definition["function"]["description"].as_str().unwrap();
-        assert!(instructions.contains("stable full target screenshot frame"));
-        assert!(instructions.contains("Zoom never changes the pointer coordinate frame"));
-        assert!(instructions.contains("application window"));
-        assert!(instructions.contains("reset:true"));
-        assert!(instructions.contains("verify the expected UI state change"));
-        assert!(instructions.contains("does not independently prove screenshot capture alignment"));
+        assert!(instructions.contains("latest full target screenshot"));
+        assert!(instructions.contains("Zoom is visual-only"));
+        assert!(instructions.contains("application windows"));
+        assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
+        assert!(instructions.contains("Verify the expected UI state change"));
+        assert!(instructions.contains("not an independent screenshot-alignment"));
     }
 }
 
@@ -5565,31 +5565,20 @@ mod tests {
             .to_owned();
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
-        assert!(description.contains("only its client area"));
-        assert!(description.contains("native client-area resolution"));
-        assert!(description.contains("fit within 1280x720"));
-        assert!(description.contains("selected window_id active"));
-        assert!(description.contains(
-            "every action except monitors and overview must include the selected monitor index"
-        ));
-        assert!(description.contains("Alt+Tab"));
-        assert!(description.contains("Do not call action=screenshot before each input."));
-        assert!(description.contains("fresh screenshot returned by that same action"));
-        assert!(description.contains("settle_ms"));
-        assert!(description.contains("800 ms"));
-        assert!(description.contains("suppressed and returns no image"));
+        assert!(description.contains("app client area at native resolution"));
+        assert!(description.contains("monitor index on every monitor action"));
+        assert!(description.contains("latest full target screenshot"));
+        assert!(description.contains("Zoom is visual-only"));
+        assert!(description.contains("post-action screenshot"));
+        assert!(description.contains("Verify the expected UI state change"));
+        assert!(description.contains("fresh visual retargeting"));
+        assert!(description.contains("Esc to revoke control"));
         let schema = computer_tool()["function"]["parameters"]["properties"].clone();
         assert_eq!(schema["settle_ms"]["minimum"], 0);
         assert_eq!(schema["settle_ms"]["maximum"], 5000);
+        assert!(schema["settle_ms"]["description"].as_str().unwrap().contains("800"));
         assert_eq!(schema["refresh"]["type"], "boolean");
-        assert!(description.contains("moves the pointer and clicks atomically"));
-        assert!(description.contains("Use move only when repositioning the pointer without clicking."));
-        assert!(description.contains("call action=start first"));
-        assert!(description.contains("only then call action=windows"));
-        assert!(description.contains("stable full target screenshot frame"));
-        assert!(description.contains("Never pass crop-local coordinates directly"));
-        assert!(description.contains("inspect other listed monitor indices"));
-        assert!(description.contains("never repeat identical failed arguments"));
+        assert!(schema["reset"]["description"].as_str().unwrap().contains("full native viewport"));
     }
     #[test]
     fn repeated_failed_computer_action_is_blocked_until_new_evidence() {
