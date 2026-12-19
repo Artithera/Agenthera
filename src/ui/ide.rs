@@ -752,10 +752,6 @@ impl Editor {
         }
     }
 
-    pub fn open_computer_image(&mut self, image: egui::ColorImage) {
-        self.open_computer_images(vec![("Desktop".into(), image)]);
-    }
-
     pub fn open_computer_images(&mut self, images: Vec<(String, egui::ColorImage)>) {
         if images.is_empty() {
             return;
