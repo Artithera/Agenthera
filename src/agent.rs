@@ -2206,7 +2206,7 @@ fn execute_computer(
             }
             if !crate::computer::active() {
                 request_approval(tx, cancel, None, "Allow Agenthera to control the desktop".into(),
-                    "Agenthera will capture the selected monitor, or the full desktop only when you request an overview, and send screenshots to the configured inference endpoint. Visible messages, account details and notifications may be exposed to that model. It can move the pointer, click, type and press keys. Approval is required for every new session. Press Esc at any time, even in another application, to revoke control, cancel this agent turn and release held inputs.".into())?;
+                    "Agenthera first enumerates application windows, then captures the selected application client area or monitor, and captures the full desktop only when you request an overview. Screenshots are sent to the configured inference endpoint. Visible messages, account details and notifications may be exposed to that model. It can move the pointer, click, type and press keys. Approval is required for every new session. Press Esc at any time, even in another application, to revoke control, cancel this agent turn and release held inputs.".into())?;
                 check_cancel(cancel)?;
                 let task_cancel = config.computer_cancel.as_ref().ok_or("Computer cancellation is unavailable; restart this task.")?.clone();
                 crate::computer::start(task_cancel)?;
