@@ -111,11 +111,16 @@ impl ViewportState{
     fn current(&self,monitor:&Monitor)->Result<CaptureRegion,String>{
         self.entries.iter().find(|(cached,_)|cached==monitor).map(|(_,region)|region.validate(monitor)).unwrap_or_else(||CaptureRegion::full(monitor))
     }
-    fn set(&mut self,monitor:Monitor,region:CaptureRegion){
-        if let Some((_,cached))=self.entries.iter_mut().find(|(item,_)|*item==monitor){*cached=region;return;}
-        const MAX_VIEWPORTS:usize=16;
-        if self.entries.len()==MAX_VIEWPORTS{self.entries.remove(0);}
-        self.entries.push((monitor,region));
+    fn set(&mut self, monitor: Monitor, region: CaptureRegion) {
+        if let Some(index) = self.entries.iter().position(|(cached, _)| cached == &monitor) {
+            self.entries[index].1 = region;
+            return;
+        }
+        const MAX_VIEWPORTS: usize = 16;
+        if self.entries.len() == MAX_VIEWPORTS {
+            self.entries.remove(0);
+        }
+        self.entries.push((monitor, region));
     }
     fn retain_monitors(&mut self,monitors:&[Monitor]){self.entries.retain(|(cached,_)|monitors.iter().any(|monitor|monitor==cached));}
 }
@@ -547,6 +552,7 @@ fn monitor_report(monitors: &[Monitor]) -> String {
     monitors.iter().map(Monitor::description).collect::<Vec<_>>().join("\n")
 }
 
+#[cfg(test)]
 fn map_image_point(monitor:&Monitor,image_size:(u32,u32),x:i32,y:i32)->Result<(i32,i32),String>{
     map_view_image_point(monitor,CaptureRegion::full(monitor)?,image_size,x,y,(0,0))
 }
