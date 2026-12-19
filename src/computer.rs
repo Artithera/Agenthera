@@ -1373,7 +1373,7 @@ struct MappedPoint {
 
 // Project the horizontal component of a SLERP along a unit semicircle onto
 // [0, 1]. This gives zero velocity at both ends while preserving a straight,
- // predictable screen-space path instead of orbiting around the screen origin.
+// predictable screen-space path instead of orbiting around the screen origin.
 fn slerp_progress(progress: f64) -> f64 {
     let angle = std::f64::consts::PI * progress.clamp(0.0, 1.0);
     ((1.0 - angle.cos()) * 0.5).clamp(0.0, 1.0)
