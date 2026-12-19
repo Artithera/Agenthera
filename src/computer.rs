@@ -912,13 +912,18 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             frame.region.x, frame.region.y, frame.region.width, frame.region.height
         )
     };
+    let pointer_image_label = if action == "view" && args["reset"] != true {
+        "zoom-image"
+    } else {
+        "attached-image"
+    };
     let pointer_note = match (action == "overview", expected_pointer_pixel, pointer_pixel) {
         (true, _, _) => String::new(),
         (false, Some((expected_x, expected_y)), Some((actual_x, actual_y))) => {
             let dx = i64::from(actual_x) - i64::from(expected_x);
             let dy = i64::from(actual_y) - i64::from(expected_y);
             let marker_note = preview_pointer_pixel.map(|(x, y)| {
-                format!(" The crosshair is visible at zoom-image pixel ({x}, {y}).")
+                format!(" The crosshair is visible at {pointer_image_label} pixel ({x}, {y}).")
             }).unwrap_or_default();
             format!(
                 "\nRequested pointer target in stable full screenshot: ({expected_x}, {expected_y}). OS-verified cursor in stable full screenshot: ({actual_x}, {actual_y}); displacement dx={dx}, dy={dy}.{marker_note} Use the measured displacement to distinguish visual estimation error from coordinate mapping error."
@@ -926,7 +931,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         }
         (false, None, Some((x, y))) => {
             let marker_note = preview_pointer_pixel.map(|(px, py)| {
-                format!(" The crosshair is visible at attached-image pixel ({px}, {py}).")
+                format!(" The crosshair is visible at {pointer_image_label} pixel ({px}, {py}).")
             }).unwrap_or_default();
             format!(
                 "\nOS-verified pointer position in stable full screenshot: ({x}, {y}).{marker_note} Use it as a calibration anchor."
