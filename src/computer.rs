@@ -602,11 +602,11 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     };
 
     let requested_window = args.get("window_id").and_then(Value::as_str);
-    if action == "monitors" && capture_all_monitors_by_default(args) {
+    if action == "monitors" && capture_all_monitors_by_default(args) && monitor_inventory_required {
         if requested_window.is_some() {
             return Err("Do not pass window_id for a desktop-wide action.".into());
         }
-        return capture_stitched_monitors(&shared, &monitors, args);
+        return capture_stitched_monitors(&shared, &monitors, desktop_origin, args);
     }
     if action == "windows" {
         if requested_window.is_some() || args.get("monitor").is_some_and(|value| !value.is_null()) {
@@ -1064,7 +1064,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     Ok((report, vec![(target_label, preview)]))
 }
 fn capture_stitched_monitors(
-    shared: &Shared, monitors: &[Monitor], args: &Value,
+    shared: &Shared, monitors: &[Monitor], desktop_origin: (i32, i32), args: &Value,
 ) -> Result<(String, Vec<(String, Preview)>), String> {
     const MAX_TOTAL_MONITOR_PIXELS: u64 = 80_000_000;
     let total_pixels = monitors.iter().try_fold(0u64, |total, monitor| {
@@ -1081,13 +1081,13 @@ fn capture_stitched_monitors(
     *shared.selected_window.lock().map_err(|_| "Computer selected window state unavailable.")? = None;
     shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?.retain_monitors(monitors);
     shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?.retain_monitors(monitors);
-    let cursor = cursor_position().ok();
+    let cursor = cursor_position().ok().map(|(x, y)| (x.saturating_add(desktop_origin.0), y.saturating_add(desktop_origin.1)));
     let mut captures = Vec::with_capacity(monitors.len());
     let mut details = Vec::with_capacity(monitors.len());
     for monitor in monitors {
         check(shared)?;
         let region = CaptureRegion::full(monitor)?;
-        let preview = capture(monitor, region, (0, 0))?;
+        let preview = capture(monitor, region, desktop_origin)?;
         let frame = ViewportFrame { region, image_size: preview.dimensions() };
         shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?.set(monitor.clone(), frame);
         shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?.record(monitor.clone(), region);
