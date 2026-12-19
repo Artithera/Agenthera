@@ -23,7 +23,7 @@ use std::{
         mpsc, Arc, Mutex, OnceLock,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +35,8 @@ struct Monitor {
     width: i32,
     height: i32,
     primary: bool,
-}
+    dpi_x: u32,
+    dpi_y: u32,
 
 impl Monitor {
     fn is_virtual_desktop_overview(&self) -> bool {
@@ -56,9 +57,9 @@ impl Monitor {
     fn description(&self) -> String {
         let (image_width, image_height) = self.image_size();
         format!(
-            "Monitor {}: {}{}; position ({}, {}); native resolution {}x{}; screenshot resolution {}x{}",
+            "Monitor {}: {}{}; position ({}, {}); native resolution {}x{}; screenshot resolution {}x{}; DPI {}x{}",
             self.index, self.name, if self.primary { " (primary)" } else { "" },
-            self.x, self.y, self.width, self.height, image_width, image_height
+            self.x, self.y, self.width, self.height, image_width, image_height, self.dpi_x, self.dpi_y
         )
     }
 }
@@ -122,6 +123,7 @@ struct Shared {
     gate: Arc<Mutex<()>>,
     held: Arc<Mutex<Vec<Held>>>,
     capture_history: Arc<Mutex<CaptureHistory>>,
+    observation: Arc<Mutex<Option<ScreenshotObservation>>>,
     viewports: Arc<Mutex<ViewportState>>,
     selected_window: Arc<Mutex<Option<String>>>,
     window_refresh_required: Arc<Mutex<bool>>,
@@ -279,6 +281,126 @@ impl ViewportFrame {
     }
 }
 
+const MAX_SCREENSHOT_OBSERVATION_AGE: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+struct ScreenshotObservation {
+    id: String,
+    monitor: Monitor,
+    frame: ViewportFrame,
+    captured_at: Instant,
+    captured_at_unix_ms: u128,
+}
+
+impl ScreenshotObservation {
+    fn new(monitor: &Monitor, frame: ViewportFrame) -> Self {
+        let captured_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Self {
+            id: format!("shot_{}", crate::history::new_id()),
+            monitor: monitor.clone(),
+            frame,
+            captured_at: Instant::now(),
+            captured_at_unix_ms,
+        }
+    }
+
+    fn matches_target(&self, monitor: &Monitor, frame: ViewportFrame) -> bool {
+        self.monitor == *monitor && self.frame == frame
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.captured_at.elapsed() <= MAX_SCREENSHOT_OBSERVATION_AGE
+    }
+
+    fn report(&self) -> String {
+        format!(
+            "Screenshot observation: screenshot_id={}; captured_at_unix_ms={}; target={}; desktop_origin=({},{}); target_size={}x{}; viewport_offset=({},{}); viewport_size={}x{}; screenshot_size={}x{}; dpi={}x{}. Copy this exact screenshot_id into the next visual pointer action. The ID expires after {} seconds and is invalidated by any newer screenshot or changed target geometry.",
+            self.id, self.captured_at_unix_ms, self.monitor.name,
+            self.monitor.x, self.monitor.y, self.monitor.width, self.monitor.height,
+            self.frame.region.x, self.frame.region.y,
+            self.frame.region.width, self.frame.region.height,
+            self.frame.image_size.0, self.frame.image_size.1,
+            self.monitor.dpi_x, self.monitor.dpi_y,
+            MAX_SCREENSHOT_OBSERVATION_AGE.as_secs(),
+        )
+    }
+}
+
+fn validate_screenshot_observation(
+    observation: Option<&ScreenshotObservation>,
+    screenshot_id: Option<&str>,
+    monitor: &Monitor,
+    frame: ViewportFrame,
+) -> Result<(), String> {
+    let observation = observation.ok_or(
+        "No actionable screenshot observation is available. Capture the selected monitor or application at native resolution before using visual coordinates. No input was sent."
+    )?;
+    let screenshot_id = screenshot_id.ok_or(
+        "Visual coordinate actions require screenshot_id copied from the latest screenshot report. No input was sent."
+    )?;
+    if observation.id != screenshot_id {
+        return Err(format!(
+            "Stale screenshot_id. The latest observation is {}. Reinspect the latest screenshot and recompute the target rectangle. No input was sent.",
+            observation.id
+        ));
+    }
+    if !observation.matches_target(monitor, frame) {
+        return Err(format!(
+            "The screenshot_id does not match the current target geometry ({} at ({},{}), {}x{}). Capture the selected monitor or window again. No input was sent.",
+            monitor.name, monitor.x, monitor.y, monitor.width, monitor.height
+        ));
+    }
+    if !observation.is_fresh() {
+        return Err(format!(
+            "The screenshot observation is older than {} seconds. Refresh the screenshot, reidentify the target and use the new screenshot_id. No input was sent.",
+            MAX_SCREENSHOT_OBSERVATION_AGE.as_secs()
+        ));
+    }
+    Ok(())
+}
+
+fn requires_screenshot_observation(action: &str, args: &Value) -> bool {
+    matches!(action, "move" | "click" | "double_click" | "right_click" | "drag" | "scroll")
+        || (action == "view" && args.get("reset").and_then(Value::as_bool) != Some(true))
+}
+
+fn validate_visual_target(args: &Value) -> Result<(), String> {
+    const MIN_CONFIDENCE: f64 = 0.65;
+    let rectangle = args.get("bounds").is_some()
+        || (args.get("width").is_some() && args.get("height").is_some());
+    if !rectangle { return Ok(()); }
+    let target = args.get("target").and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("Rectangle based visual clicks require a target label, for example target=\\"Save button\\". No input was sent.")?;
+    if target.chars().count() > 120 || target.chars().any(char::is_control) {
+        return Err("target must be a single-line label of at most 120 characters. No input was sent.".into());
+    }
+    let confidence = args.get("confidence").and_then(Value::as_f64)
+        .ok_or("Rectangle based visual clicks require confidence between 0 and 1. No input was sent.")?;
+    if !(MIN_CONFIDENCE..=1.0).contains(&confidence) {
+        return Err(format!(
+            "Visual target confidence must be at least {MIN_CONFIDENCE:.2}. Reinspect or zoom the screenshot, or use UI Automation instead. No input was sent."
+        ));
+    }
+    Ok(())
+}
+
+fn latest_screenshot_observation(
+    shared: &Shared,
+    monitor: &Monitor,
+    frame: ViewportFrame,
+) -> Result<ScreenshotObservation, String> {
+    let observation = shared.observation.lock()
+        .map_err(|_| "Computer screenshot observation state unavailable.")?
+        .clone()
+        .ok_or("No screenshot observation is available. Capture the selected target first.")?;
+    validate_screenshot_observation(Some(&observation), Some(&observation.id), monitor, frame)?;
+    Ok(observation)
+}
+
 #[derive(Default)]
 struct ViewportState {
     entries: Vec<(Monitor, ViewportFrame)>,
@@ -418,6 +540,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         active: Arc::new(AtomicBool::new(true)), cancelled: Arc::new(AtomicBool::new(false)),
         task_cancel, gate: Arc::new(Mutex::new(())), held: Arc::new(Mutex::new(Vec::new())),
         capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        observation: Arc::new(Mutex::new(None)),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
@@ -743,32 +866,40 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             .retain_monitors(&monitors);
     }
     let monitor = match window_target.as_ref() {
-        Some(window) => window_monitor(window),
+        Some(window) => window_monitor(window, &monitors),
         None => select_monitor(&monitors, args, action)?,
     };
     let target_label = window_target
         .as_ref()
         .map(|window| format!("application window '{}' ({})", window.title, window.id))
         .unwrap_or_else(|| format!("monitor {}", monitor.index));
-    let mut frame = shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
-        .current(&monitor)?;
+    let mut frame = if action == "monitors" {
+        ViewportFrame::predicted(CaptureRegion::full(&monitor)?, &monitor)
+    } else {
+        shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
+            .current(&monitor)?
+    };
     let settle_ms = settle_delay_ms(action, args)?;
 
+    if requires_screenshot_observation(action, args) {
+        let observation = shared.observation.lock().map_err(|_| "Computer screenshot observation state unavailable.")?.clone();
+        validate_screenshot_observation(observation.as_ref(), args.get("screenshot_id").and_then(Value::as_str), &monitor, frame)?;
+        if matches!(action, "move" | "click" | "double_click" | "right_click") { validate_visual_target(args)?; }
+    }
     if action == "targets" {
-        return Ok((
-            format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame)?,
-            Vec::new(),
-        ));
+        let observation = latest_screenshot_observation(&shared, &monitor, frame)?;
+        return Ok((format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame, &observation)?, Vec::new()));
     }
 
     if action == "screenshot" {
         let refresh = args["refresh"].as_bool().unwrap_or(false);
         let history = shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?;
-        if history.suppresses(&monitor, frame.region, refresh) {
-            return Ok((format!(
-                "No new screenshot was captured for {target_label} at native viewport ({}, {}) {}x{} because that exact view is already available from the previous Computer Use action. Continue using that image. Set refresh:true only when the target may have changed outside Agenthera or you need a genuinely fresh capture.",
-                frame.region.x, frame.region.y, frame.region.width, frame.region.height
-            ), Vec::new()));
+        let observation = shared.observation.lock().map_err(|_| "Computer screenshot observation state unavailable.")?.clone();
+        if history.suppresses(&monitor, frame.region, refresh)
+            && observation.as_ref().is_some_and(|item| item.matches_target(&monitor, frame) && item.is_fresh())
+        {
+            let item = observation.as_ref().expect("observation checked above");
+            return Ok((format!("No new screenshot was captured for {target_label} at native viewport ({}, {}) {}x{}. Continue using the existing image with screenshot_id={} captured_at_unix_ms={}. Set refresh:true when the target may have changed outside Agenthera or you need a fresh observation.", frame.region.x, frame.region.y, frame.region.width, frame.region.height, item.id, item.captured_at_unix_ms), Vec::new()));
         }
     }
 
@@ -890,11 +1021,14 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
                 thread::sleep(Duration::from_millis(35));
                 release(&shared, input);
             }
+            let target_note = args.get("bounds").or_else(|| if args.get("width").is_some() && args.get("height").is_some() { Some(args) } else { None })
+                .map(|_| format!("; target={:?}; model_confidence={:.2}", args["target"].as_str().unwrap_or(""), args["confidence"].as_f64().unwrap_or(0.0)))
+                .unwrap_or_default();
             format!(
-                "Clicked {} at screenshot coordinate ({}, {}) in {target_label}{}.\n{}",
+                "Clicked {} at screenshot coordinate ({}, {}) in {target_label}{}{}.\n{}",
                 if button == 1 { "left" } else if button == 2 { "middle" } else { "right" },
                 mapped.screenshot.0, mapped.screenshot.1,
-                if count == 2 { " twice" } else { "" },
+                if count == 2 { " twice" } else { "" }, target_note,
                 coordinate_diagnostic(&monitor, mapped)?
             )
         }
@@ -1050,6 +1184,16 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?
             .record(monitor.clone(), capture_frame.region);
     }
+    let observation = if action == "overview" {
+        *shared.observation.lock().map_err(|_| "Computer screenshot observation state unavailable.")? = None;
+        None
+    } else if action == "view" && args["reset"] != true {
+        Some(latest_screenshot_observation(&shared, &monitor, frame)?)
+    } else {
+        let observation = ScreenshotObservation::new(&monitor, frame);
+        *shared.observation.lock().map_err(|_| "Computer screenshot observation state unavailable.")? = Some(observation.clone());
+        Some(observation)
+    };
 
     let cursor = (action != "overview").then(cursor_position).transpose().ok().flatten();
     let cursor_desktop_position = cursor.map(|(x, y)| {
@@ -1141,6 +1285,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         }
     };
     let report = format!("{report}{coordinate_frame}{pointer_note}");
+    let report = observation.as_ref().map_or(report.clone(), |item| format!("{report}\n{}", item.report()));
     let report = if settle_ms > 0 {
         format!("{report}\nWaited {settle_ms} ms for the interface to settle before capturing the post action screenshot.")
     } else {
@@ -1249,6 +1394,7 @@ fn capture_all_monitors(
         displays.push((monitor.x, monitor.y, preview));
     }
 
+    *shared.observation.lock().map_err(|_| "Computer screenshot observation state unavailable.")? = None;
     let mut preview = Preview::from_display_previews(displays)?;
     if let Some((cursor_x, cursor_y)) = cursor {
         if let Some(monitor) = monitors.iter().find(|monitor| {
@@ -1366,18 +1512,22 @@ fn monitor_report(monitors: &[Monitor]) -> String {
     monitors.iter().map(Monitor::description).collect::<Vec<_>>().join("\n")
 }
 
-fn window_monitor(window: &NativeWindow) -> Monitor {
+fn window_monitor(window: &NativeWindow, displays: &[Monitor]) -> Monitor {
+    let center_x = i64::from(window.x) + i64::from(window.width) / 2;
+    let center_y = i64::from(window.y) + i64::from(window.height) / 2;
+    let display = displays.iter().find(|item| {
+        center_x >= i64::from(item.x) && center_y >= i64::from(item.y)
+            && center_x < i64::from(item.x) + i64::from(item.width)
+            && center_y < i64::from(item.y) + i64::from(item.height)
+    }).or_else(|| displays.first());
     Monitor {
-        index: 0,
-        name: format!("window:{}", window.id),
-        x: window.x,
-        y: window.y,
-        width: window.width,
-        height: window.height,
+        index: 0, name: format!("window:{}", window.id),
+        x: window.x, y: window.y, width: window.width, height: window.height,
         primary: false,
+        dpi_x: display.map_or(96, |item| item.dpi_x),
+        dpi_y: display.map_or(96, |item| item.dpi_y),
     }
 }
-
 fn capture_preview(monitor: &Monitor, image: RgbImage) -> Preview {
     if monitor.is_virtual_desktop_overview() {
         Preview::from_rgb_overview(image)
@@ -1861,6 +2011,7 @@ fn format_accessible_targets(
     window: Option<&NativeWindow>,
     monitor: &Monitor,
     frame: ViewportFrame,
+    observation: &ScreenshotObservation,
 ) -> Result<String, String> {
     let hwnd = accessibility_window_handle(window)?;
     let targets = enumerate_accessible_targets(shared, hwnd, None, None, None, None)?;
@@ -1904,8 +2055,8 @@ fn format_accessible_targets(
         ));
     }
     Ok(format!(
-        "Windows UI Automation found {} visible interactive control(s). Each target_id is scoped to this window. Prefer action=click_target to invoke the native UI Automation action pattern (Invoke, SelectionItem, Toggle, ExpandCollapse or LegacyIAccessible) directly by element ID. Use target_id with type for ValuePattern.SetValue and with keypress to focus the element. Pixel clicks are only a fallback when no native action pattern is exposed; the current visible bounds are revalidated before fallback. Refresh IDs after navigation or UI changes.\n{}",
-        lines.len(), lines.join("\n")
+        "Windows UI Automation found {} visible interactive control(s). Each target_id is scoped to this window. Prefer action=click_target to invoke the native UI Automation action pattern (Invoke, SelectionItem, Toggle, ExpandCollapse or LegacyIAccessible) directly by element ID. Use target_id with type for ValuePattern.SetValue and with keypress to focus the element. Pixel clicks are only a fallback when no native action pattern is exposed; the current visible bounds are revalidated before fallback. Refresh IDs after navigation or UI changes. This inventory corresponds to screenshot_id={} captured_at_unix_ms={}.\n{}",
+        lines.len(), observation.id, observation.captured_at_unix_ms, lines.join("\n")
     ))
 }
 
@@ -2061,6 +2212,7 @@ fn format_accessible_targets(
     _window: Option<&NativeWindow>,
     _monitor: &Monitor,
     _frame: ViewportFrame,
+    _observation: &ScreenshotObservation,
 ) -> Result<String, String> {
     Err("Native UI Automation target discovery is currently supported on Windows only. Use bounds: {x, y, width, height} with action=click on this platform.".into())
 }
@@ -2611,15 +2763,26 @@ unsafe extern "system" fn collect_monitor(
     };
     if GetMonitorInfoW(monitor, &mut info as *mut _ as *mut c_void) != 0 {
         let end = info.device.iter().position(|unit| *unit == 0).unwrap_or(info.device.len());
+        let (mut dpi_x, mut dpi_y) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, 0, &mut dpi_x, &mut dpi_y);
         monitors.push(Monitor {
             index: 0, name: String::from_utf16_lossy(&info.device[..end]),
             x: info.monitor.left, y: info.monitor.top,
             width: info.monitor.right.saturating_sub(info.monitor.left),
             height: info.monitor.bottom.saturating_sub(info.monitor.top),
             primary: info.flags & 1 != 0,
+            dpi_x: dpi_x.max(1),
+            dpi_y: dpi_y.max(1),
         });
     }
     1
+}
+
+#[cfg(target_os = "linux")]
+fn approximate_x11_dpi(pixels: i32, millimeters: i32) -> u32 {
+    if pixels > 0 && millimeters > 0 {
+        ((f64::from(pixels) * 25.4 / f64::from(millimeters)).round() as u32).clamp(48, 768)
+    } else { 96 }
 }
 
 #[cfg(target_os = "linux")]
@@ -2643,6 +2806,8 @@ fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
                 monitors.push(Monitor {
                     index: 0, name, x: item.x, y: item.y,
                     width: item.width, height: item.height, primary: item.primary != 0,
+                    dpi_x: 96,
+                    dpi_y: 96,
                 });
             }
             XRRFreeMonitors(raw);
@@ -2657,6 +2822,8 @@ fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
                 monitors.push(Monitor {
                     index: 0, name: "X11 root display".into(), x: 0, y: 0,
                     width, height, primary: true,
+                    dpi_x: 96,
+                    dpi_y: 96,
                 });
             }
         }
@@ -2691,6 +2858,8 @@ fn capture_overview() -> Result<Preview, String> {
         index: 0, name: "Virtual desktop overview".into(),
         x: unsafe { GetSystemMetrics(76) }, y: unsafe { GetSystemMetrics(77) },
         width, height, primary: false,
+        dpi_x: 96,
+        dpi_y: 96,
     };
     capture(&monitor, CaptureRegion::full(&monitor)?, (0, 0))
 }
@@ -2706,6 +2875,8 @@ fn capture_overview() -> Result<Preview, String> {
         width,
         height,
         primary: true,
+        dpi_x: 96,
+        dpi_y: 96,
     };
     capture(&monitor, CaptureRegion::full(&monitor)?, (0, 0))
 }
@@ -2999,6 +3170,12 @@ extern "system" {
     fn AreDpiAwarenessContextsEqual(first: *mut c_void, second: *mut c_void) -> i32;
 }
 #[cfg(windows)]
+#[link(name="Shcore")]
+extern "system" {
+    fn GetDpiForMonitor(monitor: *mut c_void, dpi_type: u32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
+}
+
+#[cfg(windows)]
 #[link(name="gdi32")]
 extern "system" {
     fn CreateDIBSection(
@@ -3128,6 +3305,71 @@ mod tests {
         }
     }
 
+    fn test_monitor() -> Monitor {
+        Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080,
+            primary: true, dpi_x: 144, dpi_y: 144 }
+    }
+    fn test_frame(monitor: &Monitor) -> ViewportFrame {
+        ViewportFrame::predicted(CaptureRegion::full(monitor).unwrap(), monitor)
+    }
+
+    #[test]
+    fn screenshot_observation_requires_exact_id_and_matching_capture_geometry() {
+        let monitor = test_monitor();
+        let frame = test_frame(&monitor);
+        let observation = ScreenshotObservation::new(&monitor, frame);
+        assert!(validate_screenshot_observation(Some(&observation), Some(&observation.id), &monitor, frame).is_ok());
+        assert!(validate_screenshot_observation(Some(&observation), None, &monitor, frame).unwrap_err().contains("require screenshot_id"));
+        assert!(validate_screenshot_observation(Some(&observation), Some("old-id"), &monitor, frame).unwrap_err().contains("Stale screenshot_id"));
+        let other = Monitor { index: 1, x: 1920, primary: false, ..monitor.clone() };
+        assert!(validate_screenshot_observation(Some(&observation), Some(&observation.id), &other, test_frame(&other)).unwrap_err().contains("does not match"));
+        let crop = ViewportFrame::predicted(CaptureRegion { x: 100, y: 100, width: 500, height: 400 }, &monitor);
+        assert!(validate_screenshot_observation(Some(&observation), Some(&observation.id), &monitor, crop).unwrap_err().contains("does not match"));
+    }
+
+    #[test]
+    fn screenshot_observation_expires_after_thirty_seconds() {
+        let monitor = test_monitor();
+        let frame = test_frame(&monitor);
+        let mut observation = ScreenshotObservation::new(&monitor, frame);
+        observation.captured_at = Instant::now() - MAX_SCREENSHOT_OBSERVATION_AGE - Duration::from_millis(1);
+        let error = validate_screenshot_observation(Some(&observation), Some(&observation.id), &monitor, frame).unwrap_err();
+        assert!(error.contains("older than 30 seconds"));
+        assert!(error.contains("No input was sent"));
+    }
+
+    #[test]
+    fn screenshot_coordinates_are_physical_pixels_even_at_150_percent_dpi() {
+        let monitor = test_monitor();
+        let frame = test_frame(&monitor);
+        assert_eq!((monitor.dpi_x, monitor.dpi_y), (144, 144));
+        assert_eq!(map_view_image_point(&monitor, frame.region, frame.image_size, 800, 400, (0, 0)).unwrap(), (800, 400));
+    }
+
+    #[test]
+    fn visual_rectangle_click_requires_label_and_sufficient_confidence() {
+        let bounds = serde_json::json!({"action":"click","bounds":{"x":10,"y":10,"width":100,"height":30}});
+        assert!(validate_visual_target(&bounds).unwrap_err().contains("target label"));
+        let label = serde_json::json!({"action":"click","bounds":{"x":10,"y":10,"width":100,"height":30},"target":"Save button"});
+        assert!(validate_visual_target(&label).unwrap_err().contains("require confidence"));
+        let low = serde_json::json!({"action":"click","bounds":{"x":10,"y":10,"width":100,"height":30},"target":"Save button","confidence":0.5});
+        assert!(validate_visual_target(&low).unwrap_err().contains("at least 0.65"));
+        let valid = serde_json::json!({"action":"click","bounds":{"x":10,"y":10,"width":100,"height":30},"target":"Save button","confidence":0.94});
+        assert!(validate_visual_target(&valid).is_ok());
+        assert!(validate_visual_target(&serde_json::json!({"action":"click","x":10,"y":20})).is_ok());
+    }
+
+    #[test]
+    fn visual_actions_and_zoom_require_screenshot_observations() {
+        for action in ["move","click","double_click","right_click","drag","scroll"] {
+            assert!(requires_screenshot_observation(action, &serde_json::json!({"action":action})), "{action}");
+        }
+        assert!(requires_screenshot_observation("view", &serde_json::json!({"action":"view"})));
+        assert!(!requires_screenshot_observation("view", &serde_json::json!({"action":"view","reset":true})));
+        assert!(!requires_screenshot_observation("click_target", &serde_json::json!({"action":"click_target"})));
+        assert!(!requires_screenshot_observation("targets", &serde_json::json!({"action":"targets"})));
+    }
+
     #[test]
     fn compact_visual_click_rectangles_are_centered_instead_of_clicking_their_top_left() {
         let args = serde_json::json!({
@@ -3209,6 +3451,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let frame = ViewportFrame {
             region: CaptureRegion {
@@ -3285,6 +3529,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         assert!(CaptureRegion::full(&m).unwrap().validate(&m).is_ok());
         assert!(CaptureRegion {
@@ -3322,6 +3568,8 @@ mod tests {
             width: 3840,
             height: 2160,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let full = CaptureRegion::full(&m).unwrap();
         assert_eq!(full.image_size(&m), (3840, 2160));
@@ -3358,6 +3606,8 @@ mod tests {
             width: 3840,
             height: 2160,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let preview = capture_preview(&monitor, RgbImage::new(3840, 2160));
         assert_eq!(preview.dimensions(), (3840, 2160));
@@ -3376,7 +3626,7 @@ mod tests {
             height: 800,
             minimized: false,
         };
-        let target = window_monitor(&window);
+        let target = window_monitor(&window, &[]);
         let frame = ViewportFrame {
             region: CaptureRegion::full(&target).unwrap(),
             image_size: (1280, 800),
@@ -3406,6 +3656,8 @@ mod tests {
             width: 3840,
             height: 2160,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let frame = ViewportFrame {
             region: CaptureRegion {
@@ -3434,6 +3686,8 @@ mod tests {
             width: 2560,
             height: 1440,
             primary: false,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let r = CaptureRegion {
             x: 640,
@@ -3460,6 +3714,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let full = CaptureRegion::full(&m).unwrap();
         assert!(image_rect_to_region(&m, full, full.image_size(&m), -1, 0, 32, 32).is_err());
@@ -3476,6 +3732,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let s = Monitor {
             index: 1,
@@ -3485,6 +3743,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: false,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let changed = Monitor {
             width: 2560,
@@ -3536,6 +3796,8 @@ mod tests {
             width: 2560,
             height: 1440,
             primary: false,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let r = CaptureRegion {
             x: 640,
@@ -3549,9 +3811,18 @@ mod tests {
     #[test]
     fn monitor_order_puts_primary_first_then_geometry() {
         let ordered = order_monitors(vec![
-            Monitor { index: 9, name: "right".into(), x: 1920, y: 0, width: 2560, height: 1440, primary: false },
-            Monitor { index: 8, name: "top-left".into(), x: -1280, y: -1024, width: 1280, height: 1024, primary: false },
-            Monitor { index: 7, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true },
+            Monitor { index: 9, name: "right".into(), x: 1920, y: 0, width: 2560, height: 1440, primary: false,
+            dpi_x: 96,
+            dpi_y: 96,
+            },
+            Monitor { index: 8, name: "top-left".into(), x: -1280, y: -1024, width: 1280, height: 1024, primary: false,
+            dpi_x: 96,
+            dpi_y: 96,
+            },
+            Monitor { index: 7, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
+            },
         ]).unwrap();
         assert_eq!(ordered.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["primary", "top-left", "right"]);
         assert_eq!(ordered.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 1, 2]);
@@ -3560,8 +3831,14 @@ mod tests {
     #[test]
     fn monitor_selection_requires_explicit_target_when_multiple_displays_are_active() {
         let monitors = order_monitors(vec![
-            Monitor { index: 0, name: "secondary".into(), x: -1920, y: 0, width: 1920, height: 1080, primary: false },
-            Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true },
+            Monitor { index: 0, name: "secondary".into(), x: -1920, y: 0, width: 1920, height: 1080, primary: false,
+            dpi_x: 96,
+            dpi_y: 96,
+            },
+            Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
+            },
         ]).unwrap();
 
         // Enumeration and overview may use the primary screenshot by default.
@@ -3615,6 +3892,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         }])
         .unwrap();
         assert_eq!(
@@ -3627,7 +3906,10 @@ mod tests {
 
     #[test]
     fn screenshot_pixel_centers_map_to_native_monitor_pixels_one_to_one() {
-        let monitor = Monitor { index: 1, name: "left".into(), x: -1920, y: -180, width: 2560, height: 1440, primary: false };
+        let monitor = Monitor { index: 1, name: "left".into(), x: -1920, y: -180, width: 2560, height: 1440, primary: false,
+        dpi_x: 96,
+        dpi_y: 96,
+        };
         assert_eq!(
             map_image_point(&monitor, (2560, 1440), 0, 0).unwrap(),
             (-1920, -180)
@@ -3652,6 +3934,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let error = map_image_point(&monitor, (1920, 1080), 25, 1080).unwrap_err();
         assert!(error.contains("screenshot bounds 1920x1080"));
@@ -3671,6 +3955,8 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 primary: true,
+                dpi_x: 96,
+                dpi_y: 96,
             },
             Monitor {
                 index: 0,
@@ -3680,6 +3966,8 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 primary: false,
+                dpi_x: 96,
+                dpi_y: 96,
             },
         ])
         .unwrap();
@@ -3694,7 +3982,10 @@ mod tests {
 
     #[test]
     fn native_screenshot_coordinates_map_directly_to_desktop_pixels() {
-        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true,
+        dpi_x: 96,
+        dpi_y: 96,
+        };
         assert_eq!(
             map_image_point(&monitor, (1920, 1080), 1, 1).unwrap(),
             (1, 1)
@@ -3720,6 +4011,8 @@ mod tests {
             width: 3840,
             height: 2160,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let base = ViewportFrame::predicted(CaptureRegion::full(&monitor).unwrap(), &monitor);
         assert_eq!(base.image_size, (3840, 2160));
@@ -3787,6 +4080,8 @@ mod tests {
             width: 3840,
             height: 2160,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let base = ViewportFrame::predicted(CaptureRegion::full(&monitor).unwrap(), &monitor);
         let zoom_region = image_rect_to_region(
@@ -3814,6 +4109,8 @@ mod tests {
             width: 3840,
             height: 2160,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let region = CaptureRegion::full(&monitor).unwrap();
         let image_size = region.image_size(&monitor);
@@ -3841,6 +4138,8 @@ mod tests {
             width: 3840,
             height: 2160,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let full = CaptureRegion::full(&monitor).unwrap();
         let first = image_rect_to_region(&monitor, full, full.image_size(&monitor), 320, 180, 640, 360).unwrap();
@@ -3889,7 +4188,10 @@ mod tests {
 
     #[test]
     fn screenshot_coordinates_reject_out_of_bounds_points() {
-        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true,
+        dpi_x: 96,
+        dpi_y: 96,
+        };
         assert!(map_image_point(&monitor, (1920, 1080), -1, 0).is_err());
         assert!(map_image_point(&monitor, (1920, 1080), 1920, 0).is_err());
         assert!(map_image_point(&monitor, (1920, 1080), 0, 1080).is_err());
@@ -4033,6 +4335,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let s = Monitor {
             index: 1,
@@ -4042,6 +4346,8 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: false,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         let full = CaptureRegion::full(&p).unwrap();
         let zoom = CaptureRegion {
