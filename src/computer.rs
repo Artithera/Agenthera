@@ -3458,14 +3458,15 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_coordinates_are_physical_pixels_even_at_150_percent_dpi() {
+    fn quarter_scale_coordinates_map_to_physical_pixels_at_150_percent_dpi() {
         let monitor = test_monitor();
         let frame = test_frame(&monitor);
         assert_eq!((monitor.dpi_x, monitor.dpi_y), (144, 144));
+        assert_eq!(frame.image_size, (480, 270));
         assert_eq!(
-            map_view_image_point(&monitor, frame.region, frame.image_size, 800, 400, (0, 0))
+            map_view_image_point(&monitor, frame.region, frame.image_size, 240, 135, (0, 0))
                 .unwrap(),
-            (800, 400)
+            (962, 542)
         );
     }
 
@@ -3917,20 +3918,14 @@ mod tests {
             state.current(&p).unwrap(),
             ViewportFrame::predicted(CaptureRegion::full(&p).unwrap(), &p)
         );
-        let primary_frame = ViewportFrame {
-            region: zoom,
-            image_size: (640, 360),
-        };
+        let primary_frame = ViewportFrame::predicted(zoom, &p);
         let secondary_region = CaptureRegion {
             x: 100,
             y: 100,
             width: 800,
             height: 600,
         };
-        let secondary_frame = ViewportFrame {
-            region: secondary_region,
-            image_size: (800, 600),
-        };
+        let secondary_frame = ViewportFrame::predicted(secondary_region, &s);
         state.set(p.clone(), primary_frame);
         state.set(s.clone(), secondary_frame);
         assert_eq!(state.current(&p).unwrap(), primary_frame);
@@ -4185,15 +4180,15 @@ mod tests {
             dpi_y: 96,
         };
         let base = ViewportFrame::predicted(CaptureRegion::full(&monitor).unwrap(), &monitor);
-        assert_eq!(base.image_size, (3840, 2160));
+        assert_eq!(base.image_size, (960, 540));
 
-        // Both zoom rectangles are interpreted in the original full screenshot,
-        // not relative to the preceding visual crop.
+        // Both zoom rectangles are interpreted in the original quarter-scale
+        // screenshot, not relative to the preceding visual crop.
         let first = image_rect_to_region(
-            &monitor, base.region, base.image_size, 320, 180, 640, 360
+            &monitor, base.region, base.image_size, 80, 45, 160, 90
         ).unwrap();
         let second = image_rect_to_region(
-            &monitor, base.region, base.image_size, 640, 360, 320, 180
+            &monitor, base.region, base.image_size, 160, 90, 80, 45
         ).unwrap();
         assert_eq!(
             first,
@@ -4205,7 +4200,7 @@ mod tests {
         );
 
         // A point identified inside the first zoom remains a full-frame click.
-        let zoom_local_point = (256, 144);
+        let zoom_local_point = (64, 36);
         let zoom_frame = ViewportFrame::predicted(first, &monitor);
         let desktop_point = map_view_image_point(
             &monitor,
@@ -4222,12 +4217,12 @@ mod tests {
             (0, 0),
             desktop_point,
         ).unwrap();
-        assert_eq!(full_frame_point, (576, 324));
+        assert_eq!(full_frame_point, (144, 81));
         let reported_transform = (
-            320 + ((2 * zoom_local_point.0 + 1) * 640 / (2 * zoom_frame.image_size.0 as i32)),
-            180 + ((2 * zoom_local_point.1 + 1) * 360 / (2 * zoom_frame.image_size.1 as i32)),
+            80 + ((2 * zoom_local_point.0 + 1) * 160 / (2 * zoom_frame.image_size.0 as i32)),
+            45 + ((2 * zoom_local_point.1 + 1) * 90 / (2 * zoom_frame.image_size.1 as i32)),
         );
-        assert_eq!(reported_transform, (576, 324));
+        assert_eq!(reported_transform, (144, 81));
         let full_frame_desktop = map_view_image_point(
             &monitor,
             base.region,
@@ -4346,13 +4341,13 @@ mod tests {
         let region = CaptureRegion::full(&target).unwrap();
         let image_size = region.image_size(&target);
         let desktop_origin = (0, 0);
-        let screenshot_point = (640, 400);
+        let screenshot_point = (160, 100);
         let desktop = map_view_image_point(
             &target, region, image_size, screenshot_point.0, screenshot_point.1, desktop_origin
         ).unwrap();
         assert_eq!(
             map_input_point_to_image(&target, region, image_size, desktop_origin, desktop),
-            Some((640, 400))
+            Some(screenshot_point)
         );
     }
 
