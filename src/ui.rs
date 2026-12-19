@@ -3038,6 +3038,7 @@ mod activity_tests {
         let spacing = 8.0;
         let mut avatar = None;
         let mut bubble = None;
+        let mut row_right = 0.0;
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -3048,6 +3049,7 @@ mod activity_tests {
             },
             |ui| {
                 ui.set_width(800.0);
+                row_right = ui.max_rect().right();
                 ui.spacing_mut().item_spacing.x = spacing;
                 ui.horizontal_top(|ui| {
                     ui.add_space(user_message_leading_space(
@@ -3073,7 +3075,7 @@ mod activity_tests {
         let bubble = bubble.unwrap();
         assert!(avatar.right() <= bubble.left());
         assert!((bubble.left() - avatar.right() - spacing).abs() < 1.0);
-        assert!((bubble.right() - 800.0).abs() < 1.0);
+        assert!((bubble.right() - row_right).abs() < 1.0);
     }
 
     #[test]
