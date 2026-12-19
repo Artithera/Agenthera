@@ -166,7 +166,26 @@ struct OverlaySize { width: i32, height: i32 }
 #[repr(C)]
 struct OverlayBlend { operation: u8, flags: u8, constant_alpha: u8, alpha_format: u8 }
 #[cfg(windows)]
-static CONTROL_OVERLAY_WINDOWS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+#[repr(C)]
+#[derive(Default)]
+struct OverlayMessage {
+    window: *mut c_void,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    point: OverlayPoint,
+    private: u32,
+}
+#[cfg(windows)]
+struct ControlOverlaySession {
+    thread_id: u32,
+    worker: thread::JoinHandle<()>,
+}
+#[cfg(windows)]
+static CONTROL_OVERLAY_SESSION: OnceLock<Mutex<Option<ControlOverlaySession>>> = OnceLock::new();
+#[cfg(windows)]
+const CONTROL_OVERLAY_STOP: u32 = 0x8001;
 
 #[derive(Clone)]
 struct Shared {
@@ -1927,17 +1946,73 @@ fn key_code(name: &str) -> Result<u32,String> {
 
 #[cfg(windows)]
 fn hide_control_overlay() {
-    if let Some(windows) = CONTROL_OVERLAY_WINDOWS.get() {
-        if let Ok(mut windows) = windows.lock() {
-            for hwnd in windows.drain(..) {
-                unsafe { ShowWindow(hwnd as *mut c_void, 0); }
-            }
-        }
+    let session = CONTROL_OVERLAY_SESSION.get()
+        .and_then(|state| state.lock().ok()?.take());
+    if let Some(session) = session {
+        unsafe { PostThreadMessageW(session.thread_id, CONTROL_OVERLAY_STOP, 0, 0); }
+        let _ = session.worker.join();
     }
 }
 
 #[cfg(windows)]
 fn show_control_overlay(monitors: &[Monitor]) -> Result<(), String> {
+    hide_control_overlay();
+    let monitors = monitors.to_vec();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("agenthera-desktop-edge-glow".into())
+        .spawn(move || run_control_overlay(monitors, ready_tx))
+        .map_err(|error| format!("Could not start the desktop control indicator: {error}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(thread_id)) => {
+            *CONTROL_OVERLAY_SESSION.get_or_init(|| Mutex::new(None))
+                .lock().map_err(|_| "Desktop control indicator state unavailable.")? =
+                Some(ControlOverlaySession { thread_id, worker });
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            let _ = worker.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = worker.join();
+            Err("Desktop control indicator exited before initialization.".into())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_control_overlay(
+    monitors: Vec<Monitor>,
+    ready: mpsc::SyncSender<Result<u32, String>>,
+) {
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let mut queue_message = OverlayMessage::default();
+    unsafe {
+        PeekMessageW(&mut queue_message, ptr::null_mut(), 0, 0, 0);
+    }
+    if let Err(error) = create_control_overlay_windows(&monitors) {
+        let _ = ready.send(Err(error));
+        return;
+    }
+    if ready.send(Ok(thread_id)).is_err() {
+        return;
+    }
+    loop {
+        let mut message = OverlayMessage::default();
+        let result = unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) };
+        if result <= 0 || message.message == CONTROL_OVERLAY_STOP {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_control_overlay_windows(monitors: &[Monitor]) -> Result<(), String> {
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -1947,20 +2022,20 @@ fn show_control_overlay(monitors: &[Monitor]) -> Result<(), String> {
     const ULW_ALPHA: u32 = 0x0000_0002;
     const MAX_OVERLAY_PIXELS: u64 = 25_000_000;
 
-    hide_control_overlay();
-    let registry = CONTROL_OVERLAY_WINDOWS.get_or_init(|| Mutex::new(Vec::new()));
     let screen = unsafe { GetDC(ptr::null_mut()) };
-    if screen.is_null() { return Err("Desktop control indicator display context unavailable.".into()); }
+    if screen.is_null() {
+        return Err("Desktop control indicator display context unavailable.".into());
+    }
     let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
     let title: Vec<u16> = "\0".encode_utf16().collect();
-    let mut created: Vec<usize> = Vec::new();
+    let mut created: Vec<*mut c_void> = Vec::new();
 
     for monitor in monitors {
         let (width, height) = (monitor.width, monitor.height);
         let pixels = u64::from(width.max(0) as u32) * u64::from(height.max(0) as u32);
         if width <= 0 || height <= 0 || pixels > MAX_OVERLAY_PIXELS {
             unsafe { ReleaseDC(ptr::null_mut(), screen); }
-            for hwnd in created.drain(..) { unsafe { DestroyWindow(hwnd as *mut c_void); } }
+            for hwnd in created.drain(..) { unsafe { DestroyWindow(hwnd); } }
             return Err("Desktop control indicator received unsupported monitor dimensions.".into());
         }
         let hwnd = unsafe {
@@ -1973,16 +2048,16 @@ fn show_control_overlay(monitors: &[Monitor]) -> Result<(), String> {
         };
         if hwnd.is_null() {
             unsafe { ReleaseDC(ptr::null_mut(), screen); }
-            for old in created.drain(..) { unsafe { DestroyWindow(old as *mut c_void); } }
+            for old in created.drain(..) { unsafe { DestroyWindow(old); } }
             return Err("Could not create the desktop control indicator window.".into());
         }
         let memory = unsafe { CreateCompatibleDC(screen) };
         if memory.is_null() {
             unsafe { DestroyWindow(hwnd); ReleaseDC(ptr::null_mut(), screen); }
-            for old in created.drain(..) { unsafe { DestroyWindow(old as *mut c_void); } }
+            for old in created.drain(..) { unsafe { DestroyWindow(old); } }
             return Err("Could not allocate the desktop control indicator surface.".into());
         }
-        let mut info = BitmapInfo {
+        let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                 width, height: -height, planes: 1, bit_count: 32, compression: 0,
@@ -1996,7 +2071,7 @@ fn show_control_overlay(monitors: &[Monitor]) -> Result<(), String> {
         if bitmap.is_null() || bits.is_null() {
             if !bitmap.is_null() { unsafe { DeleteObject(bitmap); } }
             unsafe { DeleteDC(memory); DestroyWindow(hwnd); ReleaseDC(ptr::null_mut(), screen); }
-            for old in created.drain(..) { unsafe { DestroyWindow(old as *mut c_void); } }
+            for old in created.drain(..) { unsafe { DestroyWindow(old); } }
             return Err("Could not allocate desktop control indicator pixels.".into());
         }
         let previous = unsafe { SelectObject(memory, bitmap) };
@@ -2032,14 +2107,13 @@ fn show_control_overlay(monitors: &[Monitor]) -> Result<(), String> {
         }
         if updated == 0 {
             unsafe { DestroyWindow(hwnd); ReleaseDC(ptr::null_mut(), screen); }
-            for old in created.drain(..) { unsafe { DestroyWindow(old as *mut c_void); } }
+            for old in created.drain(..) { unsafe { DestroyWindow(old); } }
             return Err("Could not render the desktop control indicator.".into());
         }
         unsafe { ShowWindow(hwnd, 4); }
-        created.push(hwnd as usize);
+        created.push(hwnd);
     }
     unsafe { ReleaseDC(ptr::null_mut(), screen); }
-    *registry.lock().map_err(|_| "Desktop control indicator state unavailable.")? = created;
     Ok(())
 }
 
@@ -2391,6 +2465,12 @@ extern "system"{
     fn CreateWindowExW(ex_style:u32,class_name:*const u16,window_name:*const u16,style:u32,x:c_int,y:c_int,width:c_int,height:c_int,parent:*mut c_void,menu:*mut c_void,instance:*mut c_void,param:*mut c_void)->*mut c_void;
     fn ShowWindow(window:*mut c_void,command:c_int)->i32;
     fn DestroyWindow(window:*mut c_void)->i32;
+    fn GetCurrentThreadId()->u32;
+    fn PeekMessageW(message:*mut OverlayMessage,window:*mut c_void,min:u32,max:u32,remove:u32)->i32;
+    fn GetMessageW(message:*mut OverlayMessage,window:*mut c_void,min:u32,max:u32)->i32;
+    fn TranslateMessage(message:*const OverlayMessage)->i32;
+    fn DispatchMessageW(message:*const OverlayMessage)->isize;
+    fn PostThreadMessageW(thread_id:u32,message:u32,w_param:usize,l_param:isize)->i32;
     fn UpdateLayeredWindow(window:*mut c_void,destination_dc:*mut c_void,destination:*const OverlayPoint,size:*const OverlaySize,source_dc:*mut c_void,source:*const OverlayPoint,color_key:u32,blend:*const OverlayBlend,flags:u32)->i32;
     fn GetDC(window:*mut c_void)->*mut c_void;
     fn ReleaseDC(window:*mut c_void,dc:*mut c_void)->c_int;
