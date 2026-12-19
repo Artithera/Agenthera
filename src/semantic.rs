@@ -178,9 +178,19 @@ impl Scope {
     fn permitted(&self, path: &Path, write: bool) -> bool {
         contains(&self.path, self.directory, path) || (!write && self.watch.iter().any(|p| contains(p, true, path)))
     }
-    pub(crate) fn tool(&self, name: &str, args: &Value, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, id: u64, capacity: u32) -> Result<String, String> {
+    pub(crate) fn tool(
+        &self,
+        name: &str,
+        args: &Value,
+        tx: &mpsc::SyncSender<Event>,
+        cancel: &AtomicBool,
+        id: u64,
+        capacity: u32,
+    ) -> Result<String, String> {
         if cancel.load(Ordering::Relaxed) { return Err("Cancelled.".into()); }
-        if !matches!(name, "read_file" | "list_files" | "stage_proposal") { return Err("Semantic runs cannot execute commands or external actions.".into()); }
+        if !matches!(name, "read_file" | "list_files" | "stage_proposal") {
+            return Err("Semantic runs cannot execute commands or external actions.".into());
+        }
         let path = args["path"].as_str().ok_or("Missing path.")?;
         let rel = safe_relative(path)?;
         let write = crate::editing::is_mutation(name);
