@@ -180,10 +180,50 @@ pub fn launch(
     thread::spawn(move || {
         let mut config = config;
         config.computer_cancel = Some(cancel.clone());
+        let finished = Arc::new(AtomicBool::new(false));
+        let deadline_expired = Arc::new(AtomicBool::new(false));
+        let watchdog = spawn_deadline_watchdog(
+            cancel.clone(),
+            finished.clone(),
+            deadline_expired.clone(),
+            MAX_TASK_DURATION,
+        );
         let result = run(&config, history, &tx, &cancel);
+        finished.store(true, Ordering::Relaxed);
+        let _ = watchdog.join();
+        let result = if deadline_expired.load(Ordering::Relaxed) {
+            Err(format!(
+                "Task deadline exceeded after {} minutes; cancellation was requested.",
+                MAX_TASK_DURATION.as_secs() / 60
+            ))
+        } else {
+            result
+        };
         crate::computer::revoke();
         let _ = tx.send(Event::Done(result));
     });
+}
+
+fn spawn_deadline_watchdog(
+    cancel: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    expired: Arc<AtomicBool>,
+    budget: Duration,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let deadline = Instant::now() + budget;
+        while !finished.load(Ordering::Relaxed) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+        if !finished.load(Ordering::Relaxed) {
+            expired.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
 }
 
 fn status(tx: &mpsc::SyncSender<Event>, s: impl Into<String>) {
@@ -224,6 +264,9 @@ fn schema_type_matches(expected: &str, value: &Value) -> bool {
 }
 
 fn validate_schema_value(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    if schema["properties"].is_object() && !value.is_object() {
+        return Err(format!("{path} must be an object"));
+    }
     if let Some(expected) = schema["type"].as_str() {
         if !schema_type_matches(expected, value) {
             let actual = match value {
@@ -378,7 +421,7 @@ fn tools() -> Vec<Value> {
 
 fn computer_tool() -> Value {
     tool("computer",
-        "Control the native desktop. Enable Computer Use in Settings → Agent and enable vision image delivery. Start requires explicit user approval. Mandatory lifecycle: call action=start first and wait for explicit user approval and a successful active response; only then call action=monitors. Never enumerate displays or interact before start succeeds. Monitor indices are zero-based and its attached image is a screenshot of the selected monitor. Map an explicitly named display (for example, the second monitor or DISPLAY2) to the corresponding index in that returned list. If the target application is not visible on the current display, inspect the other listed monitor indices with action=screenshot before interacting; do not keep clicking guessed taskbar coordinates or use Alt+Tab as monitor switching. When more than one monitor is active, every action except monitors and overview must include the monitor index; omitted selections are rejected instead of silently targeting the primary display. Keep the same monitor index on every subsequent action so returned screenshots continue showing the intended display. Never treat Alt+Tab as monitor switching; it changes the focused application, not the selected display. Use action=overview only for broad orientation, never for click coordinates. Use x, y, from_x and from_y strictly as pixel indices in the latest screenshot returned for the selected monitor, never native resolution or global desktop coordinates. Use screenshot width minus one and height minus one as the coordinate maxima. On an out-of-bounds error, correct coordinates from screenshot evidence and never repeat identical failed arguments.  do not call action=screenshot before each input. For a click, call click, double_click or right_click directly at the target coordinates; each action moves the pointer and clicks atomically. Use move only when repositioning the pointer without clicking. Execute each requested input first, then inspect the fresh screenshot returned by that same action before deciding what to do next. Call action=screenshot only when you need a refresh without acting or the display may have changed outside Agenthera. x and y are pixels in that monitor screenshot and are translated to native desktop coordinates, including negative monitor origins and scaled screenshots. Desktop screenshots and anything visible on screen are sent to the configured inference endpoint. While active, press Esc globally to revoke control and cancel this agent turn; held inputs are released.",
+        "Control the native desktop. Enable Computer Use in Settings → Agent and enable vision image delivery. Start requires explicit user approval. Mandatory lifecycle: call action=start first and wait for explicit user approval and a successful active response; only then call action=monitors. Never enumerate displays or interact before start succeeds. Monitor indices are zero-based and its attached image is a screenshot of the selected monitor. Map an explicitly named display (for example, the second monitor or DISPLAY2) to the corresponding index in that returned list. If the target application is not visible on the current display, inspect the other listed monitor indices with action=screenshot before interacting; do not keep clicking guessed taskbar coordinates or use Alt+Tab as monitor switching. When more than one monitor is active, every action except monitors and overview must include the monitor index; omitted selections are rejected instead of silently targeting the primary display. Keep the same monitor index on every subsequent action so returned screenshots continue showing the intended display. Never treat Alt+Tab as monitor switching; it changes the focused application, not the selected display. Use action=overview only for broad orientation, never for click coordinates. Use x, y, from_x and from_y strictly as pixel indices in the latest screenshot returned for the selected monitor, not native display pixels or global desktop coordinates. Never use native resolution or global desktop coordinates as tool input. Use screenshot width minus one and height minus one as the coordinate maxima. On an out-of-bounds error, correct coordinates from screenshot evidence and never repeat identical failed arguments.  do not call action=screenshot before each input. For a click, call click, double_click or right_click directly at the target coordinates; each action moves the pointer and clicks atomically. Use move only when repositioning the pointer without clicking. Execute each requested input first, then inspect the fresh screenshot returned by that same action before deciding what to do next. Call action=screenshot only when you need a refresh without acting or the display may have changed outside Agenthera. x and y are pixels in that monitor screenshot and are translated to native desktop coordinates, including negative monitor origins and scaled screenshots. Desktop screenshots and anything visible on screen are sent to the configured inference endpoint. While active, press Esc globally to revoke control and cancel this agent turn; held inputs are released.",
         json!({
             "action":{"type":"string","enum":["start","stop","monitors","overview","screenshot","click","double_click","right_click","move","drag","scroll","type","keypress","wait"]},
             "monitor":{"type":"integer","minimum":0,"description":"Monitor index returned by action=monitors. Required for every action except monitors and overview when multiple displays are active. Keep the selected index for the full interaction; omitted monitor selections are rejected on multi-display systems."},
@@ -1909,39 +1952,67 @@ fn execute_job(
     JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":result}), success, image }
 }
 
-fn tool_error_category(error: &str) -> &'static str {
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolFailureCategory {
+    InvalidArguments,
+    NotFound,
+    Permission,
+    Conflict,
+    Timeout,
+    Transient,
+    Cancelled,
+    Execution,
+}
+
+impl ToolFailureCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArguments => "invalid_arguments",
+            Self::NotFound => "not_found",
+            Self::Permission => "permission",
+            Self::Conflict => "conflict",
+            Self::Timeout => "timeout",
+            Self::Transient => "transient",
+            Self::Cancelled => "cancelled",
+            Self::Execution => "execution",
+        }
+    }
+}
+
+fn tool_error_category(error: &str) -> ToolFailureCategory {
     let lower = error.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
-        "timeout"
+        ToolFailureCategory::Timeout
     } else if lower.contains("permission denied")
         || lower.contains("user denied")
         || lower.contains("approval dismissed")
         || lower.contains("reviewer denied")
     {
-        "permission"
+        ToolFailureCategory::Permission
     } else if lower.contains("already exists")
         || lower.contains("revision mismatch")
         || lower.contains("changed after approval")
         || lower.contains("conflict")
     {
-        "conflict"
+        ToolFailureCategory::Conflict
     } else if lower.contains("not found")
         || lower.contains("does not exist")
         || lower.contains("no such file")
     {
-        "not_found"
+        ToolFailureCategory::NotFound
     } else if lower.contains("invalid")
         || lower.contains("required")
         || lower.contains("must be")
         || lower.contains("unsupported argument")
     {
-        "invalid_arguments"
+        ToolFailureCategory::InvalidArguments
     } else if is_transient_error(error) {
-        "transient"
+        ToolFailureCategory::Transient
     } else if lower.contains("cancelled") || lower.contains("canceled") {
-        "cancelled"
+        ToolFailureCategory::Cancelled
     } else {
-        "execution"
+        ToolFailureCategory::Execution
     }
 }
 
@@ -1978,15 +2049,32 @@ fn format_tool_error(name: &str, error: &str) -> String {
     let category = tool_error_category(error);
     let retryable = retryable_read_tool(name, error);
     let recovery = match category {
-        "timeout" | "transient" => "Retry only this idempotent read after the transient condition clears; do not repeat writes or commands.",
-        "permission" => "The operation was denied. Do not request the same approval again unless the user changes the instruction.",
-        "conflict" => "Refresh the affected resource and reconcile the current state before proposing another change.",
-        "not_found" => "Use discovery or inspect the parent resource to establish the correct path or identifier.",
-        "invalid_arguments" => "Correct the arguments against the exposed schema; do not retry unchanged arguments.",
-        "cancelled" => "Stop this operation and wait for a new user instruction.",
-        _ => "Inspect the diagnostic, confirm the target and preconditions, then choose a materially different safe action.",
+        ToolFailureCategory::Timeout | ToolFailureCategory::Transient => {
+            "Retry only this idempotent read after the transient condition clears; do not repeat writes or commands."
+        }
+        ToolFailureCategory::Permission => {
+            "The operation was denied. Do not request the same approval again unless the user changes the instruction."
+        }
+        ToolFailureCategory::Conflict => {
+            "Refresh the affected resource and reconcile the current state before proposing another change."
+        }
+        ToolFailureCategory::NotFound => {
+            "Use discovery or inspect the parent resource to establish the correct path or identifier."
+        }
+        ToolFailureCategory::InvalidArguments => {
+            "Correct the arguments against the exposed schema; do not retry unchanged arguments."
+        }
+        ToolFailureCategory::Cancelled => {
+            "Stop this operation and wait for a new user instruction."
+        }
+        ToolFailureCategory::Execution => {
+            "Inspect the diagnostic, confirm the target and preconditions, then choose a materially different safe action."
+        }
     };
-    format!("Error: {error}\n[Agenthera tool failure: category={category}; retryable={retryable}. {recovery}]")
+    format!(
+        "Error: {error}\n[Agenthera tool failure: category={}; retryable={retryable}. {recovery}]",
+        category.as_str()
+    )
 }
 
 fn execute_job_with_retry(
@@ -5489,6 +5577,13 @@ mod tests {
         )
         .unwrap_err()
         .contains("must be string"));
+        let nested_object = json!({
+            "properties": {"x": {"type": "integer"}},
+            "required": ["x"]
+        });
+        assert!(validate_schema_value(&nested_object, &json!("wrong"), "crop")
+            .unwrap_err()
+            .contains("must be an object"));
     }
 
     #[test]
@@ -5581,10 +5676,58 @@ mod tests {
         ));
         assert!(!retryable_read_tool("write_file", "Error: HTTP 503"));
         assert!(!retryable_read_tool("web_search", "Error: invalid query"));
-        assert_eq!(tool_error_category("request timed out"), "timeout");
-        assert_eq!(tool_error_category("HTTP 503 unavailable"), "transient");
-        assert_eq!(tool_error_category("path does not exist"), "not_found");
-        assert_eq!(tool_error_category("user denied approval"), "permission");
+        assert_eq!(
+            tool_error_category("request timed out"),
+            ToolFailureCategory::Timeout
+        );
+        assert_eq!(
+            tool_error_category("HTTP 503 unavailable"),
+            ToolFailureCategory::Transient
+        );
+        assert_eq!(
+            tool_error_category("path does not exist"),
+            ToolFailureCategory::NotFound
+        );
+        assert_eq!(
+            tool_error_category("user denied approval"),
+            ToolFailureCategory::Permission
+        );
+    }
+
+
+
+    #[test]
+    fn deadline_watchdog_cancels_expired_tasks() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let expired = Arc::new(AtomicBool::new(false));
+        spawn_deadline_watchdog(
+            cancel.clone(),
+            finished,
+            expired.clone(),
+            Duration::from_millis(20),
+        )
+        .join()
+        .unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(expired.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn deadline_watchdog_leaves_completed_tasks_untouched() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(true));
+        let expired = Arc::new(AtomicBool::new(false));
+        spawn_deadline_watchdog(
+            cancel.clone(),
+            finished,
+            expired.clone(),
+            Duration::from_millis(20),
+        )
+        .join()
+        .unwrap();
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(!expired.load(Ordering::Relaxed));
     }
 
     #[test]

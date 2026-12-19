@@ -37,7 +37,7 @@ Computer Use calls are sequential. Exact duplicate calls in one response are sup
 
 A turn is bounded by:
 - 128 tool calls total, counting every returned call/result.
-- 30 minutes wall-clock task duration.
+- 30 minutes wall-clock task duration, enforced by a cancellation watchdog.
 - The existing configured maximum model rounds.
 - Existing per-request, per-command, and cancellation limits.
 
