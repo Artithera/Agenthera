@@ -134,7 +134,11 @@ impl Preview {
         let mut output_width = (width_f * scale).round().max(1.0) as u32;
         let mut output_height = (height_f * scale).round().max(1.0) as u32;
         while u64::from(output_width) * u64::from(output_height) > MAX_PIXELS as u64 {
-            if output_width >= output_height { output_width -= 1; } else { output_height -= 1; }
+            if output_width >= output_height {
+                output_width -= 1;
+            } else {
+                output_height -= 1;
+            }
         }
         (output_width, output_height)
     }
@@ -148,7 +152,8 @@ impl Preview {
             return Err("Cannot stitch an empty or invalid desktop capture.".into());
         }
         let (output_width, output_height) = Self::stitched_resolution(native_size.0, native_size.1);
-        let mut canvas = RgbImage::from_pixel(output_width, output_height, image::Rgb([16, 18, 22]));
+        let mut canvas =
+            RgbImage::from_pixel(output_width, output_height, image::Rgb([16, 18, 22]));
         for (preview, desktop_x, desktop_y) in images {
             let (source_width, source_height) = preview.dimensions();
             if source_width == 0 || source_height == 0 {
@@ -156,22 +161,30 @@ impl Preview {
             }
             let x = i64::from(*desktop_x) - i64::from(desktop_origin.0);
             let y = i64::from(*desktop_y) - i64::from(desktop_origin.1);
-            if x < 0 || y < 0
+            if x < 0
+                || y < 0
                 || x + i64::from(source_width) > i64::from(native_size.0)
                 || y + i64::from(source_height) > i64::from(native_size.1)
             {
                 return Err("A monitor screenshot lies outside the virtual desktop bounds.".into());
             }
-            let left = (x as f64 * f64::from(output_width) / f64::from(native_size.0)).round() as u32;
-            let top = (y as f64 * f64::from(output_height) / f64::from(native_size.1)).round() as u32;
-            let right = ((x + i64::from(source_width)) as f64
-                * f64::from(output_width) / f64::from(native_size.0)).round() as u32;
-            let bottom = ((y + i64::from(source_height)) as f64
-                * f64::from(output_height) / f64::from(native_size.1)).round() as u32;
+            let left =
+                (x as f64 * f64::from(output_width) / f64::from(native_size.0)).round() as u32;
+            let top =
+                (y as f64 * f64::from(output_height) / f64::from(native_size.1)).round() as u32;
+            let right = ((x + i64::from(source_width)) as f64 * f64::from(output_width)
+                / f64::from(native_size.0))
+            .round() as u32;
+            let bottom = ((y + i64::from(source_height)) as f64 * f64::from(output_height)
+                / f64::from(native_size.1))
+            .round() as u32;
             let target_width = right.saturating_sub(left).max(1);
             let target_height = bottom.saturating_sub(top).max(1);
             let resized = image::imageops::resize(
-                &preview.0, target_width, target_height, image::imageops::FilterType::Triangle,
+                &preview.0,
+                target_width,
+                target_height,
+                image::imageops::FilterType::Triangle,
             );
             image::imageops::replace(&mut canvas, &resized, i64::from(left), i64::from(top));
         }
