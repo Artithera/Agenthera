@@ -75,28 +75,6 @@ pub struct Capture {
 pub struct Preview(RgbImage);
 
 impl Preview {
-    pub(crate) fn scaled_overview_resolution(width: u32, height: u32) -> (u32, u32) {
-        Self::scaled_resolution_within(width, height, 1280, 720)
-    }
-
-    fn scaled_resolution_within(
-        width: u32,
-        height: u32,
-        max_width: u32,
-        max_height: u32,
-    ) -> (u32, u32) {
-        if width == 0 || height == 0 {
-            return (width, height);
-        }
-        let scale = (max_width as f32 / width as f32)
-            .min(max_height as f32 / height as f32)
-            .min(1.0);
-        (
-            (width as f32 * scale).round().max(1.0) as u32,
-            (height as f32 * scale).round().max(1.0) as u32,
-        )
-    }
-
     fn resize_to(image: RgbImage, dimensions: (u32, u32)) -> Self {
         if image.dimensions() == dimensions {
             Self(image)
@@ -110,11 +88,6 @@ impl Preview {
         }
     }
 
-    pub(crate) fn from_rgb_overview(image: RgbImage) -> Self {
-        let dimensions = Self::scaled_overview_resolution(image.width(), image.height());
-        Self::resize_to(image, dimensions)
-    }
-
     pub(crate) fn from_rgb_native(image: RgbImage) -> Self {
         Self(image)
     }
@@ -124,6 +97,11 @@ impl Preview {
             width.saturating_add(2).checked_div(4).unwrap_or(1).max(1),
             height.saturating_add(2).checked_div(4).unwrap_or(1).max(1),
         )
+    }
+
+    pub(crate) fn into_quarter_resolution(self) -> Self {
+        let dimensions = Self::quarter_resolution(self.0.width(), self.0.height());
+        Self::resize_to(self.0, dimensions)
     }
 
     pub(crate) fn from_display_previews(
@@ -1137,13 +1115,18 @@ mod tests {
     }
 
     #[test]
-    fn virtual_desktop_overview_previews_fit_within_1280_by_720() {
-        assert_eq!(Preview::scaled_overview_resolution(3840, 2160), (1280, 720));
-        assert_eq!(Preview::scaled_overview_resolution(1920, 1080), (1280, 720));
-        assert_eq!(Preview::scaled_overview_resolution(1080, 1920), (405, 720));
-        assert_eq!(Preview::scaled_overview_resolution(800, 600), (800, 600));
-        let preview = Preview::from_rgb_overview(image::RgbImage::new(1920, 1080));
-        assert_eq!(preview.dimensions(), (1280, 720));
+    fn computer_use_previews_are_reduced_to_one_quarter_per_axis() {
+        let landscape = Preview::from_rgb_native(image::RgbImage::new(3840, 2160))
+            .into_quarter_resolution();
+        assert_eq!(landscape.dimensions(), (960, 540));
+
+        let portrait = Preview::from_rgb_native(image::RgbImage::new(1080, 1920))
+            .into_quarter_resolution();
+        assert_eq!(portrait.dimensions(), (270, 480));
+
+        let small = Preview::from_rgb_native(image::RgbImage::new(320, 240))
+            .into_quarter_resolution();
+        assert_eq!(small.dimensions(), (80, 60));
     }
 
     #[test]
