@@ -38,6 +38,21 @@ pub(crate) fn sensitive_read(path: &Path) -> bool {
     })
 }
 
+// The workspace-local Agenthera state directory is readable without a prompt.
+// The caller must pass the canonical path relative to the already validated
+// workspace root so symlinks and traversal cannot use this exception to escape.
+fn workspace_agenthera_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Normal(name)) if name.to_string_lossy().eq_ignore_ascii_case(".agenthera")
+    )
+}
+
+pub(crate) fn sensitive_read_requires_approval(requested: &Path, canonical_relative: &Path) -> bool {
+    !workspace_agenthera_path(canonical_relative)
+        && (sensitive_read(requested) || sensitive_read(canonical_relative))
+}
+
 fn ordinary_source(path: &Path) -> bool {
     // Only ordinary source and documentation files. Config, scripts, hooks, secrets,
     // and hidden directories are deliberately excluded from automatic writes.
@@ -273,6 +288,36 @@ mod tests {
             assert!(sensitive_read(Path::new(name)), "{name}");
         }
         assert!(!sensitive_read(Path::new("src/main.rs")));
+    }
+
+    #[test]
+    fn workspace_agenthera_reads_are_autoallowed_without_relaxing_other_sensitive_paths() {
+        for path in [
+            ".agenthera/semantic-state.json",
+            ".agenthera/credentials.json",
+            ".Agenthera/nested/secrets/key.pem",
+        ] {
+            assert!(
+                !sensitive_read_requires_approval(Path::new(path), Path::new(path)),
+                "{path} should be autoallowed inside the workspace Agenthera directory"
+            );
+        }
+
+        for (requested, canonical) in [
+            (".agenthera/../.env", ".env"),
+            (".agenthera-link/credentials.json", ".agenthera-link/credentials.json"),
+            ("C:/outside/.agenthera/credentials.json", "credentials.json"),
+            (".env.local", ".env.local"),
+        ] {
+            assert!(
+                sensitive_read_requires_approval(Path::new(requested), Path::new(canonical)),
+                "{requested} resolving to {canonical} must still require approval"
+            );
+        }
+
+        // Keep the global sensitive classification intact for write policies
+        // and every caller that does not explicitly opt into workspace reads.
+        assert!(sensitive_read(Path::new(".agenthera/credentials.json")));
     }
     #[test]
     fn source_only() {
