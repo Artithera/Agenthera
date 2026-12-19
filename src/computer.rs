@@ -67,6 +67,7 @@ struct Shared {
     capture_history: Arc<Mutex<CaptureHistory>>,
     viewports: Arc<Mutex<ViewportState>>,
     selected_window: Arc<Mutex<Option<String>>>,
+    window_refresh_required: Arc<Mutex<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -361,6 +362,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
+        window_refresh_required: Arc::new(Mutex::new(false)),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -490,11 +492,28 @@ fn watch_escape(shared: Shared, ready: mpsc::SyncSender<Result<(), String>>) {
     }
 }
 
+
+fn stale_application_window_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("application window id") && lower.contains("no longer available")
+}
+
+fn require_fresh_window_inventory(action: &str, required: bool) -> Result<(), String> {
+    if required && action != "windows" {
+        Err("The previous application window ID is stale. The next Computer Use action must be computer(action=\"windows\") without window_id or monitor. Do not take a monitor screenshot or send desktop input until the application inventory has been refreshed.".into())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     let shared = current()?;
     let _gate = shared.gate.lock().map_err(|_| "Computer action lock unavailable.")?;
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
+    let refresh_required = *shared.window_refresh_required.lock()
+        .map_err(|_| "Computer window recovery state unavailable.")?;
+    require_fresh_window_inventory(action, refresh_required)?;
     let monitors = enumerate_monitors()?;
     let desktop_origin = {
         #[cfg(target_os = "linux")]
@@ -518,7 +537,16 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             );
         }
         let windows = window::enumerate(desktop_origin)?;
-        return Ok((window_report(&windows), None));
+        let recovered_stale_selection = {
+            let mut required = shared.window_refresh_required.lock()
+                .map_err(|_| "Computer window recovery state unavailable.")?;
+            std::mem::replace(&mut *required, false)
+        };
+        let mut report = window_report(&windows);
+        if recovered_stale_selection {
+            report.push_str("\nThe previously selected application window ID was stale and its selection was cleared. Match the intended application by title or process, then select a current window_id from this inventory with action=window. Never reuse the stale ID. If the app is absent, report that before considering desktop-wide discovery.");
+        }
+        return Ok((report, None));
     }
 
     let window_target = match action {
@@ -528,7 +556,18 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             if args.get("monitor").is_some_and(|value| !value.is_null()) {
                 return Err("Do not pass monitor when selecting an application window.".into());
             }
-            let target = window::focus(id, desktop_origin)?;
+            let target = match window::focus(id, desktop_origin) {
+                Ok(target) => target,
+                Err(error) => {
+                    if stale_application_window_error(&error) {
+                        *shared.selected_window.lock()
+                            .map_err(|_| "Computer selected window state unavailable.")? = None;
+                        *shared.window_refresh_required.lock()
+                            .map_err(|_| "Computer window recovery state unavailable.")? = true;
+                    }
+                    return Err(error);
+                }
+            };
             *shared
                 .selected_window
                 .lock()
@@ -557,7 +596,18 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                 (Some(selected), Some(requested)) if selected != requested => {
                     return Err(format!("A different application window is selected. Call computer(action=\"window\", window_id=\"{requested}\") before switching targets."));
                 }
-                (Some(selected), _) => Some(window::find(&selected, desktop_origin)?),
+                (Some(selected), _) => match window::find(&selected, desktop_origin) {
+                    Ok(target) => Some(target),
+                    Err(error) => {
+                        if stale_application_window_error(&error) {
+                            *shared.selected_window.lock()
+                                .map_err(|_| "Computer selected window state unavailable.")? = None;
+                            *shared.window_refresh_required.lock()
+                                .map_err(|_| "Computer window recovery state unavailable.")? = true;
+                        }
+                        return Err(error);
+                    }
+                },
                 (None, Some(_)) => {
                     return Err("Select the application first with computer(action=\"window\", window_id=...) before sending app scoped actions.".into());
                 }
@@ -1969,6 +2019,7 @@ mod tests {
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
+        window_refresh_required: Arc::new(Mutex::new(false)),
         };
         emergency(&shared);
         assert!(!shared.active.load(Ordering::Acquire));
@@ -1987,6 +2038,7 @@ mod tests {
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
+        window_refresh_required: Arc::new(Mutex::new(false)),
         };
         let held = drain_held(&shared);
         assert_eq!(held.len(), 2);
@@ -2102,6 +2154,7 @@ mod tests {
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
+        window_refresh_required: Arc::new(Mutex::new(false)),
         };
         let cancel_thread = {
             let task_cancel = task_cancel.clone();
