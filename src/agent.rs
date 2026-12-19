@@ -4778,7 +4778,7 @@ mod tests {
             success: false, image: Some(vec![("Screenshot".into(), screenshot::Preview::test_image())]),
         });
         assert!(state.rendered && state.smoked && !state.tested);
-        assert_eq!(state.missing(), Some("tests"));
+        assert_eq!(state.missing(), Some("passing screenshot text assertion (correct the expected phrase or rendered content, then capture again)"));
     }
 
     #[test]
