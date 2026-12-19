@@ -86,11 +86,7 @@ fn agent_tools_header_rect(bounds: egui::Rect, open: bool) -> egui::Rect {
     )
 }
 
-fn agent_tools_top_spacer(
-    available_height: f32,
-    item_spacing: f32,
-    open: bool,
-) -> f32 {
+fn agent_tools_top_spacer(available_height: f32, item_spacing: f32, open: bool) -> f32 {
     if open {
         0.0
     } else {
@@ -427,11 +423,8 @@ impl Agenthera {
             egui::Sense::hover(),
         );
         if arrow_response.hovered() || label_response.hovered() {
-            ui.painter().rect_filled(
-                header_rect,
-                4.0,
-                ui.visuals().widgets.hovered.bg_fill,
-            );
+            ui.painter()
+                .rect_filled(header_rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
         }
         egui::containers::collapsing_header::paint_default_icon(
             ui,
@@ -465,7 +458,11 @@ impl Agenthera {
                     .min_scrolled_height(available_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let limit = if self.ide.tools_expanded { usize::MAX } else { 8 };
+                        let limit = if self.ide.tools_expanded {
+                            usize::MAX
+                        } else {
+                            8
+                        };
                         let tools: Vec<_> = self.ide.tools.iter().take(limit).cloned().collect();
                         ui.columns(2, |columns| {
                             for (index, (tool, description)) in tools.iter().enumerate() {
@@ -476,19 +473,18 @@ impl Agenthera {
                                     let response = tool_row(ui, label, glyph, active)
                                         .on_hover_text(description);
                                     if response.clicked() {
-                                        self.ide.tool_detail =
-                                            if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
-                                                None
-                                            } else {
-                                                Some(tool.clone())
-                                            };
+                                        self.ide.tool_detail = if self.ide.tool_detail.as_deref()
+                                            == Some(tool.as_str())
+                                        {
+                                            None
+                                        } else {
+                                            Some(tool.clone())
+                                        };
                                     }
                                     if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(description)
-                                                    .size(11.0)
-                                                    .color(MUTED),
+                                                RichText::new(description).size(11.0).color(MUTED),
                                             )
                                             .wrap(),
                                         );
@@ -498,14 +494,16 @@ impl Agenthera {
                             }
                         });
                         if self.ide.tools.len() > 8
-                            && ui.add_sized(
-                                [ui.available_width(), 24.0],
-                                egui::Button::new(if self.ide.tools_expanded {
-                                    "Show fewer tools  ▴"
-                                } else {
-                                    "View all tools  ▾"
-                                }),
-                            ).clicked()
+                            && ui
+                                .add_sized(
+                                    [ui.available_width(), 24.0],
+                                    egui::Button::new(if self.ide.tools_expanded {
+                                        "Show fewer tools  ▴"
+                                    } else {
+                                        "View all tools  ▾"
+                                    }),
+                                )
+                                .clicked()
                         {
                             self.ide.tools_expanded = !self.ide.tools_expanded;
                         }
@@ -970,11 +968,7 @@ mod interaction_tests {
         open: bool,
     ) -> (egui::Rect, egui::Rect, Option<egui::Rect>) {
         let bounds = ui.available_rect_before_wrap();
-        let spacer = agent_tools_top_spacer(
-            bounds.height(),
-            ui.spacing().item_spacing.y,
-            open,
-        );
+        let spacer = agent_tools_top_spacer(bounds.height(), ui.spacing().item_spacing.y, open);
         if spacer > 0.0 {
             ui.add_space(spacer);
         }
@@ -1019,9 +1013,7 @@ mod interaction_tests {
     #[test]
     fn expanded_agent_tools_body_fills_remaining_section_height() {
         let ctx = egui::Context::default();
-        let (bounds, header, body) = frame(&ctx, vec![], |ui| {
-            agent_tools_layout_fixture(ui, true)
-        });
+        let (bounds, header, body) = frame(&ctx, vec![], |ui| agent_tools_layout_fixture(ui, true));
         let body = body.expect("expanded Agent Tools should allocate a body");
         assert!((header.top() - bounds.top()).abs() < 1.0);
         assert!(body.top() >= header.bottom());
@@ -1034,10 +1026,12 @@ mod interaction_tests {
     #[test]
     fn collapsed_agent_tools_header_sits_at_section_bottom() {
         let ctx = egui::Context::default();
-        let (bounds, header, body) = frame(&ctx, vec![], |ui| {
-            agent_tools_layout_fixture(ui, false)
-        });
-        assert!(body.is_none(), "collapsed Agent Tools should not retain a body");
+        let (bounds, header, body) =
+            frame(&ctx, vec![], |ui| agent_tools_layout_fixture(ui, false));
+        assert!(
+            body.is_none(),
+            "collapsed Agent Tools should not retain a body"
+        );
         assert!(
             (header.bottom() - bounds.bottom()).abs() < 1.0,
             "collapsed header should sit at the bottom of its section: header={header:?}, bounds={bounds:?}"
