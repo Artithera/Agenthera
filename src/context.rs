@@ -101,7 +101,7 @@ fn describe_group(group: &[Value]) -> String {
 
 fn summarize_history(messages: &[Value]) -> Vec<String> {
     let mut notes = Vec::new();
-    let mut index = 1;
+    let mut index = 0;
     while index < messages.len() {
         let message = &messages[index];
         if role(message) == "assistant" && message["tool_calls"].is_array() {
@@ -270,8 +270,8 @@ mod tests {
     fn tool_history_summary_keeps_request_and_matching_result_together() {
         let messages = vec![
             json!({"role":"assistant","tool_calls":[
-                {"id":"read-1","function":{"name":"read_file","arguments":"{\\"path\\":\\"src/main.rs\\",\\"start_line\\":12}"}},
-                {"id":"cmd-1","function":{"name":"run_command","arguments":"{\\"program\\":\\"cargo\\",\\"purpose\\":\\"test\\"}"}}
+                {"id":"read-1","function":{"name":"read_file","arguments":json!({"path":"src/main.rs","start_line":12}).to_string()}},
+                {"id":"cmd-1","function":{"name":"run_command","arguments":json!({"program":"cargo","purpose":"test"}).to_string()}}
             ]}),
             json!({"role":"tool","tool_call_id":"read-1","content":"[Source revision: abc123]\n12|fn main() {}"}),
             json!({"role":"tool","tool_call_id":"cmd-1","content":"Command output ID: 42\nFinished test profile\nexit: exit code: 0\n".repeat(80)})
@@ -291,7 +291,7 @@ mod tests {
     fn history_summary_keeps_web_page_ids_and_summarizes_unmatched_results() {
         let messages = vec![
             json!({"role":"assistant","tool_calls":[
-                {"id":"web-1","function":{"name":"web_open","arguments":"{\\"url\\":\\"https://example.org/page\\"}"}}
+                {"id":"web-1","function":{"name":"web_open","arguments":json!({"url":"https://example.org/page"}).to_string()}}
             ]}),
             json!({"role":"tool","tool_call_id":"web-1","content":"Page ID: 7\nTitle: Example\n".to_owned() + &"content ".repeat(300)}),
             json!({"role":"tool","tool_call_id":"orphan","content":"orphan result"})
