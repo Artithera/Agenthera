@@ -51,28 +51,196 @@ struct Shared {
     gate: Arc<Mutex<()>>,
     held: Arc<Mutex<Vec<Held>>>,
     capture_history: Arc<Mutex<CaptureHistory>>,
+    viewports: Arc<Mutex<ViewportState>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CaptureRegion {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl CaptureRegion {
+    fn full(monitor: &Monitor) -> Result<Self, String> {
+        if monitor.width <= 0 || monitor.height <= 0 {
+            return Err("Monitor dimensions are invalid.".into());
+        }
+        Ok(Self {
+            x: 0,
+            y: 0,
+            width: monitor.width as u32,
+            height: monitor.height as u32,
+        })
+    }
+    fn validate(self, monitor: &Monitor) -> Result<Self, String> {
+        if monitor.width <= 0 || monitor.height <= 0 || self.width == 0 || self.height == 0 {
+            return Err("Viewport or monitor dimensions are invalid.".into());
+        }
+        let right = self
+            .x
+            .checked_add(self.width)
+            .ok_or("Viewport horizontal bounds overflow.")?;
+        let bottom = self
+            .y
+            .checked_add(self.height)
+            .ok_or("Viewport vertical bounds overflow.")?;
+        if right > monitor.width as u32 || bottom > monitor.height as u32 {
+            return Err(format!(
+                "Viewport rectangle ({}, {}) {}x{} exceeds monitor {} native bounds {}x{}.",
+                self.x,
+                self.y,
+                self.width,
+                self.height,
+                monitor.index,
+                monitor.width,
+                monitor.height
+            ));
+        }
+        Ok(self)
+    }
+    fn image_size(self) -> (u32, u32) {
+        Preview::scaled_resolution(self.width, self.height)
+    }
+}
+
+fn image_rect_to_region(
+    monitor: &Monitor,
+    current: CaptureRegion,
+    image_size: (u32, u32),
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+) -> Result<CaptureRegion, String> {
+    current.validate(monitor)?;
+    if image_size.0 == 0 || image_size.1 == 0 {
+        return Err("Current screenshot dimensions are invalid.".into());
+    }
+    if x < 0 || y < 0 || width < 8 || height < 8 {
+        return Err("Viewport crop x/y must be nonnegative and width/height must be at least 8 screenshot pixels.".into());
+    }
+    let (right, bottom) = (
+        x.checked_add(width)
+            .ok_or("Viewport crop horizontal bounds overflow.")?,
+        y.checked_add(height)
+            .ok_or("Viewport crop vertical bounds overflow.")?,
+    );
+    if right > i64::from(image_size.0) || bottom > i64::from(image_size.1) {
+        return Err(format!("Viewport crop ({x}, {y}) {width}x{height} exceeds the current screenshot bounds {}x{}. No capture or input occurred.",image_size.0,image_size.1));
+    }
+    // Map screenshot boundaries to native pixels; floor leading and ceil trailing edges.
+    let left = (x as u64 * u64::from(current.width)) / u64::from(image_size.0);
+    let top = (y as u64 * u64::from(current.height)) / u64::from(image_size.1);
+    let native_right = (right as u64 * u64::from(current.width) + u64::from(image_size.0) - 1)
+        / u64::from(image_size.0);
+    let native_bottom = (bottom as u64 * u64::from(current.height) + u64::from(image_size.1) - 1)
+        / u64::from(image_size.1);
+    let region = CaptureRegion {
+        x: current
+            .x
+            .checked_add(
+                u32::try_from(left).map_err(|_| "Viewport x is outside the supported range.")?,
+            )
+            .ok_or("Viewport x is outside the supported range.")?,
+        y: current
+            .y
+            .checked_add(
+                u32::try_from(top).map_err(|_| "Viewport y is outside the supported range.")?,
+            )
+            .ok_or("Viewport y is outside the supported range.")?,
+        width: u32::try_from(native_right - left)
+            .map_err(|_| "Viewport width is outside the supported range.")?,
+        height: u32::try_from(native_bottom - top)
+            .map_err(|_| "Viewport height is outside the supported range.")?,
+    };
+    region.validate(monitor)
+}
+
+fn capture_origin(
+    monitor: &Monitor,
+    region: CaptureRegion,
+    desktop_origin: (i32, i32),
+) -> Result<(i32, i32), String> {
+    region.validate(monitor)?;
+    let x = i64::from(monitor.x) + i64::from(region.x) - i64::from(desktop_origin.0);
+    let y = i64::from(monitor.y) + i64::from(region.y) - i64::from(desktop_origin.1);
+    Ok((
+        i32::try_from(x).map_err(|_| "Capture x coordinate is outside the supported range.")?,
+        i32::try_from(y).map_err(|_| "Capture y coordinate is outside the supported range.")?,
+    ))
 }
 
 #[derive(Default)]
-struct CaptureHistory {
-    monitors: Vec<Monitor>,
+struct ViewportState {
+    entries: Vec<(Monitor, CaptureRegion)>,
 }
-
-impl CaptureHistory {
-    fn suppresses(&self, monitor: &Monitor, refresh: bool) -> bool {
-        !refresh && self.monitors.iter().any(|cached| cached == monitor)
+impl ViewportState {
+    fn current(&self, monitor: &Monitor) -> Result<CaptureRegion, String> {
+        self.entries
+            .iter()
+            .find(|(cached, _)| cached == monitor)
+            .map(|(_, region)| region.validate(monitor))
+            .unwrap_or_else(|| CaptureRegion::full(monitor))
     }
-
-    fn record(&mut self, monitor: Monitor) {
-        if let Some(cached) = self.monitors.iter_mut().find(|cached| **cached == monitor) {
-            *cached = monitor;
+    fn set(&mut self, monitor: Monitor, region: CaptureRegion) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(cached, _)| cached == &monitor)
+        {
+            self.entries[index].1 = region;
             return;
         }
-        const MAX_CACHED_MONITORS: usize = 16;
-        if self.monitors.len() == MAX_CACHED_MONITORS {
-            self.monitors.remove(0);
+        const MAX_VIEWPORTS: usize = 16;
+        if self.entries.len() == MAX_VIEWPORTS {
+            self.entries.remove(0);
         }
-        self.monitors.push(monitor);
+        self.entries.push((monitor, region));
+    }
+    fn retain_monitors(&mut self, monitors: &[Monitor]) {
+        self.entries
+            .retain(|(cached, _)| monitors.iter().any(|monitor| monitor == cached));
+    }
+}
+
+#[derive(Clone)]
+struct CaptureEntry {
+    monitor: Monitor,
+    region: CaptureRegion,
+}
+#[derive(Default)]
+struct CaptureHistory {
+    entries: Vec<CaptureEntry>,
+}
+impl CaptureHistory {
+    fn suppresses(&self, monitor: &Monitor, region: CaptureRegion, refresh: bool) -> bool {
+        !refresh
+            && self
+                .entries
+                .iter()
+                .any(|cached| cached.monitor == *monitor && cached.region == region)
+    }
+    fn record(&mut self, monitor: Monitor, region: CaptureRegion) {
+        if let Some(cached) = self
+            .entries
+            .iter_mut()
+            .find(|cached| cached.monitor == monitor && cached.region == region)
+        {
+            cached.monitor = monitor;
+            cached.region = region;
+            return;
+        }
+        const MAX_CACHED_CAPTURES: usize = 64;
+        if self.entries.len() == MAX_CACHED_CAPTURES {
+            self.entries.remove(0);
+        }
+        self.entries.push(CaptureEntry { monitor, region });
+    }
+    fn retain_monitors(&mut self, monitors: &[Monitor]) {
+        self.entries
+            .retain(|cached| monitors.iter().any(|monitor| monitor == &cached.monitor));
     }
 }
 
@@ -135,6 +303,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         active: Arc::new(AtomicBool::new(true)), cancelled: Arc::new(AtomicBool::new(false)),
         task_cancel, gate: Arc::new(Mutex::new(())), held: Arc::new(Mutex::new(Vec::new())),
         capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        viewports: Arc::new(Mutex::new(ViewportState::default())),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -270,8 +439,36 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
     let monitors = enumerate_monitors()?;
+    shared
+        .viewports
+        .lock()
+        .map_err(|_| "Computer viewport state unavailable.")?
+        .retain_monitors(&monitors);
+    shared
+        .capture_history
+        .lock()
+        .map_err(|_| "Computer screenshot history unavailable.")?
+        .retain_monitors(&monitors);
     let monitor = select_monitor(&monitors, args, action)?;
-    let image_size = monitor.image_size();
+    let desktop_origin = {
+        #[cfg(target_os = "linux")]
+        {
+            (
+                monitors.iter().map(|item| item.x).min().unwrap_or(0),
+                monitors.iter().map(|item| item.y).min().unwrap_or(0),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (0, 0)
+        }
+    };
+    let mut region = shared
+        .viewports
+        .lock()
+        .map_err(|_| "Computer viewport state unavailable.")?
+        .current(&monitor)?;
+    let mut image_size = region.image_size();
     let settle_ms = settle_delay_ms(action, args)?;
 
     if action == "screenshot" {
@@ -280,10 +477,10 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             .capture_history
             .lock()
             .map_err(|_| "Computer screenshot history unavailable.")?;
-        if history.suppresses(&monitor, refresh) {
+        if history.suppresses(&monitor, region, refresh) {
             return Ok((format!(
-                "No new screenshot was captured for monitor {} because the most recent screenshot for this display is already available from the previous Computer Use action. Continue using that image. Set refresh:true only when the display may have changed outside Agenthera or you need a genuinely fresh capture.",
-                monitor.index
+                "No new screenshot was captured for monitor {} at viewport ({}, {}) {}x{} because that exact view is already available from the previous Computer Use action. Continue using that image. Set refresh:true only when the display may have changed outside Agenthera or you need a genuinely fresh capture.",
+                monitor.index, region.x, region.y, region.width, region.height
             ), None));
         }
     }
@@ -296,16 +493,33 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             let (width, height) = virtual_desktop_size()?;
             format!("Captured the full virtual desktop overview ({}x{} native pixels; downscaled for orientation only). Use action=screenshot with a monitor index before any coordinate action.", width, height)
         }
-        "screenshot" => format!("Captured monitor {} ({}x{} native pixels; {}x{} screenshot pixels).", monitor.index, monitor.width, monitor.height, image_size.0, image_size.1),
+        "screenshot" => format!("Captured monitor {} viewport at native offset ({}, {}) with size {}x{} pixels; attached screenshot is {}x{} pixels.", monitor.index, region.x, region.y, region.width, region.height, image_size.0, image_size.1),
+        "view" => {
+            if args.get("reset").is_some_and(|value| !value.is_boolean()) { return Err("reset must be a boolean.".into()); }
+            let reset=args["reset"].as_bool().unwrap_or(false);
+            let previous=region;
+            region=if reset { CaptureRegion::full(&monitor)? } else {
+                let parse=|key:&str|->Result<i64,String>{args.get(key).and_then(Value::as_i64).ok_or_else(||format!("action=view requires integer {key} in the current screenshot."))};
+                image_rect_to_region(&monitor,region,image_size,parse("x")?,parse("y")?,parse("width")?,parse("height")?)?
+            };
+            shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?.set(monitor.clone(),region);
+            image_size=region.image_size();
+            if reset {
+                format!("Restored monitor {} to its full native viewport {}x{}; attached screenshot is {}x{} pixels.",monitor.index,region.width,region.height,image_size.0,image_size.1)
+            } else {
+                let previous_size=previous.image_size();
+                format!("Changed monitor {} viewport from native ({}, {}) {}x{} to native ({}, {}) {}x{}. The selected rectangle was in the previous {}x{} screenshot; the new attached screenshot is {}x{} pixels. All subsequent input coordinates use this new screenshot.",monitor.index,previous.x,previous.y,previous.width,previous.height,region.x,region.y,region.width,region.height,previous_size.0,previous_size.1,image_size.0,image_size.1)
+            }
+        }
         "move" => {
-            let mapped = point(args, "x", "y", &monitor, image_size, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, region, desktop_origin, &shared)?;
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             format!("Moved pointer to screenshot coordinate ({}, {}) on monitor {}.\n{}",
                 mapped.screenshot.0, mapped.screenshot.1, monitor.index,
                 coordinate_diagnostic(&monitor, mapped)?)
         }
         "click" | "double_click" | "right_click" => {
-            let mapped = point(args, "x", "y", &monitor, image_size, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, region, desktop_origin, &shared)?;
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             let b = if action == "right_click" { 3 } else {
                 match args["button"].as_str().unwrap_or("left") {
@@ -326,8 +540,8 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                 if count == 2 {" twice"} else {""}, coordinate_diagnostic(&monitor, mapped)?)
         }
         "drag" => {
-            let start = point(args, "from_x", "from_y", &monitor, image_size, &shared)?;
-            let end = point(args, "x", "y", &monitor, image_size, &shared)?;
+            let start = point(args, "from_x", "from_y", &monitor, region, desktop_origin, &shared)?;
+            let end = point(args, "x", "y", &monitor, region, desktop_origin, &shared)?;
             let input = Held::Button(1);
             move_to(start.desktop.0, start.desktop.1)?;
             hold(&shared, input)?;
@@ -346,7 +560,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                 coordinate_diagnostic(&monitor, start)?, coordinate_diagnostic(&monitor, end)?)
         }
         "scroll" => {
-            let mapped = point(args, "x", "y", &monitor, image_size, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, region, desktop_origin, &shared)?;
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             let direction = args["direction"].as_str().unwrap_or("down");
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1,20) as u32;
@@ -379,13 +593,13 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     };
     wait_for_settle(&shared, settle_ms)?;
     check(&shared)?;
-    let preview = if action == "overview" { capture_overview()? } else { capture(&monitor)? };
+    let preview = if action == "overview" {
+        capture_overview()?
+    } else {
+        capture(&monitor, region, desktop_origin)?
+    };
     if action != "overview" {
-        shared
-            .capture_history
-            .lock()
-            .map_err(|_| "Computer screenshot history unavailable.")?
-            .record(monitor);
+        shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?.record(monitor, region);
     }
     let report = if settle_ms > 0 {
         format!("{report}\nWaited {settle_ms} ms for the interface to settle before capturing the post action screenshot.")
@@ -463,25 +677,54 @@ fn monitor_report(monitors: &[Monitor]) -> String {
     monitors.iter().map(Monitor::description).collect::<Vec<_>>().join("\n")
 }
 
+#[cfg(test)]
 fn map_image_point(
     monitor: &Monitor,
     image_size: (u32, u32),
     x: i32,
     y: i32,
 ) -> Result<(i32, i32), String> {
-    if image_size.0 == 0 || image_size.1 == 0 || monitor.width <= 0 || monitor.height <= 0 {
+    map_view_image_point(
+        monitor,
+        CaptureRegion::full(monitor)?,
+        image_size,
+        x,
+        y,
+        (0, 0),
+    )
+}
+
+fn map_view_image_point(
+    monitor: &Monitor,
+    region: CaptureRegion,
+    image_size: (u32, u32),
+    x: i32,
+    y: i32,
+    desktop_origin: (i32, i32),
+) -> Result<(i32, i32), String> {
+    region.validate(monitor)?;
+    if image_size.0 == 0 || image_size.1 == 0 {
         return Err("Monitor or screenshot dimensions are invalid.".into());
     }
     if x < 0 || y < 0 || x as u32 >= image_size.0 || y as u32 >= image_size.1 {
-        return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} screenshot bounds {}x{} (valid x=0..{}, y=0..{}). Native resolution is {}x{}; native display pixels and global desktop coordinates are not valid tool coordinates. No desktop input was sent. Reinspect the latest screenshot and use its pixel coordinates.", monitor.index, image_size.0, image_size.1, image_size.0 - 1, image_size.1 - 1, monitor.width, monitor.height));
+        return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} viewport screenshot bounds {}x{} (valid x=0..{}, y=0..{}). Native resolution is {}x{}; viewport native offset is ({}, {}) with size {}x{}. No desktop input was sent. Reinspect the latest screenshot and use its pixel coordinates.",monitor.index,image_size.0,image_size.1,image_size.0-1,image_size.1-1,monitor.width,monitor.height,region.x,region.y,region.width,region.height));
     }
-    // Model coordinates identify a screenshot pixel. Map its center rather
-    // than its upper-left edge so fractional downscaling does not bias clicks.
-    let native_x = ((i64::from(x) * 2 + 1) * i64::from(monitor.width)
-        / (2 * i64::from(image_size.0))) as i32;
-    let native_y = ((i64::from(y) * 2 + 1) * i64::from(monitor.height)
-        / (2 * i64::from(image_size.1))) as i32;
-    Ok((monitor.x + native_x.min(monitor.width - 1), monitor.y + native_y.min(monitor.height - 1)))
+    let native_x =
+        ((i64::from(x) * 2 + 1) * i64::from(region.width) / (2 * i64::from(image_size.0))) as i32;
+    let native_y =
+        ((i64::from(y) * 2 + 1) * i64::from(region.height) / (2 * i64::from(image_size.1))) as i32;
+    let desktop_x = i64::from(monitor.x)
+        + i64::from(region.x)
+        + i64::from(native_x.min(region.width as i32 - 1));
+    let desktop_y = i64::from(monitor.y)
+        + i64::from(region.y)
+        + i64::from(native_y.min(region.height as i32 - 1));
+    Ok((
+        i32::try_from(desktop_x - i64::from(desktop_origin.0))
+            .map_err(|_| "Desktop x coordinate is outside the supported range.")?,
+        i32::try_from(desktop_y - i64::from(desktop_origin.1))
+            .map_err(|_| "Desktop y coordinate is outside the supported range.")?,
+    ))
 }
 
 #[cfg(any(windows, test))]
@@ -543,8 +786,13 @@ struct MappedPoint {
 }
 
 fn point(
-    args: &Value, x: &str, y: &str, monitor: &Monitor,
-    image_size: (u32, u32), shared: &Shared,
+    args: &Value,
+    x: &str,
+    y: &str,
+    monitor: &Monitor,
+    region: CaptureRegion,
+    desktop_origin: (i32, i32),
+    shared: &Shared,
 ) -> Result<MappedPoint, String> {
     let parse = |key: &str| -> Result<i32,String> {
         let n = args[key].as_i64().ok_or_else(|| format!("{key} must be an integer."))?;
@@ -552,7 +800,14 @@ fn point(
     };
     check(shared)?;
     let screenshot = (parse(x)?, parse(y)?);
-    let desktop = map_image_point(monitor, image_size, screenshot.0, screenshot.1)?;
+    let desktop = map_view_image_point(
+        monitor,
+        region,
+        region.image_size(),
+        screenshot.0,
+        screenshot.1,
+        desktop_origin,
+    )?;
     Ok(MappedPoint { screenshot, desktop })
 }
 
@@ -763,13 +1018,22 @@ fn capture_overview() -> Result<Preview, String> {
         x: unsafe { GetSystemMetrics(76) }, y: unsafe { GetSystemMetrics(77) },
         width, height, primary: false,
     };
-    capture(&monitor)
+    capture(&monitor, CaptureRegion::full(&monitor)?, (0, 0))
 }
 
 #[cfg(target_os = "linux")]
 fn capture_overview() -> Result<Preview, String> {
     let (width, height) = virtual_desktop_size()?;
-    capture(&Monitor { index: 0, name: "X11 root overview".into(), x: 0, y: 0, width, height, primary: true })
+    let monitor = Monitor {
+        index: 0,
+        name: "X11 root overview".into(),
+        x: 0,
+        y: 0,
+        width,
+        height,
+        primary: true,
+    };
+    capture(&monitor, CaptureRegion::full(&monitor)?, (0, 0))
 }
 
 #[cfg(windows)]
@@ -784,11 +1048,20 @@ fn dimensions() -> Result<(i32,i32),String> {
 }
 
 #[cfg(windows)]
-fn capture(monitor: &Monitor) -> Result<Preview, String> {
-    let (w,h) = (monitor.width, monitor.height);
+fn capture(
+    monitor: &Monitor,
+    region: CaptureRegion,
+    desktop_origin: (i32, i32),
+) -> Result<Preview, String> {
+    region.validate(monitor)?;
+    let (w, h) = (region.width as i32, region.height as i32);
     if w <= 0 || h <= 0 || w as u64 * h as u64 > 25_000_000 {
-        return Err(format!("Monitor {} capture dimensions exceed the supported limit.", monitor.index));
+        return Err(format!(
+            "Monitor {} viewport capture dimensions exceed the supported limit.",
+            monitor.index
+        ));
     }
+    let (source_x, source_y) = capture_origin(monitor, region, desktop_origin)?;
     let screen = unsafe { GetDC(ptr::null_mut()) };
     if screen.is_null() { return Err("Desktop display context unavailable.".into()); }
     let mem = unsafe { CreateCompatibleDC(screen) };
@@ -796,7 +1069,7 @@ fn capture(monitor: &Monitor) -> Result<Preview, String> {
     let bmp = unsafe { CreateCompatibleBitmap(screen, w, h) };
     if bmp.is_null() { unsafe { DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); } return Err("Desktop bitmap allocation failed.".into()); }
     let old = unsafe { SelectObject(mem, bmp) };
-    let ok = unsafe { BitBlt(mem, 0, 0, w, h, screen, monitor.x, monitor.y, 0x00cc0020) };
+    let ok = unsafe { BitBlt(mem, 0, 0, w, h, screen, source_x, source_y, 0x00cc0020) };
     unsafe { SelectObject(mem, old); }
     if ok == 0 {
         unsafe { DeleteObject(bmp); DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); }
@@ -822,22 +1095,52 @@ fn capture(monitor: &Monitor) -> Result<Preview, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn capture(monitor: &Monitor) -> Result<Preview,String> {
-    if monitor.x < 0 || monitor.y < 0 || monitor.width <= 0 || monitor.height <= 0
-        || monitor.width as u64 * monitor.height as u64 > 25_000_000
+fn capture(
+    monitor: &Monitor,
+    region: CaptureRegion,
+    desktop_origin: (i32, i32),
+) -> Result<Preview, String> {
+    region.validate(monitor)?;
+    if region.width as u64 * region.height as u64 > 25_000_000 {
+        return Err(format!(
+            "Monitor {} viewport capture dimensions exceed the supported limit.",
+            monitor.index
+        ));
+    }
+    let (source_x, source_y) = capture_origin(monitor, region, desktop_origin)?;
+    let (root_width, root_height) = dimensions()?;
+    if source_x < 0
+        || source_y < 0
+        || i64::from(source_x) + i64::from(region.width) > i64::from(root_width)
+        || i64::from(source_y) + i64::from(region.height) > i64::from(root_height)
     {
-        return Err(format!("Monitor {} has invalid or unsupported X11 capture bounds.", monitor.index));
+        return Err(format!(
+            "Monitor {} viewport maps outside the X11 root drawable ({}x{} at {},{}; root {}x{}).",
+            monitor.index, region.width, region.height, source_x, source_y, root_width, root_height
+        ));
     }
     unsafe {
         let display = open_x11()?;
         let image = XGetImage(
-            display, XDefaultRootWindow(display), monitor.x, monitor.y,
-            monitor.width as u32, monitor.height as u32, c_ulong::MAX, 2,
+            display,
+            XDefaultRootWindow(display),
+            source_x,
+            source_y,
+            region.width,
+            region.height,
+            c_ulong::MAX,
+            2,
         );
-        if image.is_null() { XCloseDisplay(display); return Err(format!("Capturing X11 monitor {} failed.", monitor.index)); }
-        let mut rgb = RgbImage::new(monitor.width as u32, monitor.height as u32);
-        for y in 0..monitor.height {
-            for x in 0..monitor.width {
+        if image.is_null() {
+            XCloseDisplay(display);
+            return Err(format!(
+                "Capturing X11 monitor {} viewport failed.",
+                monitor.index
+            ));
+        }
+        let mut rgb = RgbImage::new(region.width, region.height);
+        for y in 0..region.height as i32 {
+            for x in 0..region.width as i32 {
                 let pixel = XGetPixel(image, x, y) as u32;
                 rgb.put_pixel(x as u32, y as u32, Rgb([((pixel >> 16) & 255) as u8, ((pixel >> 8) & 255) as u8, (pixel & 255) as u8]));
             }
@@ -969,6 +1272,200 @@ fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null())
 mod tests {
     use super::*;
     #[test]
+    fn capture_region_validation_rejects_empty_overflowing_and_out_of_bounds_rectangles() {
+        let m = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        assert!(CaptureRegion::full(&m).unwrap().validate(&m).is_ok());
+        assert!(CaptureRegion {
+            x: u32::MAX,
+            y: 0,
+            width: 1,
+            height: 1
+        }
+        .validate(&m)
+        .is_err());
+        assert!(CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1
+        }
+        .validate(&m)
+        .is_err());
+        assert!(CaptureRegion {
+            x: 1900,
+            y: 0,
+            width: 32,
+            height: 10
+        }
+        .validate(&m)
+        .is_err());
+    }
+    #[test]
+    fn nested_viewport_crops_translate_to_native_monitor_regions() {
+        let m = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            primary: true,
+        };
+        let full = CaptureRegion::full(&m).unwrap();
+        assert_eq!(full.image_size(), (1024, 576));
+        let first = image_rect_to_region(&m, full, full.image_size(), 256, 144, 512, 288).unwrap();
+        assert_eq!(
+            first,
+            CaptureRegion {
+                x: 960,
+                y: 540,
+                width: 1920,
+                height: 1080
+            }
+        );
+        let second =
+            image_rect_to_region(&m, first, first.image_size(), 256, 144, 256, 144).unwrap();
+        assert_eq!(
+            second,
+            CaptureRegion {
+                x: 1440,
+                y: 810,
+                width: 480,
+                height: 270
+            }
+        );
+        assert_eq!(second.image_size(), (480, 270));
+    }
+    #[test]
+    fn viewport_coordinate_mapping_handles_nested_region_and_negative_monitor_origin() {
+        let m = Monitor {
+            index: 1,
+            name: "left".into(),
+            x: -1920,
+            y: -180,
+            width: 2560,
+            height: 1440,
+            primary: false,
+        };
+        let r = CaptureRegion {
+            x: 640,
+            y: 360,
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(
+            map_view_image_point(&m, r, (1024, 576), 512, 288, (-1920, -180)).unwrap(),
+            (1280, 720)
+        );
+        assert_eq!(
+            map_view_image_point(&m, r, (1024, 576), 0, 0, (-1920, -180)).unwrap(),
+            (640, 360)
+        );
+    }
+    #[test]
+    fn viewport_rectangle_rejects_invalid_bounds_and_tiny_selections() {
+        let m = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let full = CaptureRegion::full(&m).unwrap();
+        assert!(image_rect_to_region(&m, full, full.image_size(), -1, 0, 32, 32).is_err());
+        assert!(image_rect_to_region(&m, full, full.image_size(), 0, 0, 7, 32).is_err());
+        assert!(image_rect_to_region(&m, full, full.image_size(), 1000, 0, 32, 32).is_err());
+    }
+    #[test]
+    fn viewport_state_is_persistent_per_monitor_and_invalidated_after_layout_change() {
+        let p = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let s = Monitor {
+            index: 1,
+            name: "secondary".into(),
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: false,
+        };
+        let changed = Monitor {
+            width: 2560,
+            ..s.clone()
+        };
+        let zoom = CaptureRegion {
+            x: 320,
+            y: 180,
+            width: 640,
+            height: 360,
+        };
+        let mut state = ViewportState::default();
+        assert_eq!(state.current(&p).unwrap(), CaptureRegion::full(&p).unwrap());
+        state.set(p.clone(), zoom);
+        state.set(
+            s.clone(),
+            CaptureRegion {
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600,
+            },
+        );
+        assert_eq!(state.current(&p).unwrap(), zoom);
+        assert_eq!(
+            state.current(&s).unwrap(),
+            CaptureRegion {
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600
+            }
+        );
+        state.retain_monitors(std::slice::from_ref(&p));
+        assert_eq!(
+            state.current(&changed).unwrap(),
+            CaptureRegion::full(&changed).unwrap()
+        );
+        assert_eq!(state.current(&p).unwrap(), zoom);
+    }
+    #[test]
+    fn capture_origin_translates_monitor_relative_regions_across_negative_layouts() {
+        let m = Monitor {
+            index: 1,
+            name: "left".into(),
+            x: -1920,
+            y: -180,
+            width: 2560,
+            height: 1440,
+            primary: false,
+        };
+        let r = CaptureRegion {
+            x: 640,
+            y: 360,
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(capture_origin(&m, r, (-1920, -180)).unwrap(), (640, 360));
+        assert_eq!(capture_origin(&m, r, (0, 0)).unwrap(), (-1280, 180));
+    }
+    #[test]
     fn monitor_order_puts_primary_first_then_geometry() {
         let ordered = order_monitors(vec![
             Monitor { index: 9, name: "right".into(), x: 1920, y: 0, width: 2560, height: 1440, primary: false },
@@ -1003,6 +1500,7 @@ mod tests {
         // Every subsequent visual/input action must identify the intended display.
         for action in [
             "screenshot",
+            "view",
             "click",
             "move",
             "drag",
@@ -1145,6 +1643,7 @@ mod tests {
             gate: Arc::new(Mutex::new(())),
             held: Arc::new(Mutex::new(Vec::new())),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        viewports: Arc::new(Mutex::new(ViewportState::default())),
         };
         emergency(&shared);
         assert!(!shared.active.load(Ordering::Acquire));
@@ -1161,6 +1660,7 @@ mod tests {
             gate: Arc::new(Mutex::new(())),
             held: Arc::new(Mutex::new(vec![Held::Key(42), Held::Button(1)])),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        viewports: Arc::new(Mutex::new(ViewportState::default())),
         };
         let held = drain_held(&shared);
         assert_eq!(held.len(), 2);
@@ -1219,8 +1719,8 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_history_suppresses_only_cached_monitor_unless_refreshed() {
-        let primary = Monitor {
+    fn screenshot_history_is_keyed_by_monitor_and_native_viewport() {
+        let p = Monitor {
             index: 0,
             name: "primary".into(),
             x: 0,
@@ -1229,7 +1729,7 @@ mod tests {
             height: 1080,
             primary: true,
         };
-        let secondary = Monitor {
+        let s = Monitor {
             index: 1,
             name: "secondary".into(),
             x: 1920,
@@ -1238,23 +1738,32 @@ mod tests {
             height: 1080,
             primary: false,
         };
+        let full = CaptureRegion::full(&p).unwrap();
+        let zoom = CaptureRegion {
+            x: 320,
+            y: 180,
+            width: 640,
+            height: 360,
+        };
         let changed = Monitor {
             width: 2560,
-            ..secondary.clone()
+            ..s.clone()
         };
-        let mut history = CaptureHistory::default();
-
-        assert!(!history.suppresses(&primary, false));
-        history.record(primary.clone());
-        assert!(history.suppresses(&primary, false));
-        assert!(!history.suppresses(&primary, true));
-        assert!(!history.suppresses(&secondary, false));
-        history.record(secondary.clone());
-        assert!(history.suppresses(&secondary, false));
-        assert!(history.suppresses(&primary, false));
-        assert!(!history.suppresses(&changed, false));
+        let mut h = CaptureHistory::default();
+        assert!(!h.suppresses(&p, full, false));
+        h.record(p.clone(), full);
+        assert!(h.suppresses(&p, full, false));
+        assert!(!h.suppresses(&p, full, true));
+        assert!(!h.suppresses(&p, zoom, false));
+        h.record(p.clone(), zoom);
+        assert!(h.suppresses(&p, zoom, false));
+        assert!(h.suppresses(&p, full, false));
+        assert!(!h.suppresses(&s, CaptureRegion::full(&s).unwrap(), false));
+        h.record(s.clone(), CaptureRegion::full(&s).unwrap());
+        h.retain_monitors(std::slice::from_ref(&p));
+        assert!(!h.suppresses(&changed, CaptureRegion::full(&changed).unwrap(), false));
+        assert!(h.suppresses(&p, zoom, false));
     }
-
     #[test]
     fn settling_wait_observes_cancellation_before_capture() {
         let task_cancel = Arc::new(AtomicBool::new(false));
@@ -1265,6 +1774,7 @@ mod tests {
             gate: Arc::new(Mutex::new(())),
             held: Arc::new(Mutex::new(Vec::new())),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        viewports: Arc::new(Mutex::new(ViewportState::default())),
         };
         let cancel_thread = {
             let task_cancel = task_cancel.clone();
