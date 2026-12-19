@@ -37,7 +37,10 @@ impl Monitor {
     }
 
     fn is_virtual_desktop_overview(&self) -> bool {
-        matches!(self.name.as_str(), "Virtual desktop overview" | "X11 root overview")
+        matches!(
+            self.name.as_str(),
+            "Virtual desktop overview" | "X11 root overview"
+        )
     }
 
     fn image_size(&self) -> (u32, u32) {
@@ -525,7 +528,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     let _gate = shared.gate.lock().map_err(|_| "Computer action lock unavailable.")?;
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
-    let monitor_inventory_required = *shared.monitor_inventory_required.lock()
+    let monitor_inventory_required = *shared
+        .monitor_inventory_required
+        .lock()
         .map_err(|_| "Computer display inventory state unavailable.")?;
     require_initial_monitor_inventory(action, monitor_inventory_required)?;
     let refresh_required = *shared.window_refresh_required.lock()
@@ -878,9 +883,13 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         capture(&monitor, capture_frame.region, desktop_origin)?
     };
     if action == "monitors" {
-        *shared.monitor_inventory_required.lock()
+        *shared
+            .monitor_inventory_required
+            .lock()
             .map_err(|_| "Computer display inventory state unavailable.")? = false;
-        *shared.window_refresh_required.lock()
+        *shared
+            .window_refresh_required
+            .lock()
             .map_err(|_| "Computer window recovery state unavailable.")? = false;
     }
     if action != "overview" {
@@ -2141,8 +2150,14 @@ mod tests {
     #[test]
     fn screenshot_pixel_centers_map_to_native_monitor_pixels_one_to_one() {
         let monitor = Monitor { index: 1, name: "left".into(), x: -1920, y: -180, width: 2560, height: 1440, primary: false };
-        assert_eq!(map_image_point(&monitor, (2560, 1440), 0, 0).unwrap(), (-1920, -180));
-        assert_eq!(map_image_point(&monitor, (2560, 1440), 1280, 720).unwrap(), (-640, 540));
+        assert_eq!(
+            map_image_point(&monitor, (2560, 1440), 0, 0).unwrap(),
+            (-1920, -180)
+        );
+        assert_eq!(
+            map_image_point(&monitor, (2560, 1440), 1280, 720).unwrap(),
+            (-640, 540)
+        );
         let bottom_right = map_image_point(&monitor, (2560, 1440), 2559, 1439).unwrap();
         assert_eq!(bottom_right, (639, 1259));
         assert!(bottom_right.0 < monitor.x + monitor.width);
@@ -2202,10 +2217,19 @@ mod tests {
     #[test]
     fn native_screenshot_coordinates_map_directly_to_desktop_pixels() {
         let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
-        assert_eq!(map_image_point(&monitor, (1920, 1080), 1, 1).unwrap(), (1, 1));
-        assert_eq!(map_image_point(&monitor, (1920, 1080), 511, 287).unwrap(), (511, 287));
+        assert_eq!(
+            map_image_point(&monitor, (1920, 1080), 1, 1).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(
+            map_image_point(&monitor, (1920, 1080), 511, 287).unwrap(),
+            (511, 287)
+        );
         let non_integer_scale = Monitor { width: 2560, height: 1600, ..monitor.clone() };
-        assert_eq!(map_image_point(&non_integer_scale, (2560, 1600), 1280, 800).unwrap(), (1280, 800));
+        assert_eq!(
+            map_image_point(&non_integer_scale, (2560, 1600), 1280, 800).unwrap(),
+            (1280, 800)
+        );
     }
 
     #[test]

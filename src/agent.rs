@@ -5569,7 +5569,9 @@ mod tests {
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
         assert!(description.contains("app-scoped client area"));
-        assert!(description.contains("monitor index on every subsequent screenshot and input action"));
+        assert!(
+            description.contains("monitor index on every subsequent screenshot and input action")
+        );
         assert!(description.contains("latest full target screenshot"));
         assert!(description.contains("Zoom is visual-only"));
         assert!(description.contains("post-action screenshot"));
