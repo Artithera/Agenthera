@@ -869,6 +869,10 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         .current(&monitor)?;
     let settle_ms = settle_delay_ms(action, args)?;
 
+    if action == "targets" {
+        return Ok((format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame)?, Vec::new()));
+    }
+
     if action == "screenshot" {
         let refresh = args["refresh"].as_bool().unwrap_or(false);
         let history = shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?;
