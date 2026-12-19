@@ -2961,6 +2961,24 @@ fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null())
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_accessibility_script_has_valid_powershell_syntax() {
+        let encoded = STANDARD.encode(include_str!("computer_accessibility.ps1").as_bytes());
+        let command = format!(
+            "$source = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}')); [void][System.Management.Automation.ScriptBlock]::Create($source)"
+        );
+        let output = Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &command])
+            .output()
+            .expect("Windows PowerShell must be available for UI Automation tests");
+        assert!(
+            output.status.success(),
+            "PowerShell UI Automation script did not parse: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn windows_accessibility_script_uses_native_element_actions_before_pixel_fallback() {
         let script = include_str!("computer_accessibility.ps1");
