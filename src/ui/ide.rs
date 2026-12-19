@@ -1569,9 +1569,11 @@ mod tests {
         let replacement = egui::ColorImage::new([4, 2], vec![Color32::BLACK; 8]);
         editor.open_image(41, "Screenshot 41.png".into(), replacement);
         assert_eq!(editor.tab_count(), initial_count + 1);
-        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
-            if tab.id == 41 && tab.image.resolution() == [4, 2] && tab.texture.is_none()
-                && tab.revision != first_revision));
+        assert!(
+            matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
+                if tab.id == 41 && tab.image.resolution() == [4, 2] && tab.texture.is_none()
+                    && tab.revision != first_revision)
+        );
     }
 
     #[test]
