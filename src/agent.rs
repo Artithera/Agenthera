@@ -122,6 +122,14 @@ impl Config {
 
 pub enum Event {
     Activity(String),
+    ModelRequestStarted {
+        round: usize,
+        max_rounds: usize,
+        model: String,
+        started: Instant,
+        prompt_tokens: u64,
+        context_capacity: u64,
+    },
     RoundStarted,
     Delta {
         reasoning: bool,
@@ -1055,6 +1063,14 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
             }
         }
         let request_started = Instant::now();
+        let _ = tx.send(Event::ModelRequestStarted {
+            round,
+            max_rounds,
+            model: config.model.clone(),
+            started: request_started,
+            prompt_tokens: prompt,
+            context_capacity: capacity as u64,
+        });
         let first_output = std::cell::Cell::new(None::<Duration>);
         let mut result = model_post(&http, config).send_string(&request.to_string());
         // Retry rejected HTTP requests only, never a stream which has begun.
