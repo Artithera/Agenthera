@@ -4347,9 +4347,16 @@ mod tests {
 
     #[test]
     fn screenshot_coordinates_reject_out_of_bounds_points() {
-        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true,
-        dpi_x: 96,
-        dpi_y: 96,
+        let monitor = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            dpi_x: 96,
+            dpi_y: 96,
         };
         assert!(map_image_point(&monitor, (1920, 1080), -1, 0).is_err());
         assert!(map_image_point(&monitor, (1920, 1080), 1920, 0).is_err());
