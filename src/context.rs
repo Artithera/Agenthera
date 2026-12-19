@@ -578,7 +578,9 @@ fn make_chunks(archive: &str, content: &str) -> Vec<Chunk> {
         if end == lines.len() {
             break;
         }
-        start = end.saturating_sub(2);
+        // Advance past the entire range. Overlapping windows can stall when
+        // the next line alone exceeds the passage byte target.
+        start = end;
     }
     chunks
 }
@@ -1182,6 +1184,19 @@ mod tests {
             },
             worker,
         )
+    }
+
+    #[test]
+    fn vector_chunker_advances_after_oversized_archive_lines() {
+        let oversized = "important tool output ".repeat(600);
+        let content = format!("# Archive\n\n## Message 1\n\n{oversized}\n\n## Message 2\n\nFollow-up detail");
+        let chunks = make_chunks("context1-chat.md", &content);
+        assert!(chunks.len() >= 2);
+        assert!(chunks.iter().any(|chunk| chunk.text.contains("important tool output")));
+        assert!(chunks.iter().any(|chunk| chunk.text.contains("Follow-up detail")));
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].end_line + 1, pair[1].start_line);
+        }
     }
 
     #[test]
