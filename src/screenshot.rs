@@ -1211,11 +1211,8 @@ mod tests {
 
     #[test]
     fn workspace_screenshot_artifacts_support_standard_capture_dimensions() {
-        let preview = Preview::from_rgb_native(RgbImage::from_pixel(
-            1280,
-            800,
-            image::Rgb([36, 48, 64]),
-        ));
+        let preview =
+            Preview::from_rgb_native(RgbImage::from_pixel(1280, 800, image::Rgb([36, 48, 64])));
         let artifact = preview.artifact().unwrap();
 
         assert!(artifact.valid_size());
