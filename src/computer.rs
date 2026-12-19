@@ -2,17 +2,23 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7.
 
 use crate::screenshot::Preview;
+#[path = "window.rs"]
+mod window;
+use self::window::NativeWindow;
 use image::{Rgb, RgbImage};
 use serde_json::Value;
+#[cfg(target_os = "linux")]
+use std::ffi::{c_char, c_ulong, CStr, CString};
 use std::{
     ffi::{c_int, c_void},
     ptr,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use std::ffi::{c_char, c_ulong, CStr, CString};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Monitor {
@@ -52,6 +58,7 @@ struct Shared {
     held: Arc<Mutex<Vec<Held>>>,
     capture_history: Arc<Mutex<CaptureHistory>>,
     viewports: Arc<Mutex<ViewportState>>,
+    selected_window: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -334,6 +341,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         task_cancel, gate: Arc::new(Mutex::new(())), held: Arc::new(Mutex::new(Vec::new())),
         capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
+        selected_window: Arc::new(Mutex::new(None)),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -469,11 +477,6 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
     let monitors = enumerate_monitors()?;
-    shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
-        .retain_monitors(&monitors);
-    shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?
-        .retain_monitors(&monitors);
-    let monitor = select_monitor(&monitors, args, action)?;
     let desktop_origin = {
         #[cfg(target_os = "linux")]
         {
@@ -487,6 +490,87 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             (0, 0)
         }
     };
+
+    let requested_window = args.get("window_id").and_then(Value::as_str);
+    if action == "windows" {
+        if requested_window.is_some() || args.get("monitor").is_some_and(|value| !value.is_null()) {
+            return Err(
+                "Do not pass window_id or monitor when enumerating application windows.".into(),
+            );
+        }
+        let windows = window::enumerate(desktop_origin)?;
+        return Ok((window_report(&windows), None));
+    }
+
+    let window_target = match action {
+        "window" => {
+            let id =
+                requested_window.ok_or("action=window requires window_id from action=windows.")?;
+            if args.get("monitor").is_some_and(|value| !value.is_null()) {
+                return Err("Do not pass monitor when selecting an application window.".into());
+            }
+            let target = window::focus(id, desktop_origin)?;
+            *shared
+                .selected_window
+                .lock()
+                .map_err(|_| "Computer selected window state unavailable.")? = Some(id.to_owned());
+            Some(target)
+        }
+        "monitors" | "overview" => {
+            if requested_window.is_some() {
+                return Err(
+                    "Do not pass window_id for a desktop wide action. Omit it to leave application scoped mode.".into(),
+                );
+            }
+            *shared
+                .selected_window
+                .lock()
+                .map_err(|_| "Computer selected window state unavailable.")? = None;
+            None
+        }
+        _ => {
+            let selected = shared
+                .selected_window
+                .lock()
+                .map_err(|_| "Computer selected window state unavailable.")?
+                .clone();
+            match (selected, requested_window) {
+                (Some(selected), Some(requested)) if selected != requested => {
+                    return Err(format!("A different application window is selected. Call computer(action=\"window\", window_id=\"{requested}\") before switching targets."));
+                }
+                (Some(selected), _) => Some(window::find(&selected, desktop_origin)?),
+                (None, Some(_)) => {
+                    return Err("Select the application first with computer(action=\"window\", window_id=...) before sending app scoped actions.".into());
+                }
+                (None, None) => None,
+            }
+        }
+    };
+    if window_target.is_some() && args.get("monitor").is_some_and(|value| !value.is_null()) {
+        return Err(
+            "Do not pass monitor while an application window is selected. Call action=monitors first to switch to desktop mode.".into(),
+        );
+    }
+    if window_target.is_none() {
+        shared
+            .viewports
+            .lock()
+            .map_err(|_| "Computer viewport state unavailable.")?
+            .retain_monitors(&monitors);
+        shared
+            .capture_history
+            .lock()
+            .map_err(|_| "Computer screenshot history unavailable.")?
+            .retain_monitors(&monitors);
+    }
+    let monitor = match window_target.as_ref() {
+        Some(window) => window_monitor(window),
+        None => select_monitor(&monitors, args, action)?,
+    };
+    let target_label = window_target
+        .as_ref()
+        .map(|window| format!("application window '{}' ({})", window.title, window.id))
+        .unwrap_or_else(|| format!("monitor {}", monitor.index));
     let mut frame = shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
         .current(&monitor)?;
     let settle_ms = settle_delay_ms(action, args)?;
@@ -496,8 +580,8 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         let history = shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?;
         if history.suppresses(&monitor, frame.region, refresh) {
             return Ok((format!(
-                "No new screenshot was captured for monitor {} at viewport ({}, {}) {}x{} because that exact view is already available from the previous Computer Use action. Continue using that image. Set refresh:true only when the display may have changed outside Agenthera or you need a genuinely fresh capture.",
-                monitor.index, frame.region.x, frame.region.y, frame.region.width, frame.region.height
+                "No new screenshot was captured for {target_label} at native viewport ({}, {}) {}x{} because that exact view is already available from the previous Computer Use action. Continue using that image. Set refresh:true only when the target may have changed outside Agenthera or you need a genuinely fresh capture.",
+                frame.region.x, frame.region.y, frame.region.width, frame.region.height
             ), None));
         }
     }
@@ -511,9 +595,15 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             let (width, height) = virtual_desktop_size()?;
             format!("Captured the full virtual desktop overview ({}x{} native pixels; downscaled for orientation only). Use action=screenshot with a monitor index before any coordinate action.", width, height)
         }
+        "window" => format!(
+            "Focused application window '{}' ({}) and captured its client area at desktop bounds ({}, {}) {}x{} pixels; attached screenshot is {}x{} pixels.",
+            window_target.as_ref().map(|window| window.title.as_str()).unwrap_or(""),
+            window_target.as_ref().map(|window| window.id.as_str()).unwrap_or(""),
+            monitor.x, monitor.y, monitor.width, monitor.height, frame.image_size.0, frame.image_size.1
+        ),
         "screenshot" => format!(
-            "Captured monitor {} viewport at native offset ({}, {}) with size {}x{} pixels; attached screenshot is {}x{} pixels.",
-            monitor.index, frame.region.x, frame.region.y, frame.region.width, frame.region.height,
+            "Captured {target_label} viewport at native offset ({}, {}) with size {}x{} pixels; attached screenshot is {}x{} pixels.",
+            frame.region.x, frame.region.y, frame.region.width, frame.region.height,
             frame.image_size.0, frame.image_size.1
         ),
         "view" => {
@@ -542,13 +632,12 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             frame = ViewportFrame::predicted(region);
             if reset {
                 format!(
-                    "Restored monitor {} to its full native viewport {}x{}; attached screenshot is expected to be {}x{} pixels.",
-                    monitor.index, region.width, region.height, frame.image_size.0, frame.image_size.1
+                    "Restored {target_label} to its full native viewport {}x{}; attached screenshot is expected to be {}x{} pixels.",
+                    region.width, region.height, frame.image_size.0, frame.image_size.1
                 )
             } else {
                 format!(
-                    "Changed monitor {} viewport from native ({}, {}) {}x{} to native ({}, {}) {}x{}. The crop rectangle was selected in the immediately preceding screenshot with exact dimensions {}x{}. The new screenshot coordinate frame will be {}x{} pixels; all coordinates for the next action must be measured from that new image only.",
-                    monitor.index,
+                    "Changed {target_label} viewport from native ({}, {}) {}x{} to native ({}, {}) {}x{}. The crop rectangle was selected in the immediately preceding screenshot with exact dimensions {}x{}. The new screenshot coordinate frame will be {}x{} pixels; all coordinates for the next action must be measured from that new image only.",
                     previous.region.x, previous.region.y, previous.region.width, previous.region.height,
                     region.x, region.y, region.width, region.height,
                     previous.image_size.0, previous.image_size.1,
@@ -560,8 +649,8 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             format!(
-                "Moved pointer to screenshot coordinate ({}, {}) on monitor {}.\n{}",
-                mapped.screenshot.0, mapped.screenshot.1, monitor.index,
+                "Moved pointer to screenshot coordinate ({}, {}) in {target_label}.\n{}",
+                mapped.screenshot.0, mapped.screenshot.1,
                 coordinate_diagnostic(&monitor, mapped)?
             )
         }
@@ -587,9 +676,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                 release(&shared, input);
             }
             format!(
-                "Clicked {} at screenshot coordinate ({}, {}) on monitor {}{}.\n{}",
+                "Clicked {} at screenshot coordinate ({}, {}) in {target_label}{}.\n{}",
                 if button == 1 { "left" } else if button == 2 { "middle" } else { "right" },
-                mapped.screenshot.0, mapped.screenshot.1, monitor.index,
+                mapped.screenshot.0, mapped.screenshot.1,
                 if count == 2 { " twice" } else { "" },
                 coordinate_diagnostic(&monitor, mapped)?
             )
@@ -619,8 +708,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             release(&shared, input);
             result?;
             format!(
-                "Dragged on monitor {} from screenshot coordinate ({}, {}) to ({}, {}).\nStart: {}\nEnd: {}",
-                monitor.index,
+                "Dragged in {target_label} from screenshot coordinate ({}, {}) to ({}, {}).\nStart: {}\nEnd: {}",
                 start.screenshot.0, start.screenshot.1, end.screenshot.0, end.screenshot.1,
                 coordinate_diagnostic(&monitor, start)?, coordinate_diagnostic(&monitor, end)?
             )
@@ -632,8 +720,8 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1, 20) as u32;
             scroll(direction, amount)?;
             format!(
-                "Scrolled {direction} by {amount} step(s) at screenshot coordinate ({}, {}) on monitor {}.\n{}",
-                mapped.screenshot.0, mapped.screenshot.1, monitor.index,
+                "Scrolled {direction} by {amount} step(s) at screenshot coordinate ({}, {}) in {target_label}.\n{}",
+                mapped.screenshot.0, mapped.screenshot.1,
                 coordinate_diagnostic(&monitor, mapped)?
             )
         }
@@ -687,10 +775,10 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         )
     } else {
         format!(
-            "\nCoordinate frame for the attached image: exact dimensions {}x{} pixels; origin (0,0) is the upper-left pixel; valid x=0..{}, y=0..{}. Monitor {} native viewport origin=({}, {}) and size={}x{}; map all future crop and pointer coordinates from this image only. Discard coordinates from every earlier screenshot.",
+            "\nCoordinate frame for the attached image: exact dimensions {}x{} pixels; origin (0,0) is the upper-left pixel; valid x=0..{}, y=0..{}. Target is {target_label}; native viewport origin=({}, {}) and size={}x{}; map all future crop and pointer coordinates from this image only. Discard coordinates from every earlier screenshot.",
             frame.image_size.0, frame.image_size.1,
             frame.image_size.0.saturating_sub(1), frame.image_size.1.saturating_sub(1),
-            monitor.index, frame.region.x, frame.region.y, frame.region.width, frame.region.height
+            frame.region.x, frame.region.y, frame.region.width, frame.region.height
         )
     };
     let report = format!("{report}{coordinate_frame}");
@@ -769,6 +857,61 @@ fn monitor_report(monitors: &[Monitor]) -> String {
     monitors.iter().map(Monitor::description).collect::<Vec<_>>().join("\n")
 }
 
+fn window_monitor(window: &NativeWindow) -> Monitor {
+    Monitor {
+        index: 0,
+        name: format!("window:{}", window.id),
+        x: window.x,
+        y: window.y,
+        width: window.width,
+        height: window.height,
+        primary: false,
+    }
+}
+
+fn window_report(windows: &[NativeWindow]) -> String {
+    if windows.is_empty() {
+        return "No application windows with usable bounds were detected. Use action=monitors for desktop wide inspection or refresh the window list after opening the target app.".into();
+    }
+    let entries = windows
+        .iter()
+        .take(80)
+        .enumerate()
+        .map(|(index, window)| {
+            let title: String = window
+                .title
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(120)
+                .collect();
+            let process: String = window
+                .process
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(80)
+                .collect();
+            format!(
+                "{}. window_id={} | {} | {} | PID {} | bounds ({}, {}) {}x{}{}",
+                index + 1,
+                window.id,
+                title,
+                process,
+                window.pid,
+                window.x,
+                window.y,
+                window.width,
+                window.height,
+                if window.minimized { " | minimized" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Detected {} top level application window(s), ordered approximately from front to back. Each window_id is session scoped. Select the exact target with computer(action=\"window\", window_id=...). This foregrounds it and attaches a screenshot of its own client area; include that same window_id on subsequent screenshot, view and input actions. Only the first 80 windows are listed.\n{}",
+        windows.len(), entries
+    )
+}
+
 #[cfg(test)]
 fn map_image_point(
     monitor: &Monitor,
@@ -799,7 +942,7 @@ fn map_view_image_point(
         return Err("Monitor or screenshot dimensions are invalid.".into());
     }
     if x < 0 || y < 0 || x as u32 >= image_size.0 || y as u32 >= image_size.1 {
-        return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} viewport screenshot bounds {}x{} (valid x=0..{}, y=0..{}). Native resolution is {}x{}; viewport native offset is ({}, {}) with size {}x{}. No desktop input was sent. Reinspect the latest screenshot and use its pixel coordinates.",monitor.index,image_size.0,image_size.1,image_size.0-1,image_size.1-1,monitor.width,monitor.height,region.x,region.y,region.width,region.height));
+        return Err(format!("Screenshot coordinates ({x}, {y}) are outside target {} viewport screenshot bounds {}x{} (valid x=0..{}, y=0..{}). Native target size is {}x{}; viewport native offset is ({}, {}) with size {}x{}. No desktop input was sent. Reinspect the latest screenshot and use its pixel coordinates.",monitor.name,image_size.0,image_size.1,image_size.0-1,image_size.1-1,monitor.width,monitor.height,region.x,region.y,region.width,region.height));
     }
     let native_x =
         ((i64::from(x) * 2 + 1) * i64::from(region.width) / (2 * i64::from(image_size.0))) as i32;
@@ -850,8 +993,8 @@ fn coordinate_diagnostic(monitor: &Monitor, point: MappedPoint) -> Result<String
         let origin_y = unsafe { GetSystemMetrics(77) };
         let absolute = absolute_mouse_coordinates(point.desktop.0, point.desktop.1)?;
         Ok(format!(
-            "Coordinates: screenshot pixel ({}, {}) on monitor {} -> desktop pixel ({}, {}) -> SendInput absolute ({}, {}) within virtual desktop origin ({}, {}), size {}x{}.",
-            point.screenshot.0, point.screenshot.1, monitor.index,
+            "Coordinates: screenshot pixel ({}, {}) in target {} -> desktop pixel ({}, {}) -> SendInput absolute ({}, {}) within virtual desktop origin ({}, {}), size {}x{}.",
+            point.screenshot.0, point.screenshot.1, monitor.name,
             point.desktop.0, point.desktop.1, absolute.0, absolute.1,
             origin_x, origin_y, width, height
         ))
@@ -859,8 +1002,8 @@ fn coordinate_diagnostic(monitor: &Monitor, point: MappedPoint) -> Result<String
     #[cfg(target_os = "linux")]
     {
         Ok(format!(
-            "Coordinates: screenshot pixel ({}, {}) on monitor {} -> X11 desktop pixel ({}, {}).",
-            point.screenshot.0, point.screenshot.1, monitor.index,
+            "Coordinates: screenshot pixel ({}, {}) in target {} -> X11 desktop pixel ({}, {}).",
+            point.screenshot.0, point.screenshot.1, monitor.name,
             point.desktop.0, point.desktop.1
         ))
     }
@@ -1437,6 +1580,39 @@ mod tests {
         assert_eq!(second.image_size(), (480, 270));
     }
     #[test]
+    fn application_window_bounds_define_an_independent_pointer_coordinate_frame() {
+        let window = NativeWindow {
+            id: "0xabc/42".into(),
+            title: "Editor".into(),
+            process: "editor".into(),
+            pid: 42,
+            x: -1280,
+            y: -100,
+            width: 1280,
+            height: 800,
+            minimized: false,
+        };
+        let target = window_monitor(&window);
+        let frame = ViewportFrame {
+            region: CaptureRegion::full(&target).unwrap(),
+            image_size: (1024, 640),
+        };
+        assert_eq!(
+            map_view_image_point(
+                &target,
+                frame.region,
+                frame.image_size,
+                512,
+                320,
+                (-1280, -100)
+            )
+            .unwrap(),
+            (640, 400)
+        );
+        assert_eq!(target.name, "window:0xabc/42");
+    }
+
+    #[test]
     fn actual_attached_image_dimensions_are_used_for_pointer_mapping() {
         let monitor = Monitor {
             index: 0,
@@ -1690,7 +1866,7 @@ mod tests {
         let error = map_image_point(&monitor, (1024, 576), 25, 970).unwrap_err();
         assert!(error.contains("screenshot bounds 1024x576"));
         assert!(error.contains("valid x=0..1023, y=0..575"));
-        assert!(error.contains("Native resolution is 1920x1080"));
+        assert!(error.contains("Native target size is 1920x1080"));
         assert!(error.contains("No desktop input was sent"));
     }
 
@@ -1765,6 +1941,7 @@ mod tests {
             held: Arc::new(Mutex::new(Vec::new())),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
+        selected_window: Arc::new(Mutex::new(None)),
         };
         emergency(&shared);
         assert!(!shared.active.load(Ordering::Acquire));
@@ -1782,6 +1959,7 @@ mod tests {
             held: Arc::new(Mutex::new(vec![Held::Key(42), Held::Button(1)])),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
+        selected_window: Arc::new(Mutex::new(None)),
         };
         let held = drain_held(&shared);
         assert_eq!(held.len(), 2);
@@ -1896,6 +2074,7 @@ mod tests {
             held: Arc::new(Mutex::new(Vec::new())),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         viewports: Arc::new(Mutex::new(ViewportState::default())),
+        selected_window: Arc::new(Mutex::new(None)),
         };
         let cancel_thread = {
             let task_cancel = task_cancel.clone();
