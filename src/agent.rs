@@ -73,6 +73,7 @@ pub struct Config {
     #[serde(skip)]
     pub(crate) token_probabilities: bool,
     pub workspace_memory: bool,
+    pub context_embedding_endpoint: String,
     pub context_embedding_model: String,
     pub context_capacity: u32,
     pub instructions: String,
@@ -94,7 +95,7 @@ impl Default for Config {
             team_prompts: Default::default(),
             team_settings: Default::default(),
             vision: false, computer_use_enabled: false, reasoning: true, computer_cancel: None,
-            token_probabilities: false, team_mode: false, instructions: String::new(), context_embedding_model: String::new(), review: review::Settings::default(), semantic: None,
+            token_probabilities: false, team_mode: false, instructions: String::new(), context_embedding_endpoint: String::new(), context_embedding_model: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
 }
