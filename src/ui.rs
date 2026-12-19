@@ -188,6 +188,8 @@ pub(crate) struct Session {
     created: u64, updated: u64, draft: String, run: RunHistory,
     #[serde(default)]
     pub(crate) archived: bool,
+    #[serde(default)]
+    archived_through: usize,
 }
 impl Session {
     pub(crate) fn history_summary(&self) -> serde_json::Value {
@@ -210,7 +212,7 @@ impl Session {
     }
     fn model_history(&self) -> Vec<Value> {
         let mut history = Vec::new();
-        for message in &self.messages {
+        for message in self.messages.iter().skip(self.archived_through.min(self.messages.len())) {
             match message.role.as_str() {
                 "user" | "assistant" => {
                     history.push(json!({"role":message.role,"content":message.text}));
@@ -1223,6 +1225,11 @@ impl Agenthera {
                     self.context_used = used; self.context_capacity = capacity;
                     self.context_estimated = estimated; self.compactions = compactions;
                 },
+                Event::ContextArchived { archive: _ } => {
+                    let session = &mut self.sessions[self.selected];
+                    session.archived_through = session.messages.len();
+                    self.mark_history(self.selected, true);
+                }
                 Event::RoundStarted => {
                     self.live_answer = None;
                     self.live_reasoning = None;
@@ -1384,6 +1391,7 @@ impl Agenthera {
                 self.history_dirty.insert(self.sessions[self.selected].id.clone());
                 let mut copy = self.sessions[i].clone();
                 copy.id = history::new_id();
+                copy.archived_through = 0;
                 copy.created = history::timestamp();
                 copy.updated = copy.created;
                 copy.title = format!("{} (copy)", copy.title);
