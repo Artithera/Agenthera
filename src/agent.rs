@@ -123,34 +123,119 @@ impl Config {
 pub enum Event {
     Activity(String),
     RoundStarted,
-    Delta { reasoning: bool, text: String, at: Instant },
-    TokenProbabilities { tokens: Vec<stream::TokenProbability>, at: Instant },
+    Delta {
+        reasoning: bool,
+        text: String,
+        at: Instant,
+    },
+    TokenProbabilities {
+        tokens: Vec<stream::TokenProbability>,
+        at: Instant,
+    },
     RoundTools,
-    ToolDraft { id: u64, name: String, arguments: String, at: Instant },
-    ToolStarted { id: u64, title: String, detail: String },
-    AdvisorToolLinked { advisor_id: u64, id: u64, name: String },
-    ToolOutput { id: u64, text: String, at: Instant },
-    ToolFinished { id: u64, detail: String, success: bool },
+    ToolDraft {
+        id: u64,
+        name: String,
+        arguments: String,
+        at: Instant,
+    },
+    ToolStarted {
+        id: u64,
+        title: String,
+        detail: String,
+    },
+    AdvisorToolLinked {
+        advisor_id: u64,
+        id: u64,
+        name: String,
+    },
+    ToolOutput {
+        id: u64,
+        text: String,
+        at: Instant,
+    },
+    ToolFinished {
+        id: u64,
+        detail: String,
+        success: bool,
+    },
     LiveBegin(live_edit::Begin),
-    LiveDraftClosed { id: u64 },
-    LiveProgress { id: u64, progress: live_edit::Progress },
-    LiveChange { id: u64, change: live_edit::Change },
-    LiveReady { id: u64, diff: Arc<live_edit::Diff> },
-    LiveEnded { id: u64, status: live_edit::Status, detail: String },
-    Screenshot { id: u64, artifact: screenshot::ScreenshotArtifact },
-    ComputerScreenshot { id: u64, images: Vec<(String, egui::ColorImage)> },
-    ScreenshotVision { id: u64, detail: String },
-    ToolReview { id: u64, detail: String },
-    SubagentStarted { id: u64, title: String, detail: String, advisor: bool, parent_tool: Option<u64> },
-    SubagentDelta { id: u64, reasoning: bool, text: String, at: Instant },
-    SubagentFinished { id: u64, detail: String, success: bool, elapsed: Duration, tokens: Option<u64>, completion_tokens: Option<u64> },
+    LiveDraftClosed {
+        id: u64,
+    },
+    LiveProgress {
+        id: u64,
+        progress: live_edit::Progress,
+    },
+    LiveChange {
+        id: u64,
+        change: live_edit::Change,
+    },
+    LiveReady {
+        id: u64,
+        diff: Arc<live_edit::Diff>,
+    },
+    LiveEnded {
+        id: u64,
+        status: live_edit::Status,
+        detail: String,
+    },
+    Screenshot {
+        id: u64,
+        artifact: screenshot::ScreenshotArtifact,
+    },
+    ComputerScreenshot {
+        id: u64,
+        images: Vec<(String, egui::ColorImage)>,
+    },
+    ScreenshotVision {
+        id: u64,
+        detail: String,
+    },
+    ToolReview {
+        id: u64,
+        detail: String,
+    },
+    SubagentStarted {
+        id: u64,
+        title: String,
+        detail: String,
+        advisor: bool,
+        parent_tool: Option<u64>,
+    },
+    SubagentDelta {
+        id: u64,
+        reasoning: bool,
+        text: String,
+        at: Instant,
+    },
+    SubagentFinished {
+        id: u64,
+        detail: String,
+        success: bool,
+        elapsed: Duration,
+        tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+    },
     Tokens(u64),
     CompletionTokens(u64),
     GenerationStats(crate::stream::GenerationStats),
     InferenceMetrics(crate::stream::InferenceMetrics),
-    Context { used: u64, capacity: u64, estimated: bool, compactions: u32 },
+    Context {
+        used: u64,
+        capacity: u64,
+        estimated: bool,
+        compactions: u32,
+    },
     WorkspaceChanged(Option<PathBuf>),
-    Approval { title: String, detail: String, screenshot_root: Option<PathBuf>, command: Option<Box<CommandApproval>>, live_edit: Option<u64>, reply: mpsc::Sender<bool> },
+    Approval {
+        title: String,
+        detail: String,
+        screenshot_root: Option<PathBuf>,
+        command: Option<Box<CommandApproval>>,
+        live_edit: Option<u64>,
+        reply: mpsc::Sender<bool>,
+    },
     Done(Result<String, String>),
 }
 
@@ -5575,14 +5660,14 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(description.contains("action=monitors"));
-        assert!(description.contains("separate native-resolution screenshot for every active display"));
+        assert!(
+            description.contains("separate native-resolution screenshot for every active display")
+        );
         assert!(description.contains("without a monitor argument"));
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
         assert!(description.contains("app-scoped client area"));
-        assert!(
-            description.contains("monitor: N on subsequent screenshot, view and input actions")
-        );
+        assert!(description.contains("monitor: N on subsequent screenshot, view and input actions"));
         assert!(description.contains("latest full target screenshot for the selected monitor"));
         assert!(description.contains("Zoom is visual-only"));
         assert!(description.contains("post-action screenshot"));

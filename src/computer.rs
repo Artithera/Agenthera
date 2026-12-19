@@ -914,7 +914,10 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
 
     let cursor = (action != "overview").then(cursor_position).transpose().ok().flatten();
     let cursor_desktop_position = cursor.map(|(x, y)| {
-        (x.saturating_add(desktop_origin.0), y.saturating_add(desktop_origin.1))
+        (
+            x.saturating_add(desktop_origin.0),
+            y.saturating_add(desktop_origin.1),
+        )
     });
     let pointer_pixel = cursor.and_then(|position| {
         map_input_point_to_image(
@@ -1017,7 +1020,9 @@ fn capture_all_monitors(
         let pixels = u64::from(monitor.width as u32)
             .checked_mul(u64::from(monitor.height as u32))
             .ok_or("Monitor dimensions overflow the screenshot budget.")?;
-        total.checked_add(pixels).ok_or("Combined monitor dimensions overflow the screenshot budget.")
+        total
+            .checked_add(pixels)
+            .ok_or("Combined monitor dimensions overflow the screenshot budget.")
     })?;
     if total_pixels > MAX_TOTAL_MONITOR_PIXELS {
         return Err(format!(
@@ -1045,7 +1050,10 @@ fn capture_all_monitors(
         .retain_monitors(monitors);
 
     let cursor = cursor_position().ok().map(|(x, y)| {
-        (x.saturating_add(desktop_origin.0), y.saturating_add(desktop_origin.1))
+        (
+            x.saturating_add(desktop_origin.0),
+            y.saturating_add(desktop_origin.1),
+        )
     });
     let mut images = Vec::with_capacity(monitors.len());
     let mut details = Vec::with_capacity(monitors.len());
@@ -1072,10 +1080,7 @@ fn capture_all_monitors(
         if let Some((cursor_x, cursor_y)) = cursor {
             let local_x = cursor_x.saturating_sub(monitor.x);
             let local_y = cursor_y.saturating_sub(monitor.y);
-            if local_x >= 0
-                && local_y >= 0
-                && local_x < monitor.width
-                && local_y < monitor.height
+            if local_x >= 0 && local_y >= 0 && local_x < monitor.width && local_y < monitor.height
             {
                 preview.mark_pointer(local_x as u32, local_y as u32);
             }
@@ -1091,7 +1096,10 @@ fn capture_all_monitors(
             monitor.width,
             monitor.height
         ));
-        images.push((format!("Monitor {} · {}", monitor.index, monitor.name), preview));
+        images.push((
+            format!("Monitor {} · {}", monitor.index, monitor.name),
+            preview,
+        ));
     }
 
     *shared
@@ -2546,10 +2554,18 @@ mod tests {
 
     #[test]
     fn monitors_capture_all_by_default_and_allow_explicit_single_monitor() {
-        assert!(capture_all_monitors_by_default(&serde_json::json!({"action":"monitors"})));
-        assert!(capture_all_monitors_by_default(&serde_json::json!({"action":"monitors","monitor":null})));
-        assert!(!capture_all_monitors_by_default(&serde_json::json!({"action":"monitors","monitor":0})));
-        assert!(!capture_all_monitors_by_default(&serde_json::json!({"action":"monitors","monitor":1})));
+        assert!(capture_all_monitors_by_default(
+            &serde_json::json!({"action":"monitors"})
+        ));
+        assert!(capture_all_monitors_by_default(
+            &serde_json::json!({"action":"monitors","monitor":null})
+        ));
+        assert!(!capture_all_monitors_by_default(
+            &serde_json::json!({"action":"monitors","monitor":0})
+        ));
+        assert!(!capture_all_monitors_by_default(
+            &serde_json::json!({"action":"monitors","monitor":1})
+        ));
     }
 
     #[test]

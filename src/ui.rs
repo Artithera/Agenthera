@@ -82,8 +82,15 @@ struct Message {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct ToolCard {
-    id: u64, title: String, name: String, draft: bool, live_output: String,
-    output: Option<String>, success: bool, review: Option<String>, output_meter: StreamMeter,
+    id: u64,
+    title: String,
+    name: String,
+    draft: bool,
+    live_output: String,
+    output: Option<String>,
+    success: bool,
+    review: Option<String>,
+    output_meter: StreamMeter,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reviewers: Vec<Message>,
     // Preserve structured streamed arguments when the card replaces them with
@@ -345,7 +352,11 @@ impl Session {
         None
     }
 
-    fn attach_screenshot(&mut self, id: u64, artifact: crate::screenshot::ScreenshotArtifact) -> bool {
+    fn attach_screenshot(
+        &mut self,
+        id: u64,
+        artifact: crate::screenshot::ScreenshotArtifact,
+    ) -> bool {
         if let Some(message) = self.messages.iter_mut().rev().find(|m| m.tool.as_ref().is_some_and(|t| t.id == id && t.output.is_none())) {
             message.expanded = true;
             let card = message.tool.as_mut().unwrap();
@@ -1990,9 +2001,13 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) -> Option<egui:
         return None;
     };
     let first_dimensions = if computer {
-        tool.computer_images.first().map(|(_, image)| image.resolution())
+        tool.computer_images
+            .first()
+            .map(|(_, image)| image.resolution())
     } else {
-        tool.screenshot_artifact.as_ref().map(|artifact| [artifact.width as usize, artifact.height as usize])
+        tool.screenshot_artifact
+            .as_ref()
+            .map(|artifact| [artifact.width as usize, artifact.height as usize])
     };
     if image_count == 0 || first_dimensions.is_none() {
         if tool.output.is_some() { muted(ui, "Screenshot pixels are unavailable."); }
@@ -2043,26 +2058,30 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) -> Option<egui:
         }
     }
 
-    let render = |ui: &mut egui::Ui, label: &str, dimensions: [usize; 2], texture: &egui::TextureHandle| {
-        if dimensions[0] == 0 || dimensions[1] == 0 {
-            muted(ui, "Screenshot pixels are unavailable.");
-            return;
-        }
-        muted(ui, format!("{label} · {} × {}", dimensions[0], dimensions[1]));
-        let original = Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
-        let scale = (ui.available_width().max(1.0) / original.x)
-            .min(720.0 / original.y)
-            .min(1.0);
-        let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
-        if ui.is_rect_visible(rect) {
-            ui.painter().image(
-                texture.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
+    let render =
+        |ui: &mut egui::Ui, label: &str, dimensions: [usize; 2], texture: &egui::TextureHandle| {
+            if dimensions[0] == 0 || dimensions[1] == 0 {
+                muted(ui, "Screenshot pixels are unavailable.");
+                return;
+            }
+            muted(
+                ui,
+                format!("{label} · {} × {}", dimensions[0], dimensions[1]),
             );
-        }
-    };
+            let original = Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
+            let scale = (ui.available_width().max(1.0) / original.x)
+                .min(720.0 / original.y)
+                .min(1.0);
+            let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
+            if ui.is_rect_visible(rect) {
+                ui.painter().image(
+                    texture.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        };
     if computer {
         for ((label, image), texture) in tool.computer_images.iter().zip(&tool.screenshots) {
             render(ui, label, image.resolution(), texture);
