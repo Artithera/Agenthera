@@ -5476,7 +5476,7 @@ mod tests {
             "every action except monitors and overview must include the selected monitor index"
         ));
         assert!(description.contains("Alt+Tab"));
-        assert!(description.contains("do not call action=screenshot before each input"));
+        assert!(description.contains("Do not call action=screenshot before each input."));
         assert!(description.contains("fresh screenshot returned by that same action"));
         assert!(description.contains("settle_ms"));
         assert!(description.contains("800 ms"));
