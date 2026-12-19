@@ -185,7 +185,6 @@ pub enum Event {
         artifact: screenshot::ScreenshotArtifact,
     },
     ComputerScreenshot {
-        id: u64,
         image: egui::ColorImage,
     },
     ScreenshotVision {
@@ -2400,7 +2399,6 @@ fn execute_computer(
             if let Some((label, preview)) = previews.into_iter().next() {
                 let image_for_editor = preview.color_image();
                 tx.send(Event::ComputerScreenshot {
-                    id: activity_id,
                     image: image_for_editor,
                 })
                 .map_err(|_| "UI closed before receiving the desktop screenshot.")?;
