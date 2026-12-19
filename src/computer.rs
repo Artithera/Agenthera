@@ -656,6 +656,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     }
 
     let mut expected_pointer_pixel = None;
+    let mut view_capture_region = None;
     let report = match action {
         "monitors" => format!(
             "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
@@ -681,37 +682,40 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                 return Err("reset must be a boolean.".into());
             }
             let reset = args["reset"].as_bool().unwrap_or(false);
-            let previous = frame;
+            let base = frame;
             let region = if reset {
                 CaptureRegion::full(&monitor)?
             } else {
                 let parse = |key: &str| -> Result<i64, String> {
                     args.get(key).and_then(Value::as_i64)
-                        .ok_or_else(|| format!("action=view requires integer {key} in the current screenshot."))
+                        .ok_or_else(|| format!("action=view requires integer {key} in the stable full viewport screenshot frame."))
                 };
                 image_rect_to_region(
                     &monitor,
-                    frame.region,
-                    frame.image_size,
+                    base.region,
+                    base.image_size,
                     parse("x")?,
                     parse("y")?,
                     parse("width")?,
                     parse("height")?,
                 )?
             };
-            frame = ViewportFrame::predicted(region, &monitor);
+            view_capture_region = Some(region);
             if reset {
+                frame = ViewportFrame::predicted(region, &monitor);
                 format!(
-                    "Restored {target_label} to its full native viewport {}x{}; attached screenshot is expected to be {}x{} pixels.",
-                    region.width, region.height, frame.image_size.0, frame.image_size.1
+                    "Captured the full {target_label} viewport again. The stable pointer coordinate frame is now the full {}x{} screenshot.",
+                    frame.image_size.0, frame.image_size.1
                 )
             } else {
+                let crop_x = region.x.saturating_sub(base.region.x);
+                let crop_y = region.y.saturating_sub(base.region.y);
+                let crop_frame = ViewportFrame::predicted(region, &monitor);
                 format!(
-                    "Changed {target_label} viewport from native ({}, {}) {}x{} to native ({}, {}) {}x{}. The crop rectangle was selected in the immediately preceding screenshot with exact dimensions {}x{}. The new screenshot coordinate frame will be {}x{} pixels; all coordinates for the next action must be measured from that new image only.",
-                    previous.region.x, previous.region.y, previous.region.width, previous.region.height,
-                    region.x, region.y, region.width, region.height,
-                    previous.image_size.0, previous.image_size.1,
-                    frame.image_size.0, frame.image_size.1
+                    "Zoomed into {target_label} for visual inspection. This image is a crop at screenshot offset ({crop_x}, {crop_y}) within the stable full viewport frame {}x{}; its own image dimensions will be {}x{}. IMPORTANT: zoom does not change the pointer coordinate frame. All click, move, drag, scroll and future view x/y coordinates remain relative to the same stable full viewport screenshot, not this crop. To convert a point measured in this zoom image to tool coordinates, add ({crop_x}, {crop_y}). Every subsequent zoom rectangle is also selected in the stable full viewport frame. The base viewport remains native offset ({}, {}) size {}x{}.",
+                    base.image_size.0, base.image_size.1,
+                    crop_frame.image_size.0, crop_frame.image_size.1,
+                    base.region.x, base.region.y, base.region.width, base.region.height
                 )
             }
         }
@@ -829,17 +833,22 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
 
     wait_for_settle(&shared, settle_ms)?;
     check(&shared)?;
+    let capture_frame = view_capture_region
+        .map(|region| ViewportFrame::predicted(region, &monitor))
+        .unwrap_or(frame);
     let mut preview = if action == "overview" {
         capture_overview()?
     } else {
-        capture(&monitor, frame.region, desktop_origin)?
+        capture(&monitor, capture_frame.region, desktop_origin)?
     };
     if action != "overview" {
-        frame.image_size = preview.dimensions();
-        shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
-            .set(monitor.clone(), frame);
+        if action != "view" {
+            frame.image_size = preview.dimensions();
+            shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
+                .set(monitor.clone(), frame);
+        }
         shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?
-            .record(monitor.clone(), frame.region);
+            .record(monitor.clone(), capture_frame.region);
     }
 
     let pointer_pixel = if action == "overview" {
@@ -855,7 +864,20 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             )
         })
     };
-    if let Some((x, y)) = pointer_pixel {
+    let preview_pointer_pixel = if action == "overview" {
+        None
+    } else {
+        cursor_position().ok().and_then(|position| {
+            map_input_point_to_image(
+                &monitor,
+                capture_frame.region,
+                preview.dimensions(),
+                desktop_origin,
+                position,
+            )
+        })
+    };
+    if let Some((x, y)) = preview_pointer_pixel {
         preview.mark_pointer(x, y);
     }
 
@@ -864,9 +886,19 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             "\nAttached image is a read only virtual desktop overview ({}x{} pixels). Do not use overview coordinates for input; capture a specific monitor first.",
             preview.dimensions().0, preview.dimensions().1
         )
+    } else if let Some(region) = view_capture_region {
+        let crop_x = region.x.saturating_sub(frame.region.x);
+        let crop_y = region.y.saturating_sub(frame.region.y);
+        format!(
+            "\nZoom image dimensions {}x{} pixels. It is cropped from the stable full {target_label} screenshot at offset ({crop_x}, {crop_y}); the stable full screenshot is {}x{} pixels with valid x=0..{}, y=0..{}. Tool pointer and crop coordinates remain in that stable full screenshot frame. Convert any point read from this zoom image by adding crop offset ({crop_x}, {crop_y}). This crop does not replace or reset the stable coordinate frame. Base native viewport offset=({}, {}), size={}x{}.",
+            preview.dimensions().0, preview.dimensions().1,
+            frame.image_size.0, frame.image_size.1,
+            frame.image_size.0.saturating_sub(1), frame.image_size.1.saturating_sub(1),
+            frame.region.x, frame.region.y, frame.region.width, frame.region.height
+        )
     } else {
         format!(
-            "\nCoordinate frame for the attached image: exact dimensions {}x{} pixels; origin (0,0) is the upper-left pixel; valid x=0..{}, y=0..{}. Target is {target_label}; native viewport origin=({}, {}) and size={}x{}; map all future crop and pointer coordinates from this image only. Discard coordinates from every earlier screenshot.",
+            "\nStable coordinate frame for {target_label}: exact dimensions {}x{} pixels; origin (0,0) is the upper-left pixel; valid x=0..{}, y=0..{}. All pointer and crop coordinates use this full viewport frame. Native viewport offset=({}, {}) and size={}x{}. Discard coordinates from earlier screenshots; zoom crops never change this frame.",
             frame.image_size.0, frame.image_size.1,
             frame.image_size.0.saturating_sub(1), frame.image_size.1.saturating_sub(1),
             frame.region.x, frame.region.y, frame.region.width, frame.region.height
@@ -877,15 +909,23 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         (false, Some((expected_x, expected_y)), Some((actual_x, actual_y))) => {
             let dx = i64::from(actual_x) - i64::from(expected_x);
             let dy = i64::from(actual_y) - i64::from(expected_y);
+            let marker_note = preview_pointer_pixel.map(|(x, y)| {
+                format!(" The crosshair is visible at zoom-image pixel ({x}, {y}).")
+            }).unwrap_or_default();
             format!(
-                "\nRequested pointer target: screenshot pixel ({expected_x}, {expected_y}). OS-verified cursor: screenshot pixel ({actual_x}, {actual_y}); displacement dx={dx}, dy={dy}. The bright crosshair marks the actual cursor. Use the measured displacement to distinguish visual estimation error from coordinate mapping error."
+                "\nRequested pointer target in stable full screenshot: ({expected_x}, {expected_y}). OS-verified cursor in stable full screenshot: ({actual_x}, {actual_y}); displacement dx={dx}, dy={dy}.{marker_note} Use the measured displacement to distinguish visual estimation error from coordinate mapping error."
             )
         }
-        (false, None, Some((x, y))) => format!(
-            "\nOS-verified pointer position: screenshot pixel ({x}, {y}). A bright crosshair marks the actual pointer location in the attached image; use it as a coordinate anchor for subsequent actions."
-        ),
+        (false, None, Some((x, y))) => {
+            let marker_note = preview_pointer_pixel.map(|(px, py)| {
+                format!(" The crosshair is visible at attached-image pixel ({px}, {py}).")
+            }).unwrap_or_default();
+            format!(
+                "\nOS-verified pointer position in stable full screenshot: ({x}, {y}).{marker_note} Use it as a calibration anchor."
+            )
+        }
         (false, Some((expected_x, expected_y)), None) => format!(
-            "\nRequested pointer target: screenshot pixel ({expected_x}, {expected_y}), but the OS cursor is outside this viewport or unavailable; no cursor marker is shown."
+            "\nRequested pointer target in stable full screenshot: ({expected_x}, {expected_y}), but the OS cursor is outside the target viewport or unavailable; no cursor marker is shown."
         ),
         (false, None, None) => {
             "\nThe OS pointer is outside this target viewport or its position could not be read; no pointer marker is shown.".into()
