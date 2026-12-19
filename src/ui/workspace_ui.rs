@@ -986,8 +986,7 @@ mod interaction_tests {
                     .show(ui, |ui| {
                         ui.allocate_space(Vec2::new(ui.available_width(), height * 2.0));
                     })
-                    .response
-                    .rect,
+                    .inner_rect,
             )
         } else {
             None
