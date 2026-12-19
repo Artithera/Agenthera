@@ -62,9 +62,24 @@ pub fn initialize() -> bool {
     *X11_THREADS_READY.get_or_init(|| unsafe { XInitThreads() != 0 })
 }
 #[cfg(windows)]
+static DPI_AWARENESS: OnceLock<Result<(), String>> = OnceLock::new();
+
+#[cfg(windows)]
+fn ensure_dpi_awareness() -> Result<(), String> {
+    DPI_AWARENESS.get_or_init(|| unsafe {
+        let per_monitor_v2 = (-4isize) as *mut c_void;
+        let _ = SetProcessDpiAwarenessContext(per_monitor_v2);
+        let current = GetThreadDpiAwarenessContext();
+        if current.is_null() || AreDpiAwarenessContextsEqual(current, per_monitor_v2) == 0 {
+            return Err("Windows Per Monitor V2 DPI awareness could not be established. Restart Agenthera without compatibility DPI scaling or conflicting DPI overrides before using Computer Use.".into());
+        }
+        Ok(())
+    }).clone()
+}
+
+#[cfg(windows)]
 pub fn initialize() -> bool {
-    unsafe { let _ = SetProcessDpiAwarenessContext((-4isize) as *mut c_void); }
-    true
+    ensure_dpi_awareness().is_ok()
 }
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn initialize() -> bool { false }
@@ -85,6 +100,8 @@ fn current() -> Result<Shared, String> {
 
 pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
     if task_cancel.load(Ordering::Acquire) { return Err("Agent task is already cancelled.".into()); }
+    #[cfg(windows)]
+    ensure_dpi_awareness()?;
     if active() { return Ok(()); }
     revoke();
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -241,13 +258,15 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
         }
         "screenshot" => format!("Captured monitor {} ({}x{} native pixels; {}x{} screenshot pixels).", monitor.index, monitor.width, monitor.height, image_size.0, image_size.1),
         "move" => {
-            let (x,y) = point(args, "x", "y", &monitor, image_size, &shared)?;
-            move_to(x,y)?;
-            format!("Moved pointer to screenshot coordinate ({}, {}) on monitor {} (desktop coordinate {}, {}).", args["x"], args["y"], monitor.index, x, y)
+            let mapped = point(args, "x", "y", &monitor, image_size, &shared)?;
+            move_to(mapped.desktop.0, mapped.desktop.1)?;
+            format!("Moved pointer to screenshot coordinate ({}, {}) on monitor {}.\n{}",
+                mapped.screenshot.0, mapped.screenshot.1, monitor.index,
+                coordinate_diagnostic(&monitor, mapped)?)
         }
         "click" | "double_click" | "right_click" => {
-            let (x,y) = point(args, "x", "y", &monitor, image_size, &shared)?;
-            move_to(x,y)?;
+            let mapped = point(args, "x", "y", &monitor, image_size, &shared)?;
+            move_to(mapped.desktop.0, mapped.desktop.1)?;
             let b = if action == "right_click" { 3 } else {
                 match args["button"].as_str().unwrap_or("left") {
                     "left" => 1, "middle" => 2, "right" => 3, _ => return Err("button must be left, middle or right.".into()),
@@ -261,33 +280,40 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
                 thread::sleep(Duration::from_millis(35));
                 release(&shared, input);
             }
-            format!("Clicked {} at screenshot coordinate ({}, {}) on monitor {}{}.", if b == 1 {"left"} else if b == 2 {"middle"} else {"right"}, args["x"], args["y"], monitor.index, if count == 2 {" twice"} else {""})
+            format!("Clicked {} at screenshot coordinate ({}, {}) on monitor {}{}.\n{}",
+                if b == 1 {"left"} else if b == 2 {"middle"} else {"right"},
+                mapped.screenshot.0, mapped.screenshot.1, monitor.index,
+                if count == 2 {" twice"} else {""}, coordinate_diagnostic(&monitor, mapped)?)
         }
         "drag" => {
-            let (sx,sy) = point(args, "from_x", "from_y", &monitor, image_size, &shared)?;
-            let (ex,ey) = point(args, "x", "y", &monitor, image_size, &shared)?;
+            let start = point(args, "from_x", "from_y", &monitor, image_size, &shared)?;
+            let end = point(args, "x", "y", &monitor, image_size, &shared)?;
             let input = Held::Button(1);
-            move_to(sx,sy)?;
+            move_to(start.desktop.0, start.desktop.1)?;
             hold(&shared, input)?;
             let mut result = Ok(());
             for step in 1..=12 {
                 if let Err(e) = check(&shared) { result = Err(e); break; }
-                let x = sx + ((ex - sx) as f64 * step as f64 / 12.0).round() as i32;
-                let y = sy + ((ey - sy) as f64 * step as f64 / 12.0).round() as i32;
+                let x = start.desktop.0 + ((end.desktop.0 - start.desktop.0) as f64 * step as f64 / 12.0).round() as i32;
+                let y = start.desktop.1 + ((end.desktop.1 - start.desktop.1) as f64 * step as f64 / 12.0).round() as i32;
                 if let Err(e) = move_to(x,y) { result = Err(e); break; }
                 thread::sleep(Duration::from_millis(12));
             }
             release(&shared, input);
             result?;
-            format!("Dragged on monitor {} from screenshot coordinate ({}, {}) to ({}, {}).", monitor.index, args["from_x"], args["from_y"], args["x"], args["y"])
+            format!("Dragged on monitor {} from screenshot coordinate ({}, {}) to ({}, {}).\nStart: {}\nEnd: {}",
+                monitor.index, start.screenshot.0, start.screenshot.1, end.screenshot.0, end.screenshot.1,
+                coordinate_diagnostic(&monitor, start)?, coordinate_diagnostic(&monitor, end)?)
         }
         "scroll" => {
-            let (x,y) = point(args, "x", "y", &monitor, image_size, &shared)?;
-            move_to(x,y)?;
+            let mapped = point(args, "x", "y", &monitor, image_size, &shared)?;
+            move_to(mapped.desktop.0, mapped.desktop.1)?;
             let direction = args["direction"].as_str().unwrap_or("down");
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1,20) as u32;
             scroll(direction, amount)?;
-            format!("Scrolled {direction} by {amount} step(s) at screenshot coordinate ({}, {}) on monitor {}.", args["x"], args["y"], monitor.index)
+            format!("Scrolled {direction} by {amount} step(s) at screenshot coordinate ({}, {}) on monitor {}.\n{}",
+                mapped.screenshot.0, mapped.screenshot.1, monitor.index,
+                coordinate_diagnostic(&monitor, mapped)?)
         }
         "type" => {
             let text = args["text"].as_str().ok_or("computer.text is required.")?;
@@ -349,21 +375,84 @@ fn map_image_point(monitor: &Monitor, image_size: (u32, u32), x: i32, y: i32) ->
     if x < 0 || y < 0 || x as u32 >= image_size.0 || y as u32 >= image_size.1 {
         return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} image bounds {}x{}.", monitor.index, image_size.0, image_size.1));
     }
-    let native_x = (i64::from(x) * i64::from(monitor.width) / i64::from(image_size.0)) as i32;
-    let native_y = (i64::from(y) * i64::from(monitor.height) / i64::from(image_size.1)) as i32;
+    // Model coordinates identify a screenshot pixel. Map its center rather
+    // than its upper-left edge so fractional downscaling does not bias clicks.
+    let native_x = ((i64::from(x) * 2 + 1) * i64::from(monitor.width)
+        / (2 * i64::from(image_size.0))) as i32;
+    let native_y = ((i64::from(y) * 2 + 1) * i64::from(monitor.height)
+        / (2 * i64::from(image_size.1))) as i32;
     Ok((monitor.x + native_x.min(monitor.width - 1), monitor.y + native_y.min(monitor.height - 1)))
+}
+
+fn normalize_absolute_coordinate(position: i32, origin: i32, extent: i32) -> Result<i32, String> {
+    if extent <= 0 { return Err("Virtual desktop dimensions are invalid.".into()); }
+    let offset = i64::from(position) - i64::from(origin);
+    if offset < 0 || offset >= i64::from(extent) {
+        return Err("Desktop coordinate is outside the virtual desktop bounds.".into());
+    }
+    if extent == 1 { return Ok(0); }
+    let span = i64::from(extent - 1);
+    Ok(((offset * 65_535 + span / 2) / span) as i32)
+}
+
+#[cfg(windows)]
+fn absolute_mouse_coordinates(x: i32, y: i32) -> Result<(i32, i32), String> {
+    let (width, height) = dimensions()?;
+    let origin_x = unsafe { GetSystemMetrics(76) };
+    let origin_y = unsafe { GetSystemMetrics(77) };
+    Ok((
+        normalize_absolute_coordinate(x, origin_x, width)?,
+        normalize_absolute_coordinate(y, origin_y, height)?,
+    ))
+}
+
+fn coordinate_diagnostic(monitor: &Monitor, point: MappedPoint) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let (width, height) = dimensions()?;
+        let origin_x = unsafe { GetSystemMetrics(76) };
+        let origin_y = unsafe { GetSystemMetrics(77) };
+        let absolute = absolute_mouse_coordinates(point.desktop.0, point.desktop.1)?;
+        Ok(format!(
+            "Coordinates: screenshot pixel ({}, {}) on monitor {} -> desktop pixel ({}, {}) -> SendInput absolute ({}, {}) within virtual desktop origin ({}, {}), size {}x{}.",
+            point.screenshot.0, point.screenshot.1, monitor.index,
+            point.desktop.0, point.desktop.1, absolute.0, absolute.1,
+            origin_x, origin_y, width, height
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(format!(
+            "Coordinates: screenshot pixel ({}, {}) on monitor {} -> X11 desktop pixel ({}, {}).",
+            point.screenshot.0, point.screenshot.1, monitor.index,
+            point.desktop.0, point.desktop.1
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (monitor, point);
+        Err("Desktop pointer coordinates are unavailable on this platform.".into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MappedPoint {
+    screenshot: (i32, i32),
+    desktop: (i32, i32),
 }
 
 fn point(
     args: &Value, x: &str, y: &str, monitor: &Monitor,
     image_size: (u32, u32), shared: &Shared,
-) -> Result<(i32,i32), String> {
+) -> Result<MappedPoint, String> {
     let parse = |key: &str| -> Result<i32,String> {
         let n = args[key].as_i64().ok_or_else(|| format!("{key} must be an integer."))?;
         i32::try_from(n).map_err(|_| format!("{key} is outside the coordinate range."))
     };
     check(shared)?;
-    map_image_point(monitor, image_size, parse(x)?, parse(y)?)
+    let screenshot = (parse(x)?, parse(y)?);
+    let desktop = map_image_point(monitor, image_size, screenshot.0, screenshot.1)?;
+    Ok(MappedPoint { screenshot, desktop })
 }
 
 fn press_combo(shared: &Shared, combo: &str) -> Result<(), String> {
@@ -660,12 +749,7 @@ fn capture(monitor: &Monitor) -> Result<Preview,String> {
 
 #[cfg(windows)]
 fn move_to(x:i32,y:i32)->Result<(),String>{
-    let (w,h)=dimensions()?;
-    let ox=unsafe{GetSystemMetrics(76)}; let oy=unsafe{GetSystemMetrics(77)};
-    let nx=(x-ox).clamp(0,w.saturating_sub(1));
-    let ny=(y-oy).clamp(0,h.saturating_sub(1));
-    let dx=((nx as f64/w.saturating_sub(1).max(1) as f64)*65535.0).round() as i32;
-    let dy=((ny as f64/h.saturating_sub(1).max(1) as f64)*65535.0).round() as i32;
+    let (dx,dy)=absolute_mouse_coordinates(x,y)?;
     mouse(dx,dy,0,0x0001|0x8000|0x4000)
 }
 #[cfg(target_os = "linux")]
@@ -735,6 +819,8 @@ extern "system"{
     fn EnumDisplayMonitors(dc:*mut c_void, clip:*const WinRect, callback:Option<unsafe extern "system" fn(*mut c_void,*mut c_void,*mut WinRect,isize)->c_int>, data:isize)->c_int;
     fn GetMonitorInfoW(monitor:*mut c_void, info:*mut c_void)->c_int;
     fn SetProcessDpiAwarenessContext(context:*mut c_void)->i32;
+    fn GetThreadDpiAwarenessContext()->*mut c_void;
+    fn AreDpiAwarenessContextsEqual(first:*mut c_void,second:*mut c_void)->i32;
 }
 #[cfg(windows)]
 #[link(name="gdi32")]
@@ -807,13 +893,34 @@ mod tests{
     }
 
     #[test]
-    fn screenshot_coordinates_scale_to_native_monitor_pixels() {
+    fn screenshot_pixel_centers_scale_to_native_monitor_pixels() {
         let monitor = Monitor { index: 1, name: "left".into(), x: -1920, y: -180, width: 2560, height: 1440, primary: false };
-        assert_eq!(map_image_point(&monitor, (1024, 576), 0, 0).unwrap(), (-1920, -180));
-        assert_eq!(map_image_point(&monitor, (1024, 576), 512, 288).unwrap(), (-640, 540));
+        assert_eq!(map_image_point(&monitor, (1024, 576), 0, 0).unwrap(), (-1919, -179));
+        assert_eq!(map_image_point(&monitor, (1024, 576), 512, 288).unwrap(), (-639, 541));
         let bottom_right = map_image_point(&monitor, (1024, 576), 1023, 575).unwrap();
+        assert_eq!(bottom_right, (638, 1258));
         assert!(bottom_right.0 < monitor.x + monitor.width);
         assert!(bottom_right.1 < monitor.y + monitor.height);
+    }
+
+    #[test]
+    fn screenshot_pixel_center_mapping_handles_fractional_and_rounded_resolutions() {
+        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        assert_eq!(map_image_point(&monitor, (1024, 576), 1, 1).unwrap(), (2, 2));
+        assert_eq!(map_image_point(&monitor, (1024, 576), 511, 287).unwrap(), (959, 539));
+        let non_integer_scale = Monitor { width: 2560, height: 1600, ..monitor.clone() };
+        assert_eq!(map_image_point(&non_integer_scale, (1024, 640), 512, 320).unwrap(), (1281, 801));
+    }
+
+    #[test]
+    fn virtual_desktop_absolute_mouse_mapping_handles_origins_edges_and_single_pixel_axes() {
+        assert_eq!(normalize_absolute_coordinate(-1920, -1920, 4480).unwrap(), 0);
+        assert_eq!(normalize_absolute_coordinate(2559, -1920, 4480).unwrap(), 65_535);
+        let middle = normalize_absolute_coordinate(320, -1920, 4480).unwrap();
+        assert_eq!(middle, ((2240i64 * 65_535 + 4479 / 2) / 4479) as i32);
+        assert_eq!(normalize_absolute_coordinate(7, 7, 1).unwrap(), 0);
+        assert!(normalize_absolute_coordinate(-1921, -1920, 4480).is_err());
+        assert!(normalize_absolute_coordinate(1, 0, 0).is_err());
     }
 
     #[test]
