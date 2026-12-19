@@ -20,6 +20,7 @@ The scheduler classifies operations by their side effects rather than assuming a
 - Independent local operations (calculator, local time, environment and installed-tool discovery) may share a bounded parallel wave.
 - Public web requests and repository or release discovery are approval-gated barriers. Web GET requests retry transient transport or HTTP failures up to twice within the already approved request, so retries do not trigger duplicate approval prompts.
 - Workspace reads may run together and may share a wave with independent stateless reads.
+- Reads whose canonical targets are inside the workspace root's `.agenthera/` directory are automatically allowed. The exception applies only to reads and does not cover redirected paths, writes, or commands.
 - Filesystem conflicts are calculated from resolved paths. A read conflicts with a write to the same path or an ancestor/descendant path.
 - Writes, shell commands, approvals, stateful page lookups, screenshots, and desktop control are ordering barriers.
 - Results are returned in original tool-call order even when workers finish out of order.
