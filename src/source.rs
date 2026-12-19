@@ -588,6 +588,4 @@ mod tests {
         assert!(!result.contains("generated.rs"));
         fs::remove_dir_all(dir).unwrap();
     }
-
-
 }
