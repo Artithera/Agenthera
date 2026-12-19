@@ -46,13 +46,14 @@ The call and deadline checks run before another model request and before a batch
 
 ## Benchmark
 
-The decoder includes an opt-in microbenchmark for validating a 16-call batch:
+Two opt-in microbenchmarks cover both stages of the local tool contract:
 
 ```sh
-cargo test --release benchmark_tool_call_validation_throughput -- --ignored --nocapture
+cargo test --release --bin agenthera benchmark_tool_call_validation_throughput -- --ignored --nocapture
+cargo test --release --bin agenthera benchmark_tool_schema_validation_throughput -- --ignored --nocapture
 ```
 
-It reports validated calls per second. This measures local JSON decoding and structural call validation, not model inference or end-to-end task success. Functional regression coverage separately exercises invalid schemas, duplicate IDs, call parsing, scheduler barriers, retry eligibility, desktop deduplication, and deadline/call bounds.
+The decoder benchmark validates 16-call batches and reports calls per second. The schema benchmark exercises eight real tool schemas and reports validations per second and nanoseconds per validation. These measure local decoding and argument validation, not model inference or end-to-end task success. CI executes both in the Linux job after the strict checks. Functional regression coverage separately exercises malformed schemas, nested objects, duplicate IDs and desktop calls, scheduler barriers, error classification, bounded retries, and task deadlines.
 
 ## Compared implementations
 

@@ -5694,6 +5694,47 @@ mod tests {
         assert_eq!(MAX_TASK_DURATION, Duration::from_secs(1800));
     }
 
+
+
+    #[test]
+    #[ignore = "manual microbenchmark; run cargo test --release --bin agenthera benchmark_tool_schema_validation_throughput -- --ignored --nocapture"]
+    fn benchmark_tool_schema_validation_throughput() {
+        let definitions = tools();
+        let cases = [
+            ("read_file", json!({"path":"src/lib.rs"})),
+            ("search_files", json!({"path":".","query":"fn main"})),
+            ("apply_anchored", json!({
+                "path":"src/lib.rs","language":"rust","revision":"revision",
+                "old_text":"old","text":"new"
+            })),
+            ("run_command", json!({
+                "program":"cargo","args":["check"],"purpose":"verify"
+            })),
+            ("web_search", json!({"query":"Rust tool calling"})),
+            ("calculator", json!({"expression":"(2 + 3) * 4"})),
+            ("computer", json!({"action":"click","monitor":0,"x":10,"y":10})),
+            ("write_file", json!({
+                "path":"new.txt","language":"text","content":"hello"
+            })),
+        ];
+        let iterations = 2_000usize;
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            for (name, args) in &cases {
+                validate_tool_arguments(&definitions, name, args).unwrap();
+            }
+        }
+        let elapsed = started.elapsed();
+        let total = iterations * cases.len();
+        println!(
+            "{total} schema validations in {:.3}s ({:.0} validations/s; {:.0} ns/validation; {} tool schemas)",
+            elapsed.as_secs_f64(),
+            total as f64 / elapsed.as_secs_f64(),
+            elapsed.as_nanos() as f64 / total as f64,
+            cases.len(),
+        );
+    }
+
     #[test]
     fn computer_tool_description_retains_full_desktop_action_arguments() {
         let args = json!({

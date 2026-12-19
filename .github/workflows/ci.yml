@@ -111,3 +111,9 @@ jobs:
 
       - name: Check application
         run: cargo +stable check --locked --bin agenthera
+
+      - name: Tool-call benchmarks
+        if: runner.os == 'Linux'
+        run: |
+          cargo +stable test --release --locked --bin agenthera benchmark_tool_call_validation_throughput -- --ignored --nocapture
+          cargo +stable test --release --locked --bin agenthera benchmark_tool_schema_validation_throughput -- --ignored --nocapture
