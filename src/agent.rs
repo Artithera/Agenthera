@@ -4741,7 +4741,15 @@ mod tests {
         assert!(record("run_command", json!({"purpose":"verify"}), true, None).unwrap().contains("screenshot"));
         assert!(record("screenshot", json!({"expect_text":"OK"}), true, None).unwrap().contains("screenshot"));
         let preview = screenshot::Preview::test_image();
-        assert_eq!(record("screenshot", json!({"expect_text":"OK"}), true, Some(vec![("Screenshot".into(), preview)])), None);
+        assert_eq!(
+            record(
+                "screenshot",
+                json!({"expect_text":"OK"}),
+                true,
+                Some(vec![("Screenshot".into(), preview)])
+            ),
+            None
+        );
         assert!(record("apply_anchored", json!({"path":"styles.css"}), true, None).unwrap().contains("screenshot"));
     }
 
