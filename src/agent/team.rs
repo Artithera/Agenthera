@@ -599,9 +599,15 @@ impl Team<'_> {
 
     // Each specialist owns its investigation. The ordinary executor retains
     // workspace path validation, web approval, cancellation and activity logs.
-    fn investigate(&self, id: u64, speaker: &Speaker, history: &[Value], fallback: Option<&str>, proposals: &str, retry: bool)
-        -> Result<stream::Completion, String>
-    {
+    fn investigate(
+        &self,
+        id: u64,
+        speaker: &Speaker,
+        history: &[Value],
+        fallback: Option<&str>,
+        proposals: &str,
+        retry: bool,
+    ) -> Result<stream::Completion, String> {
         let budget = self.config.team_settings.research_calls.min(6);
         let mut left = if retry { 0 } else { budget.min(18usize.saturating_sub(self.discussion.research_used.get())) };
         let definitions: Vec<_> = super::tools().into_iter().filter(|t| {
@@ -691,10 +697,19 @@ impl Team<'_> {
         }
     }
 
-    fn infer(&self, id: u64, speaker: &Speaker, history: &[Value], options: InferOptions<'_>)
-        -> Result<stream::Completion, String>
-    {
-        let InferOptions { fallback, proposals, retry, definitions } = options;
+    fn infer(
+        &self,
+        id: u64,
+        speaker: &Speaker,
+        history: &[Value],
+        options: InferOptions<'_>,
+    ) -> Result<stream::Completion, String> {
+        let InferOptions {
+            fallback,
+            proposals,
+            retry,
+            definitions,
+        } = options;
         let mut messages = history.to_vec();
         messages[0]["content"] = json!(speaker.role.system_prompt(self.config));
         let proposals = format!("{proposals}\n\n{}", speaker.guidance());
