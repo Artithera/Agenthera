@@ -2130,7 +2130,7 @@ fn execute_job(
     let mut image = None;
     if let Some(note) = &correction { status(tx, note.clone()); }
     let outcome = check_cancel(cancel).and_then(|_| match effective_args {
-        Ok(args) if name == "computer" => execute_computer(args, config, tx, cancel, job.activity_id, &mut image),
+        Ok(args) if name == "computer" => execute_computer(args, config, tx, cancel, &mut image),
         Ok(args) if name == "screenshot" && config.semantic.is_none() => {
             let path = argument(args, "path")?;
             relative(path)?;
@@ -2388,7 +2388,6 @@ fn execute_computer(
     config: &Config,
     tx: &mpsc::SyncSender<Event>,
     cancel: &AtomicBool,
-    activity_id: u64,
     image: &mut Option<Vec<(String, screenshot::Preview)>>,
 ) -> Result<String, String> {
     if !config.computer_use_enabled || config.semantic.is_some() {
