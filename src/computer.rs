@@ -843,7 +843,7 @@ fn window_monitor(window: &NativeWindow) -> Monitor {
 
 fn window_report(windows: &[NativeWindow]) -> String {
     if windows.is_empty() {
-        return "No visible application windows with usable titles and bounds were detected. Use action=monitors for desktop wide inspection or refresh the window list after opening the target app.".into();
+        return "No application windows with usable bounds were detected. Use action=monitors for desktop wide inspection or refresh the window list after opening the target app.".into();
     }
     let entries = windows.iter().take(80).enumerate().map(|(index, window)| {
         let title: String = window.title.chars().filter(|character| !character.is_control()).take(120).collect();
@@ -855,7 +855,7 @@ fn window_report(windows: &[NativeWindow]) -> String {
         )
     }).collect::<Vec<_>>().join("\n");
     format!(
-        "Detected {} visible application window(s), ordered approximately from front to back. Each window_id is session scoped. Select the exact target with computer(action=\"window\", window_id=...). This foregrounds it and attaches a screenshot of its own client area; include that same window_id on subsequent screenshot, view and input actions. Only the first 80 windows are listed.\n{}",
+        "Detected {} top level application window(s), ordered approximately from front to back. Each window_id is session scoped. Select the exact target with computer(action=\"window\", window_id=...). This foregrounds it and attaches a screenshot of its own client area; include that same window_id on subsequent screenshot, view and input actions. Only the first 80 windows are listed.\n{}",
         windows.len(), entries
     )
 }
