@@ -1223,6 +1223,7 @@ impl Agenthera {
 
         let root = Path::new(&workspace);
         self.files.refresh(root);
+        self.ide.reset(root);
         self.semantic.open(root);
         self.projects = history::projects().unwrap_or_default();
         self.restore_current();
