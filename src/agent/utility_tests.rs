@@ -204,15 +204,18 @@ fn live_edit_with_utilities(strategy: &'static str) {
         WRITE_LIMIT,
     );
     let (tx, rx) = mpsc::sync_channel(128);
+    let cancel = AtomicBool::new(false);
     generate_live(
         &mut buffer,
         &plan,
         "Update value",
-        "Update value",
-        &config,
-        &tx,
-        &AtomicBool::new(false),
-        true,
+        LiveGenerationOptions {
+            objective: "Update value",
+            config: &config,
+            tx: &tx,
+            cancel: &cancel,
+            preview: true,
+        },
     )
     .unwrap();
     model.join().unwrap();
