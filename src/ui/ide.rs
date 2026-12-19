@@ -324,7 +324,6 @@ impl Default for Workspace {
         let mut tools = crate::agent::tool_catalog();
         let order = [
             "read_file",
-            "apply_anchored",
             "search_files",
             "run_command",
             "computer",
