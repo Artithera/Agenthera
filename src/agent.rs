@@ -546,8 +546,15 @@ mod computer_tool_tests {
         assert_eq!(parameters["bounds"]["type"], "object");
         assert_eq!(parameters["bounds"]["properties"]["width"]["minimum"], 2);
         assert_eq!(parameters["coordinate_space"]["type"], "string");
-        assert!(parameters["coordinate_space"]["enum"].as_array().unwrap().iter().any(|value| value == "stitched"));
-        assert!(parameters["monitor"]["description"].as_str().unwrap().contains("first call"));
+        assert!(parameters["coordinate_space"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "stitched"));
+        assert!(parameters["monitor"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("first call"));
         assert_eq!(parameters["window_id"]["type"], "string");
         assert_eq!(parameters["width"]["minimum"], 8);
         assert_eq!(parameters["height"]["minimum"], 8);
