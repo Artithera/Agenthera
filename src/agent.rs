@@ -728,17 +728,17 @@ fn run(
             cancel,
             !batching,
             stream::AgentCallbacks {
-                publish: |reasoning, text| {
+                publish: |reasoning: bool, text: &str| {
                     if !text.is_empty() && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
                     let _ = tx.send(Event::Delta { reasoning, text: text.to_owned(), at: Instant::now() });
                 },
-                tool_delta: |index, name, arguments| {
+                tool_delta: |index: usize, name: &str, arguments: &str| {
                     if (!name.is_empty() || !arguments.is_empty()) && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
                     if tool_ids[index] == 0 { tool_ids[index] = NEXT_TOOL.fetch_add(1, Ordering::Relaxed); }
                     preview_ids[index].set(tool_ids[index]);
                     let _ = tx.send(Event::ToolDraft { id: tool_ids[index], name: name.to_owned(), arguments: arguments.to_owned(), at: Instant::now() });
                 },
-                preflight: |index, name, raw| {
+                preflight: |index: usize, name: &str, raw: &str| {
                     // Geometry is validated for every stream. Only sequential chat
                     // calls can attest the current on-disk snapshot before execution.
                     if name == "apply_anchored" {
@@ -755,7 +755,7 @@ fn run(
                     }
                     Ok(())
                 },
-                probabilities: |tokens| {
+                probabilities: |tokens: Vec<stream::TokenProbability>| {
                     if token_probabilities && !tokens.is_empty() {
                         let _ = tx.send(Event::TokenProbabilities { tokens, at: Instant::now() });
                     }
