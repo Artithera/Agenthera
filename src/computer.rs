@@ -32,8 +32,16 @@ struct Monitor {
 }
 
 impl Monitor {
+    fn is_application_window(&self) -> bool {
+        self.name.starts_with("window:")
+    }
+
     fn image_size(&self) -> (u32, u32) {
-        Preview::scaled_resolution(self.width as u32, self.height as u32)
+        if self.is_application_window() {
+            (self.width as u32, self.height as u32)
+        } else {
+            Preview::scaled_monitor_resolution(self.width as u32, self.height as u32)
+        }
     }
 
     fn description(&self) -> String {
@@ -107,8 +115,12 @@ impl CaptureRegion {
         }
         Ok(self)
     }
-    fn image_size(self) -> (u32, u32) {
-        Preview::scaled_resolution(self.width, self.height)
+    fn image_size(self, monitor: &Monitor) -> (u32, u32) {
+        if monitor.is_application_window() {
+            (self.width, self.height)
+        } else {
+            Preview::scaled_monitor_resolution(self.width, self.height)
+        }
     }
 }
 
@@ -186,21 +198,23 @@ struct ViewportFrame {
 }
 
 impl ViewportFrame {
-    fn predicted(region: CaptureRegion) -> Self {
+    fn predicted(region: CaptureRegion, monitor: &Monitor) -> Self {
         Self {
             region,
-            image_size: region.image_size(),
+            image_size: region.image_size(monitor),
         }
     }
 
     fn validate(self, monitor: &Monitor) -> Result<Self, String> {
         self.region.validate(monitor)?;
-        if self.image_size.0 == 0
-            || self.image_size.1 == 0
-            || self.image_size.0 > 1024
-            || self.image_size.1 > 768
-        {
+        let pixel_count = u64::from(self.image_size.0) * u64::from(self.image_size.1);
+        if self.image_size.0 == 0 || self.image_size.1 == 0 || pixel_count > 25_000_000 {
             return Err("Stored screenshot dimensions are invalid.".into());
+        }
+        if self.image_size != self.region.image_size(monitor) {
+            return Err(
+                "Stored screenshot dimensions do not match the selected capture target.".into(),
+            );
         }
         Ok(self)
     }
@@ -217,7 +231,12 @@ impl ViewportState {
             .iter()
             .find(|(cached, _)| cached == monitor)
             .map(|(_, frame)| frame.validate(monitor))
-            .unwrap_or_else(|| Ok(ViewportFrame::predicted(CaptureRegion::full(monitor)?)))
+            .unwrap_or_else(|| {
+                Ok(ViewportFrame::predicted(
+                    CaptureRegion::full(monitor)?,
+                    monitor,
+                ))
+            })
     }
 
     fn set(&mut self, monitor: Monitor, frame: ViewportFrame) {
@@ -629,7 +648,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                     parse("height")?,
                 )?
             };
-            frame = ViewportFrame::predicted(region);
+            frame = ViewportFrame::predicted(region, &monitor);
             if reset {
                 format!(
                     "Restored {target_label} to its full native viewport {}x{}; attached screenshot is expected to be {}x{} pixels.",
@@ -866,6 +885,14 @@ fn window_monitor(window: &NativeWindow) -> Monitor {
         width: window.width,
         height: window.height,
         primary: false,
+    }
+}
+
+fn capture_preview(monitor: &Monitor, image: RgbImage) -> Preview {
+    if monitor.is_application_window() {
+        Preview::from_rgb_native(image)
+    } else {
+        Preview::from_rgb_monitor(image)
     }
 }
 
@@ -1326,7 +1353,7 @@ fn capture(
     for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
         rgb.put_pixel(i as u32 % w as u32, i as u32 / w as u32, Rgb([pixel[2], pixel[1], pixel[0]]));
     }
-    Ok(Preview::from_rgb(rgb))
+    Ok(capture_preview(monitor, rgb))
 }
 
 #[cfg(target_os = "linux")]
@@ -1382,7 +1409,7 @@ fn capture(
         }
         XDestroyImage(image);
         XCloseDisplay(display);
-        Ok(Preview::from_rgb(rgb))
+        Ok(capture_preview(monitor, rgb))
     }
 }
 
@@ -1555,8 +1582,8 @@ mod tests {
             primary: true,
         };
         let full = CaptureRegion::full(&m).unwrap();
-        assert_eq!(full.image_size(), (1024, 576));
-        let first = image_rect_to_region(&m, full, full.image_size(), 256, 144, 512, 288).unwrap();
+        assert_eq!(full.image_size(&m), (1280, 720));
+        let first = image_rect_to_region(&m, full, full.image_size(&m), 320, 180, 640, 360).unwrap();
         assert_eq!(
             first,
             CaptureRegion {
@@ -1567,17 +1594,17 @@ mod tests {
             }
         );
         let second =
-            image_rect_to_region(&m, first, first.image_size(), 256, 144, 256, 144).unwrap();
+            image_rect_to_region(&m, first, first.image_size(&m), 256, 144, 256, 144).unwrap();
         assert_eq!(
             second,
             CaptureRegion {
-                x: 1440,
-                y: 810,
-                width: 480,
-                height: 270
+                x: 1344,
+                y: 756,
+                width: 384,
+                height: 216
             }
         );
-        assert_eq!(second.image_size(), (480, 270));
+        assert_eq!(second.image_size(&m), (384, 216));
     }
     #[test]
     fn application_window_bounds_define_an_independent_pointer_coordinate_frame() {
@@ -1595,15 +1622,15 @@ mod tests {
         let target = window_monitor(&window);
         let frame = ViewportFrame {
             region: CaptureRegion::full(&target).unwrap(),
-            image_size: (1024, 640),
+            image_size: (1280, 800),
         };
         assert_eq!(
             map_view_image_point(
                 &target,
                 frame.region,
                 frame.image_size,
-                512,
-                320,
+                640,
+                400,
                 (-1280, -100)
             )
             .unwrap(),
@@ -1631,10 +1658,10 @@ mod tests {
                 height: 1080,
             },
             // Simulate the exact dimensions supplied by the encoded image.
-            image_size: (1000, 562),
+            image_size: (1280, 720),
         };
         assert_eq!(
-            map_view_image_point(&monitor, frame.region, frame.image_size, 500, 281, (0, 0),)
+            map_view_image_point(&monitor, frame.region, frame.image_size, 640, 360, (0, 0),)
                 .unwrap(),
             (1200, 660)
         );
@@ -1658,11 +1685,11 @@ mod tests {
             height: 720,
         };
         assert_eq!(
-            map_view_image_point(&m, r, (1024, 576), 512, 288, (-1920, -180)).unwrap(),
+            map_view_image_point(&m, r, (1280, 720), 512, 288, (-1920, -180)).unwrap(),
             (1280, 720)
         );
         assert_eq!(
-            map_view_image_point(&m, r, (1024, 576), 0, 0, (-1920, -180)).unwrap(),
+            map_view_image_point(&m, r, (1280, 720), 0, 0, (-1920, -180)).unwrap(),
             (640, 360)
         );
     }
@@ -1678,9 +1705,9 @@ mod tests {
             primary: true,
         };
         let full = CaptureRegion::full(&m).unwrap();
-        assert!(image_rect_to_region(&m, full, full.image_size(), -1, 0, 32, 32).is_err());
-        assert!(image_rect_to_region(&m, full, full.image_size(), 0, 0, 7, 32).is_err());
-        assert!(image_rect_to_region(&m, full, full.image_size(), 1000, 0, 32, 32).is_err());
+        assert!(image_rect_to_region(&m, full, full.image_size(&m), -1, 0, 32, 32).is_err());
+        assert!(image_rect_to_region(&m, full, full.image_size(&m), 0, 0, 7, 32).is_err());
+        assert!(image_rect_to_region(&m, full, full.image_size(&m), 1250, 0, 32, 32).is_err());
     }
     #[test]
     fn viewport_state_is_persistent_per_monitor_and_invalidated_after_layout_change() {
@@ -1715,7 +1742,7 @@ mod tests {
         let mut state = ViewportState::default();
         assert_eq!(
             state.current(&p).unwrap(),
-            ViewportFrame::predicted(CaptureRegion::full(&p).unwrap())
+            ViewportFrame::predicted(CaptureRegion::full(&p).unwrap(), &p)
         );
         let primary_frame = ViewportFrame {
             region: zoom,
@@ -1738,7 +1765,7 @@ mod tests {
         state.retain_monitors(std::slice::from_ref(&p));
         assert_eq!(
             state.current(&changed).unwrap(),
-            ViewportFrame::predicted(CaptureRegion::full(&changed).unwrap())
+            ViewportFrame::predicted(CaptureRegion::full(&changed).unwrap(), &changed)
         );
         assert_eq!(state.current(&p).unwrap(), primary_frame);
     }
@@ -1844,9 +1871,9 @@ mod tests {
     #[test]
     fn screenshot_pixel_centers_scale_to_native_monitor_pixels() {
         let monitor = Monitor { index: 1, name: "left".into(), x: -1920, y: -180, width: 2560, height: 1440, primary: false };
-        assert_eq!(map_image_point(&monitor, (1024, 576), 0, 0).unwrap(), (-1919, -179));
-        assert_eq!(map_image_point(&monitor, (1024, 576), 512, 288).unwrap(), (-639, 541));
-        let bottom_right = map_image_point(&monitor, (1024, 576), 1023, 575).unwrap();
+        assert_eq!(map_image_point(&monitor, (1280, 720), 0, 0).unwrap(), (-1919, -179));
+        assert_eq!(map_image_point(&monitor, (1280, 720), 512, 288).unwrap(), (-639, 541));
+        let bottom_right = map_image_point(&monitor, (1280, 720), 1023, 575).unwrap();
         assert_eq!(bottom_right, (638, 1258));
         assert!(bottom_right.0 < monitor.x + monitor.width);
         assert!(bottom_right.1 < monitor.y + monitor.height);
@@ -1863,7 +1890,7 @@ mod tests {
             height: 1080,
             primary: true,
         };
-        let error = map_image_point(&monitor, (1024, 576), 25, 970).unwrap_err();
+        let error = map_image_point(&monitor, (1280, 720), 25, 970).unwrap_err();
         assert!(error.contains("screenshot bounds 1024x576"));
         assert!(error.contains("valid x=0..1023, y=0..575"));
         assert!(error.contains("Native target size is 1920x1080"));
@@ -1897,7 +1924,7 @@ mod tests {
             select_monitor(&monitors, &serde_json::json!({"monitor": 1}), "click").unwrap();
         assert_eq!(secondary.name, "secondary");
         assert_eq!(
-            map_image_point(&secondary, (1024, 576), 512, 288).unwrap(),
+            map_image_point(&secondary, (1280, 720), 512, 288).unwrap(),
             (2880, 540)
         );
     }
@@ -1905,8 +1932,8 @@ mod tests {
     #[test]
     fn screenshot_pixel_center_mapping_handles_fractional_and_rounded_resolutions() {
         let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
-        assert_eq!(map_image_point(&monitor, (1024, 576), 1, 1).unwrap(), (2, 2));
-        assert_eq!(map_image_point(&monitor, (1024, 576), 511, 287).unwrap(), (959, 539));
+        assert_eq!(map_image_point(&monitor, (1280, 720), 1, 1).unwrap(), (2, 2));
+        assert_eq!(map_image_point(&monitor, (1280, 720), 511, 287).unwrap(), (959, 539));
         let non_integer_scale = Monitor { width: 2560, height: 1600, ..monitor.clone() };
         assert_eq!(map_image_point(&non_integer_scale, (1024, 640), 512, 320).unwrap(), (1281, 801));
     }
@@ -1925,9 +1952,9 @@ mod tests {
     #[test]
     fn screenshot_coordinates_reject_out_of_bounds_points() {
         let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
-        assert!(map_image_point(&monitor, (1024, 576), -1, 0).is_err());
-        assert!(map_image_point(&monitor, (1024, 576), 1024, 0).is_err());
-        assert!(map_image_point(&monitor, (1024, 576), 0, 576).is_err());
+        assert!(map_image_point(&monitor, (1280, 720), -1, 0).is_err());
+        assert!(map_image_point(&monitor, (1280, 720), 1024, 0).is_err());
+        assert!(map_image_point(&monitor, (1280, 720), 0, 576).is_err());
     }
 
     #[test]
