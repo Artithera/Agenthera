@@ -612,10 +612,10 @@ mod tests {
         let result = read_agent_with_probabilities(
             response.as_bytes(), false, &AtomicBool::new(false), false,
             AgentCallbacks {
-                publish: |_, text| visible.push_str(text),
-                tool_delta: |_, _, _| {},
-                preflight: |_, _, _| Ok(()),
-                probabilities: |tokens| received.extend(tokens),
+                publish: |_: bool, text: &str| visible.push_str(text),
+                tool_delta: |_: usize, _: &str, _: &str| {},
+                preflight: |_: usize, _: &str, _: &str| Ok(()),
+                probabilities: |tokens: Vec<TokenProbability>| received.extend(tokens),
             },
         ).unwrap();
         assert_eq!(result.answer, "Hello world");
@@ -646,16 +646,18 @@ mod tests {
         let result = read_agent_with_probabilities(
             response.as_bytes(), false, &AtomicBool::new(false), false,
             AgentCallbacks {
-                publish: |_, _| {},
-                tool_delta: |index, name, args| drafts.push((index, name.to_owned(), args.to_owned())),
-                preflight: |index, name, args| {
+                publish: |_: bool, _: &str| {},
+                tool_delta: |index: usize, name: &str, args: &str| {
+                    drafts.push((index, name.to_owned(), args.to_owned()))
+                },
+                preflight: |index: usize, name: &str, args: &str| {
                     assert_eq!(index, 0);
                     assert_eq!(name, "read_file");
                     assert_eq!(args, r#"{"path":"Cargo.toml"}"#);
                     checked += 1;
                     Ok(())
                 },
-                probabilities: |_| {},
+                probabilities: |_: Vec<TokenProbability>| {},
             },
         ).unwrap();
         assert_eq!(result.calls.len(), 1);
