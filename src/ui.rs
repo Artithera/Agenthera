@@ -861,10 +861,8 @@ impl Agenthera {
         let Some(request) = &self.model_request else { return; };
         let elapsed = request.started.elapsed();
         let typical = typical_request_duration(&self.recent_request_durations);
-        let remaining = typical.and_then(|duration| duration.checked_sub(elapsed));
-        let fraction = typical.map_or(0.18, |duration| {
-            (elapsed.as_secs_f64() / duration.as_secs_f64().max(0.001)).clamp(0.02, 0.98) as f32
-        });
+        let remaining = request_eta(typical, elapsed);
+        let fraction = request_progress_fraction(typical, elapsed);
         let progress_label = match (typical, remaining) {
             (Some(_), Some(eta)) => format!(
                 "Estimated request progress · ETA {}",
@@ -1997,6 +1995,16 @@ fn typical_request_duration(samples: &VecDeque<Duration>) -> Option<Duration> {
     let mut recent: Vec<_> = samples.iter().rev().take(5).copied().collect();
     recent.sort_unstable();
     Some(recent[recent.len() / 2])
+}
+
+fn request_eta(typical: Option<Duration>, elapsed: Duration) -> Option<Duration> {
+    typical.and_then(|duration| duration.checked_sub(elapsed))
+}
+
+fn request_progress_fraction(typical: Option<Duration>, elapsed: Duration) -> f32 {
+    typical.map_or(0.18, |duration| {
+        (elapsed.as_secs_f64() / duration.as_secs_f64().max(0.001)).clamp(0.02, 0.98) as f32
+    })
 }
 
 fn send_modifiers(ctrl_enter: bool, modifiers: egui::Modifiers) -> bool {
@@ -3209,6 +3217,27 @@ mod activity_tests {
 
         let one_sample = VecDeque::from([Duration::from_secs(20)]);
         assert_eq!(typical_request_duration(&one_sample), None);
+    }
+
+    #[test]
+    fn request_eta_is_not_invented_until_timing_is_available() {
+        assert_eq!(request_eta(None, Duration::from_secs(5)), None);
+        assert_eq!(
+            request_eta(Some(Duration::from_secs(20)), Duration::from_secs(7)),
+            Some(Duration::from_secs(13))
+        );
+        assert_eq!(
+            request_eta(Some(Duration::from_secs(20)), Duration::from_secs(25)),
+            None
+        );
+    }
+
+    #[test]
+    fn request_progress_fraction_is_bounded_and_calibrates_without_samples() {
+        assert_eq!(request_progress_fraction(None, Duration::from_secs(12)), 0.18);
+        assert_eq!(request_progress_fraction(Some(Duration::from_secs(20)), Duration::ZERO), 0.02);
+        assert_eq!(request_progress_fraction(Some(Duration::from_secs(20)), Duration::from_secs(10)), 0.5);
+        assert_eq!(request_progress_fraction(Some(Duration::from_secs(20)), Duration::from_secs(60)), 0.98);
     }
 
     #[test]
