@@ -149,25 +149,6 @@ fn anchor_number(id: &str) -> Result<usize, String> {
     Ok(n)
 }
 
-// All targets are known before any replacement text is generated. Validate
-// geometry without a snapshot, and exact hashes when a safe snapshot exists.
-fn validate_plan(ranges: &[Value], source: Option<&str>) -> Result<(), String> {
-    if ranges.len() != 1 { return Err(SINGLE_PATCH.into()); }
-    let rows = source.map(lines);
-    if ranges[0].get("old_text").is_some() {
-        let mut args = ranges[0].clone();
-        args["text"] = Value::String(String::new());
-        validate_patch_count(&args)?;
-        if let Some(rows) = &rows { exact_lines(&ranges[0], rows)?; }
-        return Ok(());
-    }
-    range_lines(&ranges[0], |id| match &rows {
-        Some(rows) => resolve_target(rows, id),
-        None => target_number(id),
-    }).map_err(|e| format!("{e} No changes saved."))?;
-    Ok(())
-}
-
 // The public format is flat. Accept the previous single-patch array form
 // for older clients, but reject mixed forms and multiple replacements.
 fn patch_parts(args: &Value) -> Result<(&Value, &Value), String> {
@@ -215,35 +196,6 @@ fn exact_lines<'a>(range: &'a Value, rows: &[&str]) -> Result<(usize, usize, &'a
     Ok((first + 1, first + needle.len(), "replace"))
 }
 
-// A whitespace-insensitive lookup is diagnostic only. Never use it to
-// select a write target or to infer replacement indentation.
-pub(crate) fn patch_recovery(text: &str, args: &Value) -> Option<String> {
-    let (range, _) = patch_parts(args).ok()?;
-    let old = range["old_text"].as_str()?;
-    if old.is_empty() || old.len() > 2048 { return None; }
-    let normalized = old.replace("\r\n", "\n");
-    let needle: Vec<_> = normalized.split_terminator('\n').collect();
-    let rows = lines(text);
-    if needle.is_empty() || needle.len() > 16 || needle.len() > rows.len()
-        || needle.iter().all(|line| line.trim().is_empty()) { return None; }
-    fn without_indent(line: &str) -> &str { line.trim_start_matches([' ', '\t']) }
-    let start = range.get("start").filter(|v| !v.is_null());
-    let candidates = 0..=rows.len() - needle.len();
-    let mut found = candidates.filter(|&at| {
-        start.is_none_or(|v| v.as_u64() == Some((at + 1) as u64))
-            && rows[at..at + needle.len()].iter().zip(&needle)
-                .all(|(line, expected)| without_indent(body(line)) == without_indent(expected))
-    });
-    let first = found.next()?;
-    if let Some(second) = found.next() {
-        return Some(format!("Source recovery: matching text ignoring leading indentation is ambiguous at lines {} and {} (possibly more). Read a small current range with refresh=true and choose the intended occurrence; no automatic match was applied.", first+1, second+1));
-    }
-    let exact = rows[first..first + needle.len()].iter().map(|line| body(line)).collect::<Vec<_>>().join("\n");
-    if exact.len() > 2048 { return None; }
-    let value = serde_json::json!({"revision":revision(text),"start":first+1,"old_text":exact});
-    Some(format!("Source recovery: one candidate at lines {}-{}. Copy these exact JSON fields into a corrected patch; preserve the actual leading indentation in replacement text too. Confirm the intended target. No automatic match was applied. {value}", first+1, first+needle.len()))
-}
-
 fn resolve_patch<'a>(range: &'a Value, rows: &[&str]) -> Result<(usize, usize, &'a str), String> {
     if range.get("old_text").is_some() { exact_lines(range, rows) }
     else { range_lines(range, |id| resolve_target(rows, id)) }
@@ -260,23 +212,6 @@ pub(crate) fn validate_patch_count(args: &Value) -> Result<(), String> {
         range_lines(range, target_number)?;
     }
     Ok(())
-}
-
-/// Locate a provisional replacement using the same exact targets as apply.
-pub(crate) fn preview_range(text: &str, fields: &Value) -> Result<std::ops::Range<usize>, String> {
-    let mut args = fields.clone();
-    args["text"] = Value::String(String::new());
-    validate_patch_count(&args)?;
-    validate_revision(text, field(&args, "revision")?)?;
-    let rows = lines(text);
-    let (first, last, op) = resolve_patch(&args, &rows)?;
-    let start = rows[..first - 1].iter().map(|line| line.len()).sum();
-    let end = start + rows[first - 1..last].iter().map(|line| line.len()).sum::<usize>();
-    Ok(match op {
-        "insert_before" => start..start,
-        "insert_after" => end..end,
-        _ => start..end,
-    })
 }
 
 pub(crate) fn apply(text: &str, args: &Value, maximum: usize) -> Result<crate::editing::Patch, String> {
@@ -490,123 +425,6 @@ pub(crate) fn search(root: &Path, start: &Path, args: &Value, capacity: u32, can
     Ok(out)
 }
 
-// Incrementally scan top-level JSON fields. The ranges array is small and
-// parsed exactly once when it closes, before the model starts writing texts.
-// The complete tool arguments are still parsed and validated at execution.
-#[derive(Default)]
-pub(crate) struct Preflight {
-    offset: usize, string_start: Option<usize>, escaped: bool,
-    depth: usize, pending: Option<String>, key: Option<String>,
-    path: Option<String>, expected: Option<String>,
-    ranges_start: Option<usize>, ranges: Option<Vec<Value>>,
-    flat: serde_json::Map<String, Value>, scalar_start: Option<usize>, flat_ready: bool, legacy: bool,
-    checked: Option<(String, String)>, geometry_checked: bool,
-}
-
-impl Preflight {
-    pub(crate) fn scan(&mut self, raw: &str, load: impl FnOnce(&str) -> Result<Option<String>, String>) -> Result<(), String> {
-        for (i, c) in raw[self.offset..].char_indices() {
-            let i = self.offset + i;
-            if let Some(start) = self.string_start {
-                if self.escaped { self.escaped = false; continue; }
-                if c == '\\' { self.escaped = true; continue; }
-                if c == '"' {
-                    self.string_start = None;
-                    // Never decode or allocate the large replacement strings
-                    // in preflight; only inspect top-level metadata.
-                    if self.depth == 1 {
-                        if self.key.as_deref() == Some("text") { self.key = None; continue; }
-                        if let Ok(value) = serde_json::from_str::<String>(&raw[start..i + 1]) {
-                            if let Some(key) = self.key.take() {
-                                match key.as_str() {
-                                    "path" => self.path = Some(value),
-                                    "revision" => self.expected = Some(value),
-                                    "start" | "end" | "op" | "old_text" => { self.flat.insert(key, Value::String(value)); },
-                                    _ => {}
-                                }
-                            } else { self.pending = Some(value); }
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Some(start) = self.scalar_start {
-                if c.is_whitespace() || matches!(c, ',' | '}') {
-                    self.scalar_start = None;
-                    let key = self.key.take().ok_or("Missing range field.")?;
-                    let value: Value = serde_json::from_str(&raw[start..i]).map_err(|_| "Invalid line target.")?;
-                    self.flat.insert(key, value);
-                } else { continue; }
-            }
-            match c {
-                '"' => { self.string_start = Some(i); self.escaped = false; }
-                ':' if self.depth == 1 => {
-                    self.key = self.pending.take();
-                    if self.key.as_deref() == Some("text") { self.flat_ready = true; }
-                }
-                c if self.depth == 1 && matches!(self.key.as_deref(), Some("start" | "end" | "op")) && !c.is_whitespace() && (c.is_ascii_digit() || c == '-' || c == 'n') => {
-                    self.scalar_start = Some(i);
-                }
-                '[' => {
-                    if self.depth == 1 && self.key.take().as_deref() == Some("ranges") {
-                        self.ranges_start = Some(i);
-                        self.legacy = true;
-                    }
-                    self.depth += 1;
-                }
-                '{' => { self.depth += 1; }
-                ']' => {
-                    if self.depth == 2 {
-                        if let Some(start) = self.ranges_start.take() {
-                            let plan: Vec<Value> = serde_json::from_str(&raw[start..i + 1])
-                                .map_err(|e| format!("Invalid range plan: {e}"))?;
-                            self.ranges = Some(plan);
-                            self.geometry_checked = false;
-                            self.checked = None;
-                        }
-                    }
-                    self.depth = self.depth.saturating_sub(1);
-                }
-                '}' => { if self.depth == 1 { self.flat_ready = true; } self.depth = self.depth.saturating_sub(1); }
-                ',' if self.depth == 1 => { self.pending = None; self.key = None; }
-                _ => {}
-            }
-        }
-        self.offset = raw.len();
-        if !self.legacy && self.flat_ready && (self.flat.contains_key("start") || self.flat.contains_key("old_text")) {
-            let plan = vec![Value::Object(self.flat.clone())];
-            if self.ranges.as_ref() != Some(&plan) {
-                self.ranges = Some(plan);
-                self.geometry_checked = false;
-                self.checked = None;
-            }
-        }
-        // Every patch is atomic, regardless of JSON field order or legacy flags.
-        if !self.geometry_checked {
-            if let Some(ranges) = &self.ranges {
-                validate_plan(ranges, None)?;
-                self.geometry_checked = true;
-            }
-        }
-        if let (Some(path), Some(expected)) = (&self.path, &self.expected) {
-            if let Some((checked_path, checked_rev)) = &self.checked {
-                if path != checked_path || expected != checked_rev {
-                    return Err("Path or revision changed during anchored edit generation; reread source.".into());
-                }
-            } else if let Some(ranges) = &self.ranges {
-                // The caller may decline to load sensitive or batch-dependent
-                // source. Geometry is still checked for every planned call.
-                if let Some(text) = load(path)? {
-                    validate_revision(&text, expected)?;
-                    if ranges[0].get("old_text").is_none() { validate_plan(ranges, Some(&text))?; }
-                }
-                self.checked = Some((path.clone(), expected.clone()));
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,23 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn revision_bound_single_patch_accepts_out_of_order_fields() {
-        let text = "same\nsame\nkeep\n";
-        let args = json!({"revision":revision(text),"ranges":[{"start":2}],"texts":["changed"]});
-        let raw = format!(r#"{{"texts":["changed"],"ranges":[{{"start":2}}],"path":"a.rs","revision":"{}"}}"#, revision(text));
-        let mut check = Preflight::default();
-        for (i,c) in raw.char_indices() {
-            check.scan(&raw[..i+c.len_utf8()], |_|Ok(Some(text.to_owned()))).unwrap();
-        }
-        let patch = apply(text,&args,1024).unwrap();
-        assert_eq!(patch.text,"same\nchanged\nkeep\n");
-        assert_eq!(patch.accepted,vec![1]);
-        assert!(apply("changed\nsame\nkeep\n",&args,1024).is_err());
-        assert!(updated(text,&patch.text,&args,4096).contains("Updated source anchors"));
-    }
-
-    #[test]
-    fn flat_patch_validates_stream_and_rejects_stale_or_mixed_forms() {
+    fn flat_semantic_proposal_rejects_stale_or_mixed_forms() {
         let text = "a\nb\nc\n";
         let args = json!({"revision":revision(text),"start":2,"end":3,"text":"new"});
         assert_eq!(apply(text,&args,1024).unwrap().text,"a\nnew\n");
@@ -674,19 +476,10 @@ mod tests {
         let mut mixed = args.clone();
         mixed["ranges"] = json!([{"start":1}]);
         assert!(apply(text,&mixed,1024).is_err());
-        let raw = format!(r#"{{"path":"a.rs","revision":"{}","start":2,"end":3,"text":"new"}}"#,revision(text));
-        let mut check = Preflight::default();
-        for (i,c) in raw.char_indices() {
-            check.scan(&raw[..i+c.len_utf8()], |_|Ok(Some(text.to_owned()))).unwrap();
-        }
-        let bad = format!(r#"{{"path":"a.rs","revision":"{}","start":3,"end":2,"text":"#,revision(text));
-        assert!(Preflight::default().scan(&bad, |_|Ok(Some(text.to_owned()))).is_err());
-        let bad = format!(r#"{{"path":"a.rs","revision":"{}","start":"1:00000000","text":"#,revision(text));
-        assert!(Preflight::default().scan(&bad, |_|Ok(Some(text.to_owned()))).is_err());
     }
 
     #[test]
-    fn exact_patch_repairs_missing_brace_without_duplicate_lines() {
+    fn semantic_proposal_repairs_missing_brace_without_duplicate_lines() {
         let before = ".hero {\r\n    position: relative;\r\n    overflow: hidden;\r\n\r\n.hero-content {\r\n}\r\n";
         let args = json!({"revision":revision(before),"old_text":"    position: relative;\n    overflow: hidden;","text":"    position: relative;\n    overflow: hidden;\n}"});
         let patch = apply(before,&args,4096).unwrap();
@@ -698,22 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn indentation_mismatch_recovers_exact_candidate_without_mutating_source() {
-        let before = "  <div>\r\n      <img alt=\"cat\">\r\n  </div>\r\n";
-        let args = json!({"revision":revision(before),"old_text":"<img alt=\"cat\">","text":"<img alt=\"dancing cat\">"});
-        assert!(apply(before,&args,1024).is_err());
-        let hint = patch_recovery(before,&args).unwrap();
-        assert!(hint.contains("lines 2-2"));
-        assert!(hint.contains(&serde_json::to_string("      <img alt=\"cat\">").unwrap()));
-        let corrected = json!({"revision":revision(before),"start":2,"old_text":"      <img alt=\"cat\">","text":"      <img alt=\"dancing cat\">"});
-        assert_eq!(apply(before,&corrected,1024).unwrap().text,"  <div>\r\n      <img alt=\"dancing cat\">\r\n  </div>\r\n");
-        let ambiguous = "  <img alt=\"cat\">\n    <img alt=\"cat\">\n";
-        assert!(patch_recovery(ambiguous,&args).unwrap().contains("ambiguous"));
-        assert!(patch_recovery("unrelated\n",&args).is_none());
-    }
-
-    #[test]
-    fn exact_patch_rejects_wrong_or_ambiguous_source() {
+    fn semantic_proposal_rejects_wrong_or_ambiguous_source() {
         let before = "same\nsame\nkeep\n";
         let mut args = json!({"revision":revision(before),"old_text":"same","text":"new"});
         assert!(apply(before,&args,1024).err().unwrap().contains("ambiguous"));
@@ -784,7 +562,7 @@ mod tests {
         assert_eq!(apply("",&args,1024).unwrap().text,"new");
     }
     #[test]
-    fn multiple_or_missing_patches_are_rejected_even_with_legacy_partial_flag() {
+    fn semantic_proposals_require_exactly_one_change() {
         let text = "a\nb\nc\n";
         for args in [
             json!({"revision":revision(text),"allow_partial":true,"ranges":[{"start":1},{"start":3}],"texts":["A","C"]}),
@@ -795,26 +573,6 @@ mod tests {
             assert!(apply(text,&args,1024).err().unwrap().contains("Exactly one patch"));
         }
     }
-    #[test]
-    fn preflight_rejects_anchor_before_new_text() {
-        let text = "a\n";
-        let raw = format!(r#"{{"allow_partial":false,"path":"a.rs","revision":"{}","ranges":[{{"start":"1:00000000"}}],"texts":["#, revision(text));
-        let mut check = Preflight::default();
-        assert!(check.scan(&raw, |_|Ok(Some(text.to_owned()))).is_err());
-    }
-
-    #[test]
-    fn preflight_rejects_multiple_ranges_before_replacement_generation() {
-        let text = "a\nb\nc\n";
-        for suffix in ["",r#","allow_partial":true"#] {
-            let raw = format!(r#"{{"path":"a.rs","revision":"{}"{suffix},"ranges":[{{"start":1}},{{"start":3}}]"#,revision(text));
-            let mut check = Preflight::default();
-            assert!(check.scan(&raw, |_|Ok(Some(text.to_owned()))).unwrap_err().contains("Exactly one patch"));
-            let mut batch = Preflight::default();
-            assert!(batch.scan(&raw, |_|Ok(None)).unwrap_err().contains("Exactly one patch"));
-        }
-    }
-
     #[test]
     fn search_returns_anchors_and_skips_sensitive_paths() {
         let dir = std::env::temp_dir().join(format!("agenthera-search-{}", crate::history::new_id()));
@@ -831,13 +589,5 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn preflight_handles_characterwise_streaming() {
-        let text = "hello\n";
-        let raw = format!(r#"{{"path":"a.rs","revision":"{}","ranges":[{{"start":"{}"}}],"texts":["quoted \" and 😀"]}}"#, revision(text), anchor(1,text));
-        let mut check = Preflight::default();
-        for (i,c) in raw.char_indices() {
-            check.scan(&raw[..i+c.len_utf8()], |_|Ok(Some(text.to_owned()))).unwrap();
-        }
-    }
+
 }
