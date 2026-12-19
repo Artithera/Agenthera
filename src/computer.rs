@@ -5,15 +5,18 @@ use crate::screenshot::Preview;
 use crate::window::{self, NativeWindow};
 use image::{Rgb, RgbImage};
 use serde_json::Value;
+#[cfg(target_os = "linux")]
+use std::ffi::{c_char, c_ulong, CStr, CString};
 use std::{
     ffi::{c_int, c_void},
     ptr,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use std::ffi::{c_char, c_ulong, CStr, CString};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Monitor {
@@ -489,7 +492,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     let requested_window = args.get("window_id").and_then(Value::as_str);
     if action == "windows" {
         if requested_window.is_some() || args.get("monitor").is_some_and(|value| !value.is_null()) {
-            return Err("Do not pass window_id or monitor when enumerating application windows.".into());
+            return Err(
+                "Do not pass window_id or monitor when enumerating application windows.".into(),
+            );
         }
         let windows = window::enumerate(desktop_origin)?;
         return Ok((window_report(&windows), None));
@@ -497,24 +502,36 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
 
     let window_target = match action {
         "window" => {
-            let id = requested_window.ok_or("action=window requires window_id from action=windows.")?;
+            let id =
+                requested_window.ok_or("action=window requires window_id from action=windows.")?;
             if args.get("monitor").is_some_and(|value| !value.is_null()) {
                 return Err("Do not pass monitor when selecting an application window.".into());
             }
             let target = window::focus(id, desktop_origin)?;
-            *shared.selected_window.lock().map_err(|_| "Computer selected window state unavailable.")? = Some(id.to_owned());
+            *shared
+                .selected_window
+                .lock()
+                .map_err(|_| "Computer selected window state unavailable.")? = Some(id.to_owned());
             Some(target)
         }
         "monitors" | "overview" => {
             if requested_window.is_some() {
-                return Err("Do not pass window_id for a desktop wide action. Omit it to leave application scoped mode.".into());
+                return Err(
+                    "Do not pass window_id for a desktop wide action. Omit it to leave application scoped mode.".into(),
+                );
             }
-            *shared.selected_window.lock().map_err(|_| "Computer selected window state unavailable.")? = None;
+            *shared
+                .selected_window
+                .lock()
+                .map_err(|_| "Computer selected window state unavailable.")? = None;
             None
         }
         _ => {
-            let selected = shared.selected_window.lock()
-                .map_err(|_| "Computer selected window state unavailable.")?.clone();
+            let selected = shared
+                .selected_window
+                .lock()
+                .map_err(|_| "Computer selected window state unavailable.")?
+                .clone();
             match (selected, requested_window) {
                 (Some(selected), Some(requested)) if selected != requested => {
                     return Err(format!("A different application window is selected. Call computer(action=\"window\", window_id=\"{requested}\") before switching targets."));
@@ -528,21 +545,30 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         }
     };
     if window_target.is_some() && args.get("monitor").is_some_and(|value| !value.is_null()) {
-        return Err("Do not pass monitor while an application window is selected. Call action=monitors first to switch to desktop mode.".into());
+        return Err(
+            "Do not pass monitor while an application window is selected. Call action=monitors first to switch to desktop mode.".into(),
+        );
     }
     if window_target.is_none() {
-        shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
+        shared
+            .viewports
+            .lock()
+            .map_err(|_| "Computer viewport state unavailable.")?
             .retain_monitors(&monitors);
-        shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?
+        shared
+            .capture_history
+            .lock()
+            .map_err(|_| "Computer screenshot history unavailable.")?
             .retain_monitors(&monitors);
     }
     let monitor = match window_target.as_ref() {
         Some(window) => window_monitor(window),
         None => select_monitor(&monitors, args, action)?,
     };
-    let target_label = window_target.as_ref().map(|window| {
-        format!("application window '{}' ({})", window.title, window.id)
-    }).unwrap_or_else(|| format!("monitor {}", monitor.index));
+    let target_label = window_target
+        .as_ref()
+        .map(|window| format!("application window '{}' ({})", window.title, window.id))
+        .unwrap_or_else(|| format!("monitor {}", monitor.index));
     let mut frame = shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
         .current(&monitor)?;
     let settle_ms = settle_delay_ms(action, args)?;
@@ -845,15 +871,39 @@ fn window_report(windows: &[NativeWindow]) -> String {
     if windows.is_empty() {
         return "No application windows with usable bounds were detected. Use action=monitors for desktop wide inspection or refresh the window list after opening the target app.".into();
     }
-    let entries = windows.iter().take(80).enumerate().map(|(index, window)| {
-        let title: String = window.title.chars().filter(|character| !character.is_control()).take(120).collect();
-        let process: String = window.process.chars().filter(|character| !character.is_control()).take(80).collect();
-        format!(
-            "{}. window_id={} | {} | {} | PID {} | bounds ({}, {}) {}x{}{}",
-            index + 1, window.id, title, process, window.pid, window.x, window.y,
-            window.width, window.height, if window.minimized { " | minimized" } else { "" }
-        )
-    }).collect::<Vec<_>>().join("\n");
+    let entries = windows
+        .iter()
+        .take(80)
+        .enumerate()
+        .map(|(index, window)| {
+            let title: String = window
+                .title
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(120)
+                .collect();
+            let process: String = window
+                .process
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(80)
+                .collect();
+            format!(
+                "{}. window_id={} | {} | {} | PID {} | bounds ({}, {}) {}x{}{}",
+                index + 1,
+                window.id,
+                title,
+                process,
+                window.pid,
+                window.x,
+                window.y,
+                window.width,
+                window.height,
+                if window.minimized { " | minimized" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
         "Detected {} top level application window(s), ordered approximately from front to back. Each window_id is session scoped. Select the exact target with computer(action=\"window\", window_id=...). This foregrounds it and attaches a screenshot of its own client area; include that same window_id on subsequent screenshot, view and input actions. Only the first 80 windows are listed.\n{}",
         windows.len(), entries
@@ -1553,7 +1603,8 @@ mod tests {
                 512,
                 320,
                 (-1280, -100)
-            ).unwrap(),
+            )
+            .unwrap(),
             (640, 400)
         );
         assert_eq!(target.name, "window:0xabc/42");
