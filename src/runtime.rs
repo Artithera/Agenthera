@@ -800,6 +800,7 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
     let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).redirects(0).build();
     let start = Instant::now();
     let mut ready = false;
+    let mut verifying_model = false;
     while !stopped(stop) {
         if let Some(code) = process.0.try_wait().map_err(|e| e.to_string())? {
             let hint = if mtp && !ready { " If the runtime does not support draft-mtp, update llama.cpp or disable MTP in Inference." } else { "" };
@@ -808,7 +809,10 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
         if !ready {
             if start.elapsed() > Duration::from_secs(300) { return Err("Model load timed out. See runtime logs.".into()); }
             if http.get(&format!("{base}/health")).call().is_ok() {
-                report_progress(events, 8, "The server is responding. Checking its authenticated model endpoint and confirming the selected model is ready for requests.");
+                if !verifying_model {
+                    report_progress(events, 8, "The server is responding. Checking its authenticated model endpoint and confirming the selected model is ready for requests.");
+                    verifying_model = true;
+                }
                 // Check that the server requires our key before trusting the ephemeral port.
                 let denied = matches!(http.get(&format!("{base}/v1/models")).call(), Err(ureq::Error::Status(401 | 403, _)));
                 if denied {
