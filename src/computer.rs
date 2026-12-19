@@ -245,11 +245,11 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
     let monitors = enumerate_monitors()?;
-    let monitor = select_monitor(&monitors, args)?;
+    let monitor = select_monitor(&monitors, args, action)?;
     let image_size = monitor.image_size();
     let report = match action {
         "monitors" => format!(
-            "Detected {} active display monitor(s). The attached screenshot shows monitor {}. Use a returned monitor index for subsequent screenshots and pointer actions. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
+            "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
             monitors.len(), monitor.index, monitor_report(&monitors)
         ),
         "overview" => {
@@ -342,10 +342,17 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
     Ok((report, preview))
 }
 
-fn select_monitor(monitors: &[Monitor], args: &Value) -> Result<Monitor, String> {
+fn select_monitor(monitors: &[Monitor], args: &Value, action: &str) -> Result<Monitor, String> {
     let default = monitors.iter().find(|monitor| monitor.primary)
         .or_else(|| monitors.first()).ok_or("No active display monitors were detected.")?;
+    let requires_explicit_target = !matches!(action, "monitors" | "overview");
     let index = match args.get("monitor") {
+        None | Some(Value::Null) if requires_explicit_target && monitors.len() > 1 => {
+            return Err(format!(
+                "Multiple active monitors were detected. Pass monitor: N explicitly for this {action} action; do not fall back to the primary display. Available monitors:\\n{}",
+                monitor_report(monitors)
+            ));
+        }
         None | Some(Value::Null) => default.index,
         Some(value) => {
             let value = value.as_u64().ok_or("monitor must be a nonnegative monitor index.")?;
@@ -882,14 +889,29 @@ mod tests{
     }
 
     #[test]
-    fn monitor_selection_defaults_to_primary_and_accepts_explicit_index() {
+    fn monitor_selection_requires_explicit_target_when_multiple_displays_are_active() {
         let monitors = order_monitors(vec![
             Monitor { index: 0, name: "secondary".into(), x: -1920, y: 0, width: 1920, height: 1080, primary: false },
             Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true },
         ]).unwrap();
-        assert_eq!(select_monitor(&monitors, &serde_json::json!({})).unwrap().name, "primary");
-        assert_eq!(select_monitor(&monitors, &serde_json::json!({"monitor":1})).unwrap().name, "secondary");
-        assert!(select_monitor(&monitors, &serde_json::json!({"monitor":9})).is_err());
+
+        // Enumeration and overview may use the primary screenshot by default.
+        assert_eq!(select_monitor(&monitors, &serde_json::json!({}), "monitors").unwrap().name, "primary");
+        assert_eq!(select_monitor(&monitors, &serde_json::json!({}), "overview").unwrap().name, "primary");
+
+        // Every subsequent visual/input action must identify the intended display.
+        for action in ["screenshot", "click", "move", "drag", "scroll", "type", "keypress", "wait"] {
+            let error = select_monitor(&monitors, &serde_json::json!({}), action).unwrap_err();
+            assert!(error.contains("Pass monitor: N"), "{action}: {error}");
+        }
+        assert_eq!(select_monitor(&monitors, &serde_json::json!({"monitor":1}), "screenshot").unwrap().name, "secondary");
+        assert_eq!(select_monitor(&monitors, &serde_json::json!({"monitor":0}), "click").unwrap().name, "primary");
+        assert!(select_monitor(&monitors, &serde_json::json!({"monitor":9}), "click").is_err());
+
+        let single = order_monitors(vec![
+            Monitor { index: 7, name: "only".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true },
+        ]).unwrap();
+        assert_eq!(select_monitor(&single, &serde_json::json!({}), "click").unwrap().name, "only");
     }
 
     #[test]
