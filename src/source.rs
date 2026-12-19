@@ -277,23 +277,6 @@ impl SourceTransition {
         let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x,y)| x == y).count();
         Self { old: revision(before), new: revision(after), old_lines: a.len(), new_lines: b.len(), prefix, suffix }
     }
-    pub(crate) fn from_output(output: &str) -> Option<Self> {
-        // The transition is metadata immediately after the edit summary,
-        // never a line copied from source or an arbitrary command result.
-        let raw = output.lines().nth(1)?.strip_prefix("[Source transition: ")?.strip_suffix(']')?;
-        let t: Self = serde_json::from_str(raw).ok()?;
-        if t.old_lines == 0 || t.new_lines == 0 || t.prefix > t.old_lines.min(t.new_lines)
-            || t.suffix > t.old_lines.min(t.new_lines).saturating_sub(t.prefix) { return None; }
-        Some(t)
-    }
-    pub(crate) fn map_line(&self, line: usize) -> Option<usize> {
-        if line == 0 || line > self.old_lines { return None; }
-        if line <= self.prefix { return Some(line); }
-        if line > self.old_lines - self.suffix {
-            return Some(self.new_lines - (self.old_lines - line));
-        }
-        None
-    }
     fn feedback(&self) -> String {
         let meta = serde_json::to_string(self).expect("source transition is serializable");
         let mut note = format!("\n[Source transition: {meta}]\nCurrent revision: {}. Previously read exact source in unchanged ranges remains usable with this revision; copy old_text from earlier reads without rereading. ", self.new);
