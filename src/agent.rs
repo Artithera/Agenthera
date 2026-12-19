@@ -500,7 +500,7 @@ fn tools() -> Vec<Value> {
             json!({"programs":{"type":"array","items":{"type":"string"},"maxItems":20}}), &["programs"]),
         tool("read_command_output", "Read retained command logs from this turn without rerunning. Search literal text or page by line number.",
             json!({"id":{"type":"integer","description":"Output ID from run_command."},"query":{"type":"string","description":"Optional case-insensitive literal."},"start_line":{"type":"integer","minimum":1}}), &["id"]),
-        tool("screenshot", "Render HTML; required after website edits. Reports layout and CSS checks. Inspect pixels even on failure. expect_text: independent visible phrases separated by newlines, not tags. Fix unintended overflow.",
+        tool("screenshot", "Render HTML; required after website edits. Inspect the attached screenshot even when an assertion fails. For expect_text, put each independent visible phrase on its own literal newline; a single-line value is one contiguous phrase, not a word list. Example: Goby\\nAbout Me\\nProjects. A captured image with a failed text assertion is not a passing verification: inspect the image, correct the assertion or page based on evidence, then recapture. Fix unintended overflow.",
             screenshot::schema(), &[]),
     ];
     definitions.extend(utility_tools());
@@ -892,7 +892,7 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
     let mut memory = None;
     let mut boot_context = String::new();
     if config.semantic.is_none() {
-        messages[0]["content"] = json!(format!("{}\nInventory is partial; verify missing paths. After edits run tests and smoke checks. Website edits require screenshot of existing HTML, inspect attached pixels. Exit zero is not visual evidence. CSS checks are structural; text assertions match independent visible phrases, not source bytes. Failed assertions do not imply failed writes. Fix overflow and test interactions separately. New evidence overrides team advice.",
+        messages[0]["content"] = json!(format!("{}\nInventory is partial; verify missing paths. After edits run tests and smoke checks. Website edits require a screenshot of existing HTML and inspection of its attached pixels, including when a check fails. Exit zero is not visual evidence. CSS checks are structural. For screenshot expect_text, put each independent visible phrase on its own literal newline (for example, \"Goby\\nAbout Me\\nProjects\"); a single-line value is one contiguous phrase, not a list of words. A captured screenshot with a failed text assertion is not a passing verification: inspect the image and diagnostic, correct the assertion or page based on evidence, and recapture. A separate command test does not clear a failed screenshot assertion. Do not claim rendering or text verification unless the screenshot reports \"Render smoke check passed.\" Failed assertions do not imply failed writes. Fix overflow and test interactions separately. New evidence overrides team advice.",
             messages[0]["content"].as_str().unwrap_or("")));
         status(tx, "Inspecting current workspace before inference");
         let inventory = workspace_inventory_limited(&root, cancel, (capacity as usize / 2).clamp(512, 8192))?;
@@ -2049,6 +2049,7 @@ struct Verification {
     smoked: bool,
     web_changed: bool,
     rendered: bool,
+    text_assertion_pending: bool,
     reminded: bool,
 }
 
@@ -2082,6 +2083,11 @@ impl Verification {
             self.rendered = self.smoked && result.image.is_some();
             if args["expect_text"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                 self.tested = result.success;
+                if result.success {
+                    self.text_assertion_pending = false;
+                } else if output.contains("rendered text assertion failed:") {
+                    self.text_assertion_pending = true;
+                }
             } else if self.web_changed && result.success && self.rendered {
                 // Baseline render and asset checks apply to inline CSS and
                 // HTML-only pages too. Do not manufacture a text assertion.
@@ -2092,6 +2098,9 @@ impl Verification {
 
     fn missing(&self) -> Option<&'static str> {
         if !self.changed { return None; }
+        if self.text_assertion_pending {
+            return Some("passing screenshot text assertion (correct the expected phrase or rendered content, then capture again)");
+        }
         if self.web_changed && !self.rendered { return Some("successful browser screenshot of the HTML entry page (call screenshot; CLI verification is insufficient)"); }
         match (self.tested, self.smoked) {
             (true, true) => None,
@@ -2402,6 +2411,13 @@ fn format_tool_error(name: &str, error: &str) -> String {
     if name == "computer" && is_stale_application_window_error(error) {
         return format!(
             "Error: {error}\n[Agenthera tool failure: tool=computer; category=not_found. {STALE_APPLICATION_WINDOW_RECOVERY}]"
+        );
+    }
+    if name == "screenshot"
+        && error.starts_with("Screenshot captured; rendered text assertion failed:")
+    {
+        return format!(
+            "Error: {error}\n[Agenthera tool failure: tool=screenshot; category=execution. The browser captured the page, but the requested visible-text assertion did not pass. Inspect the attached screenshot and diagnostic. A single-line expect_text is one contiguous phrase; use a literal newline between independent snippets (for example: Goby\\nAbout Me\\nProjects). If the screenshot visibly contains the labels, correct only the assertion and recapture. Change page content only when the screenshot shows it is missing. A separate command test does not clear this failed assertion. Do not claim verification until a later screenshot reports Render smoke check passed.]"
         );
     }
     let category = tool_error_category(error);
@@ -4794,7 +4810,7 @@ mod tests {
             success: false, image: Some(vec![("Screenshot".into(), screenshot::Preview::test_image())]),
         });
         assert!(state.rendered && state.smoked && !state.tested);
-        assert_eq!(state.missing(), Some("tests"));
+        assert_eq!(state.missing(), Some("passing screenshot text assertion (correct the expected phrase or rendered content, then capture again)"));
     }
 
     #[test]
@@ -6214,6 +6230,103 @@ mod tests {
     }
 
     #[test]
+    fn failed_screenshot_text_assertion_requires_a_passing_recapture_even_after_tests() {
+        let root = Path::new(".");
+        let mut verification = Verification {
+            changed: true,
+            web_changed: true,
+            ..Default::default()
+        };
+        let failed_screenshot = ToolJob {
+            id: "screenshot-failed".into(),
+            name: "screenshot".into(),
+            args: Ok(json!({
+                "path": "index.html",
+                "expect_text": "Goby Software Engineer About Me Projects Philosophy Contact"
+            })),
+            activity_id: 1,
+        };
+        let failed_result = JobResult {
+            message: json!({
+                "role": "tool",
+                "content": "Error: Screenshot captured; rendered text assertion failed: expected text missing."
+            }),
+            success: false,
+            image: Some(Vec::new()),
+        };
+        verification.record(root, &failed_screenshot, &failed_result);
+        assert!(verification.rendered, "the browser did capture an image");
+        assert!(
+            verification.smoked,
+            "the captured render is distinct from its text assertion"
+        );
+        assert!(verification.text_assertion_pending);
+
+        let command_test = ToolJob {
+            id: "test".into(),
+            name: "run_command".into(),
+            args: Ok(json!({"purpose": "test"})),
+            activity_id: 2,
+        };
+        let passing_test = JobResult {
+            message: json!({"role": "tool", "content": "Exit: exit code: 0"}),
+            success: true,
+            image: None,
+        };
+        verification.record(root, &command_test, &passing_test);
+        assert!(verification.tested);
+        assert_eq!(
+            verification.missing(),
+            Some("passing screenshot text assertion (correct the expected phrase or rendered content, then capture again)")
+        );
+
+        let visual_only = ToolJob {
+            id: "screenshot-visual-only".into(),
+            name: "screenshot".into(),
+            args: Ok(json!({"path": "index.html"})),
+            activity_id: 3,
+        };
+        let passing_visual = JobResult {
+            message: json!({"role": "tool", "content": "Render smoke check passed."}),
+            success: true,
+            image: Some(Vec::new()),
+        };
+        verification.record(root, &visual_only, &passing_visual);
+        assert!(
+            verification.text_assertion_pending,
+            "omitting expect_text must not waive a failed assertion"
+        );
+
+        let passing_assertion = ToolJob {
+            id: "screenshot-passed".into(),
+            name: "screenshot".into(),
+            args: Ok(json!({
+                "path": "index.html",
+                "expect_text": "Goby\nAbout Me\nProjects"
+            })),
+            activity_id: 4,
+        };
+        let passing_assertion_result = JobResult {
+            message: json!({"role": "tool", "content": "Render smoke check passed. Rendered text assertion passed."}),
+            success: true,
+            image: Some(Vec::new()),
+        };
+        verification.record(root, &passing_assertion, &passing_assertion_result);
+        assert!(!verification.text_assertion_pending);
+        assert_eq!(verification.missing(), None);
+    }
+
+    #[test]
+    fn screenshot_text_assertion_failures_include_specific_recovery() {
+        let error = "Screenshot captured; rendered text assertion failed: expected text missing.";
+        let formatted = format_tool_error("screenshot", error);
+        assert!(formatted.contains("single-line expect_text is one contiguous phrase"));
+        assert!(formatted.contains("Inspect the attached screenshot"));
+        assert!(formatted.contains("A separate command test does not clear this failed assertion"));
+        assert!(formatted.contains("Render smoke check passed"));
+    }
+
+    #[test]
     fn continuation_overlap_deduplicates_short_replayed_complete_lines() {
         assert_eq!(continuation_overlap("if ready {\n}\n", "}\nelse {"), 2);
         assert_eq!(continuation_overlap("<section>\n</p>\n", "</p>\nnext"), 5);
@@ -6240,6 +6353,15 @@ mod tests {
         assert!(!names.contains("edit_file") && !names.contains("apply_patch"));
         assert!(!names.contains("apply_anchored"));
         assert_eq!(names.contains("live_edit"), cfg!(windows));
+        let screenshot = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "screenshot")
+            .unwrap();
+        let screenshot_description = screenshot["function"]["description"].as_str().unwrap();
+        assert!(screenshot_description.contains("single-line value is one contiguous phrase"));
+        assert!(screenshot_description.contains(
+            "A captured image with a failed text assertion is not a passing verification"
+        ));
         if cfg!(windows) {
             let live_edit = tools
                 .iter()

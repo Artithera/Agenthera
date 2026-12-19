@@ -46,6 +46,15 @@ Existing-file changes use the streamed `live_edit` transaction. Its default `aut
 - Duplicate-block validation rejects a repeated declaration-bearing block only when it actually occurs more often in the candidate than in the original. A newly added declaration appearing once is valid.
 - A failed or cancelled live edit restores the on-disk source; only a validated candidate is committed.
 
+## Website screenshot verification
+
+Website edits are verified with the built-in browser screenshot tool. The screenshot can be captured even when a visible-text assertion fails; that image is retained for inspection, but the failed assertion remains unresolved.
+
+- `expect_text` checks normalized visible text across the whole document, including content below the viewport.
+- Each independent expected phrase must be separated by a literal newline. A single-line value is one contiguous phrase, not a list of words. For example, use `Goby\nAbout Me\nProjects` to check three labels independently.
+- When an assertion fails, inspect the attached screenshot and missing-phrase diagnostic before editing source. Correct malformed expectations when the image already shows the content; change the page only when the image supports that diagnosis.
+- A later command test or screenshot without `expect_text` does not clear a failed text assertion. Capture again with a passing assertion before reporting complete verification.
+
 ## Budgets
 
 A turn is bounded by:
