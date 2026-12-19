@@ -75,7 +75,19 @@ pub struct ReviewRequest<'a> {
 }
 
 pub fn spawn(request: ReviewRequest<'_>) -> Result<ResultData, String> {
-    let ReviewRequest { config, root, program, args, objective, cwd, local, execution_plan, cancel, id, events } = request;
+    let ReviewRequest {
+        config,
+        root,
+        program,
+        args,
+        objective,
+        cwd,
+        local,
+        execution_plan,
+        cancel,
+        id,
+        events,
+    } = request;
     if cancel.load(Ordering::Relaxed) { return Err("Task cancelled.".into()); }
     let payload = json!({
         "objective": crate::context::excerpt(objective, 3000),
