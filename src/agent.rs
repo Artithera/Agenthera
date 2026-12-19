@@ -5708,7 +5708,7 @@ mod tests {
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
         assert!(description.contains("app-scoped client area"));
-        assert!(description.contains("monitor: N on subsequent screenshot, view and input actions"));
+        assert!(description.contains("Required for target discovery and all screenshot, view and input actions on multi-display systems"));
         assert!(description.contains("latest full target screenshot for the selected monitor"));
         assert!(description.contains("Zoom is visual-only"));
         assert!(description.contains("post-action screenshot"));
