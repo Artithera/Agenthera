@@ -314,12 +314,43 @@ impl EmbeddingConfig {
     }
 }
 
+mod vector_blob {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(values: &[f32], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let bytes = STANDARD.decode(encoded).map_err(serde::de::Error::custom)?;
+        if bytes.len() % 4 != 0 {
+            return Err(serde::de::Error::custom("Embedding blob has an invalid byte length."));
+        }
+        Ok(bytes.chunks_exact(4).map(|chunk| {
+            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        }).collect())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct VectorRecord {
     archive: String,
     start_line: usize,
     end_line: usize,
     text: String,
+    #[serde(with = "vector_blob")]
     embedding: Vec<f32>,
 }
 
@@ -482,6 +513,13 @@ fn embed_texts(config: &EmbeddingConfig, texts: &[String]) -> Result<Vec<Vec<f32
         .ok_or("Embedding response did not contain a data array.")?;
     if entries.len() != texts.len() {
         return Err(format!("Embedding endpoint returned {} vectors for {} passages.", entries.len(), texts.len()));
+    }
+    let mut indexes = HashSet::new();
+    for entry in &entries {
+        let index = entry["index"].as_u64().ok_or("Embedding response is missing a valid item index.")?;
+        if index >= texts.len() as u64 || !indexes.insert(index) {
+            return Err("Embedding response contains an out-of-range or duplicate item index.".into());
+        }
     }
     entries.sort_by_key(|entry| entry["index"].as_u64().unwrap_or(u64::MAX));
     let mut vectors = Vec::with_capacity(entries.len());
@@ -784,10 +822,10 @@ impl Context {
 
         // Persist the full conversation before changing the in-memory prompt.
         // The runtime system prompt is retained separately and is not archived.
-        let archive_messages = messages[1..].to_vec();
-        let archive_path = save_archive(workspace, identity, &archive_messages)?;
         let embedding = self.embedding.as_ref()
             .ok_or("A vector embedding model is not configured; the full live context was preserved.")?;
+        let archive_messages = messages[1..].to_vec();
+        let archive_path = save_archive(workspace, identity, &archive_messages)?;
         index_archives(workspace, identity, embedding).map_err(|error| {
             format!("Context archive was saved at {archive_path}, but vector indexing failed: {error}. The full live context was preserved; configure a working embedding model and retry.")
         })?;
@@ -898,6 +936,29 @@ mod tests {
             },
             worker,
         )
+    }
+
+    #[test]
+    fn vector_database_serializes_dense_embeddings_compactly() {
+        let record = VectorRecord {
+            archive: "context1-chat.md".into(),
+            start_line: 1,
+            end_line: 10,
+            text: "A retrieved passage".into(),
+            embedding: vec![0.25, -0.5, 0.75],
+        };
+        let encoded = serde_json::to_string(&record).unwrap();
+        assert!(!encoded.contains("[0.25"));
+        let decoded: VectorRecord = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.embedding, record.embedding);
+        assert_eq!(decoded.text, record.text);
+    }
+
+    #[test]
+    fn vector_similarity_uses_normalized_cosine_distance() {
+        assert_eq!(cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]), Some(1.0));
+        assert_eq!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]), Some(0.0));
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), None);
     }
 
     #[test]
