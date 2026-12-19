@@ -2171,24 +2171,33 @@ mod tests {
 
         // A point identified inside the first zoom remains a full-frame click.
         let zoom_local_point = (256, 144);
-        let full_frame_point = (320 + zoom_local_point.0, 180 + zoom_local_point.1);
+        let zoom_frame = ViewportFrame::predicted(first, &monitor);
+        let desktop_point = map_view_image_point(
+            &monitor,
+            first,
+            zoom_frame.image_size,
+            zoom_local_point.0,
+            zoom_local_point.1,
+            (0, 0),
+        ).unwrap();
+        let full_frame_point = map_input_point_to_image(
+            &monitor,
+            base.region,
+            base.image_size,
+            (0, 0),
+            desktop_point,
+        ).unwrap();
+        assert_eq!(full_frame_point, (448, 252));
         assert_eq!(
             map_view_image_point(
                 &monitor,
                 base.region,
                 base.image_size,
-                full_frame_point.0,
-                full_frame_point.1,
+                full_frame_point.0 as i32,
+                full_frame_point.1 as i32,
                 (0, 0),
             ).unwrap(),
-            map_view_image_point(
-                &monitor,
-                first,
-                first.image_size(&monitor),
-                zoom_local_point.0,
-                zoom_local_point.1,
-                (0, 0),
-            ).unwrap()
+            desktop_point
         );
     }
 
