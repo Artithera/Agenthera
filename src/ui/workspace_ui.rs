@@ -452,6 +452,7 @@ impl Agenthera {
                     .id_salt("workspace_agent_tools_content")
                     .max_height(available_height)
                     .min_scrolled_height(available_height)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let tools = self.ide.tools.clone();
