@@ -371,17 +371,10 @@ fn rejected_live_edit_blocks_fallback_for_the_same_file() {
         activity_id: 2,
     };
     let (tx, _rx) = mpsc::sync_channel(16);
-    let results = work
-        .execute(
-            &root,
-            &[patch],
-            &Config::default(),
-            "Change old",
-            &tx,
-            &AtomicBool::new(false),
-            &[],
-        )
-        .unwrap();
+    let config = Config::default();
+    let cancel = AtomicBool::new(false);
+    let context = TurnContext::new(&root, &config, "Change old", &tx, &cancel);
+    let results = work.execute(&context, &[patch], &[]).unwrap();
     assert!(!results[0].success);
     assert!(results[0].message["content"]
         .as_str()

@@ -245,11 +245,11 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
     let monitors = enumerate_monitors()?;
-    let monitor = select_monitor(&monitors, args)?;
+    let monitor = select_monitor(&monitors, args, action)?;
     let image_size = monitor.image_size();
     let report = match action {
         "monitors" => format!(
-            "Detected {} active display monitor(s). The attached screenshot shows monitor {}. Use a returned monitor index for subsequent screenshots and pointer actions. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
+            "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
             monitors.len(), monitor.index, monitor_report(&monitors)
         ),
         "overview" => {
@@ -342,10 +342,17 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
     Ok((report, preview))
 }
 
-fn select_monitor(monitors: &[Monitor], args: &Value) -> Result<Monitor, String> {
+fn select_monitor(monitors: &[Monitor], args: &Value, action: &str) -> Result<Monitor, String> {
     let default = monitors.iter().find(|monitor| monitor.primary)
         .or_else(|| monitors.first()).ok_or("No active display monitors were detected.")?;
+    let requires_explicit_target = !matches!(action, "monitors" | "overview");
     let index = match args.get("monitor") {
+        None | Some(Value::Null) if requires_explicit_target && monitors.len() > 1 => {
+            return Err(format!(
+                "Multiple active monitors were detected. Pass monitor: N explicitly for this {action} action; do not fall back to the primary display. Available monitors:\n{}",
+                monitor_report(monitors)
+            ));
+        }
         None | Some(Value::Null) => default.index,
         Some(value) => {
             let value = value.as_u64().ok_or("monitor must be a nonnegative monitor index.")?;
@@ -384,6 +391,7 @@ fn map_image_point(monitor: &Monitor, image_size: (u32, u32), x: i32, y: i32) ->
     Ok((monitor.x + native_x.min(monitor.width - 1), monitor.y + native_y.min(monitor.height - 1)))
 }
 
+#[cfg(any(windows, test))]
 fn normalize_absolute_coordinate(position: i32, origin: i32, extent: i32) -> Result<i32, String> {
     if extent <= 0 { return Err("Virtual desktop dimensions are invalid.".into()); }
     let offset = i64::from(position) - i64::from(origin);
@@ -683,7 +691,7 @@ fn dimensions() -> Result<(i32,i32),String> {
 }
 
 #[cfg(windows)]
-fn capture(monitor: &Monitor) -> Result<Preview,String> {
+fn capture(monitor: &Monitor) -> Result<Preview, String> {
     let (w,h) = (monitor.width, monitor.height);
     if w <= 0 || h <= 0 || w as u64 * h as u64 > 25_000_000 {
         return Err(format!("Monitor {} capture dimensions exceed the supported limit.", monitor.index));
@@ -714,7 +722,7 @@ fn capture(monitor: &Monitor) -> Result<Preview,String> {
     unsafe { DeleteObject(bmp); DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); }
     if count == 0 { return Err(format!("Reading pixels from monitor {} failed.", monitor.index)); }
     let mut rgb = RgbImage::new(w as u32, h as u32);
-    for (i, pixel) in bytes.chunks_exact(4).enumerate() {
+    for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
         rgb.put_pixel(i as u32 % w as u32, i as u32 / w as u32, Rgb([pixel[2], pixel[1], pixel[0]]));
     }
     Ok(Preview::from_rgb(rgb))
@@ -796,11 +804,8 @@ fn send_inputs(v:&[Input])->Result<(),String>{let n=unsafe{SendInput(v.len() as 
 struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
 #[cfg(windows)]
 #[repr(C)]
+#[derive(Default)]
 struct MonitorInfoExW { size: u32, monitor: WinRect, work: WinRect, flags: u32, device: [u16; 32] }
-#[cfg(windows)]
-impl Default for MonitorInfoExW {
-    fn default() -> Self { Self { size: 0, monitor: WinRect::default(), work: WinRect::default(), flags: 0, device: [0; 32] } }
-}
 #[cfg(windows)]
 #[repr(C)] #[derive(Default)] struct BitmapInfoHeader{size:u32,width:i32,height:i32,planes:u16,bit_count:u16,compression:u32,size_image:u32,x_pels_per_meter:i32,y_pels_per_meter:i32,colors_used:u32,colors_important:u32}
 #[cfg(windows)]
@@ -868,7 +873,7 @@ extern "C"{fn XTestQueryExtension(d:*mut c_void,event:*mut c_int,error:*mut c_in
 fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null());if d.is_null(){Err("Could not connect to X11.".into())}else{Ok(d)}}}
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
     #[test]
     fn monitor_order_puts_primary_first_then_geometry() {
@@ -882,14 +887,70 @@ mod tests{
     }
 
     #[test]
-    fn monitor_selection_defaults_to_primary_and_accepts_explicit_index() {
+    fn monitor_selection_requires_explicit_target_when_multiple_displays_are_active() {
         let monitors = order_monitors(vec![
             Monitor { index: 0, name: "secondary".into(), x: -1920, y: 0, width: 1920, height: 1080, primary: false },
             Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true },
         ]).unwrap();
-        assert_eq!(select_monitor(&monitors, &serde_json::json!({})).unwrap().name, "primary");
-        assert_eq!(select_monitor(&monitors, &serde_json::json!({"monitor":1})).unwrap().name, "secondary");
-        assert!(select_monitor(&monitors, &serde_json::json!({"monitor":9})).is_err());
+
+        // Enumeration and overview may use the primary screenshot by default.
+        assert_eq!(
+            select_monitor(&monitors, &serde_json::json!({}), "monitors")
+                .unwrap()
+                .name,
+            "primary"
+        );
+        assert_eq!(
+            select_monitor(&monitors, &serde_json::json!({}), "overview")
+                .unwrap()
+                .name,
+            "primary"
+        );
+
+        // Every subsequent visual/input action must identify the intended display.
+        for action in [
+            "screenshot",
+            "click",
+            "move",
+            "drag",
+            "scroll",
+            "type",
+            "keypress",
+            "wait",
+        ] {
+            let error = select_monitor(&monitors, &serde_json::json!({}), action).unwrap_err();
+            assert!(error.contains("Pass monitor: N"), "{action}: {error}");
+        }
+        assert_eq!(
+            select_monitor(&monitors, &serde_json::json!({"monitor":1}), "screenshot")
+                .unwrap()
+                .name,
+            "secondary"
+        );
+        assert_eq!(
+            select_monitor(&monitors, &serde_json::json!({"monitor":0}), "click")
+                .unwrap()
+                .name,
+            "primary"
+        );
+        assert!(select_monitor(&monitors, &serde_json::json!({"monitor":9}), "click").is_err());
+
+        let single = order_monitors(vec![Monitor {
+            index: 7,
+            name: "only".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        }])
+        .unwrap();
+        assert_eq!(
+            select_monitor(&single, &serde_json::json!({}), "click")
+                .unwrap()
+                .name,
+            "only"
+        );
     }
 
     #[test]
@@ -901,6 +962,38 @@ mod tests{
         assert_eq!(bottom_right, (638, 1258));
         assert!(bottom_right.0 < monitor.x + monitor.width);
         assert!(bottom_right.1 < monitor.y + monitor.height);
+    }
+
+    #[test]
+    fn second_monitor_screenshot_coordinates_map_to_the_second_display() {
+        let monitors = order_monitors(vec![
+            Monitor {
+                index: 0,
+                name: "primary".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            Monitor {
+                index: 0,
+                name: "secondary".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: false,
+            },
+        ])
+        .unwrap();
+        let secondary =
+            select_monitor(&monitors, &serde_json::json!({"monitor": 1}), "click").unwrap();
+        assert_eq!(secondary.name, "secondary");
+        assert_eq!(
+            map_image_point(&secondary, (1024, 576), 512, 288).unwrap(),
+            (2880, 540)
+        );
     }
 
     #[test]

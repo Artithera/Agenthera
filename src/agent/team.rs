@@ -127,6 +127,13 @@ impl Settings {
 const TURNS_PER_MEMBER: usize = 2;
 const MAX_CONSULTATIONS: usize = 6;
 
+struct InferOptions<'a> {
+    fallback: Option<&'a str>,
+    proposals: &'a str,
+    retry: bool,
+    definitions: &'a [Value],
+}
+
 struct Speaker {
     role: &'static Role,
     peers: Vec<&'static str>,
@@ -592,9 +599,15 @@ impl Team<'_> {
 
     // Each specialist owns its investigation. The ordinary executor retains
     // workspace path validation, web approval, cancellation and activity logs.
-    fn investigate(&self, id: u64, speaker: &Speaker, history: &[Value], fallback: Option<&str>, proposals: &str, retry: bool)
-        -> Result<stream::Completion, String>
-    {
+    fn investigate(
+        &self,
+        id: u64,
+        speaker: &Speaker,
+        history: &[Value],
+        fallback: Option<&str>,
+        proposals: &str,
+        retry: bool,
+    ) -> Result<stream::Completion, String> {
         let budget = self.config.team_settings.research_calls.min(6);
         let mut left = if retry { 0 } else { budget.min(18usize.saturating_sub(self.discussion.research_used.get())) };
         let definitions: Vec<_> = super::tools().into_iter().filter(|t| {
@@ -618,7 +631,17 @@ impl Team<'_> {
             } else if budget > 0 {
                 format!("{proposals}\nInvestigation is complete or its budget is exhausted. Give your conclusion from the evidence; do not request more tools.")
             } else { proposals.to_owned() };
-            let mut c = self.infer(id, speaker, &messages, if seen.is_empty() { fallback } else { None }, &guidance, retry, active)?;
+            let mut c = self.infer(
+                id,
+                speaker,
+                &messages,
+                InferOptions {
+                    fallback: if seen.is_empty() { fallback } else { None },
+                    proposals: &guidance,
+                    retry,
+                    definitions: active,
+                },
+            )?;
             if let Some(n) = c.usage { usage = usage.saturating_add(n); any_usage = true; }
             if let Some(n) = c.completion_tokens { generated = generated.saturating_add(n); any_generated = true; }
             if c.calls.is_empty() || c.interrupted.is_some() || c.discarded_tool_calls || c.length_limited || left == 0 {
@@ -674,9 +697,19 @@ impl Team<'_> {
         }
     }
 
-    fn infer(&self, id: u64, speaker: &Speaker, history: &[Value], fallback: Option<&str>, proposals: &str, retry: bool, definitions: &[Value])
-        -> Result<stream::Completion, String>
-    {
+    fn infer(
+        &self,
+        id: u64,
+        speaker: &Speaker,
+        history: &[Value],
+        options: InferOptions<'_>,
+    ) -> Result<stream::Completion, String> {
+        let InferOptions {
+            fallback,
+            proposals,
+            retry,
+            definitions,
+        } = options;
         let mut messages = history.to_vec();
         messages[0]["content"] = json!(speaker.role.system_prompt(self.config));
         let proposals = format!("{proposals}\n\n{}", speaker.guidance());
