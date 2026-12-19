@@ -1969,10 +1969,22 @@ mod tests {
 
     #[test]
     fn pointer_movement_duration_scales_with_distance_and_is_bounded() {
-        assert_eq!(pointer_movement_duration((0, 0), (1, 1)), Duration::from_millis(80));
-        assert_eq!(pointer_movement_duration((0, 0), (500, 0)), Duration::from_millis(80));
-        assert_eq!(pointer_movement_duration((0, 0), (1_000, 0)), Duration::from_millis(160));
-        assert_eq!(pointer_movement_duration((0, 0), (5_000, 0)), Duration::from_millis(360));
+        assert_eq!(
+            pointer_movement_duration((0, 0), (1, 1)),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            pointer_movement_duration((0, 0), (500, 0)),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            pointer_movement_duration((0, 0), (1_000, 0)),
+            Duration::from_millis(160)
+        );
+        assert_eq!(
+            pointer_movement_duration((0, 0), (5_000, 0)),
+            Duration::from_millis(360)
+        );
     }
     #[test]
     fn capture_region_validation_rejects_empty_overflowing_and_out_of_bounds_rectangles() {
