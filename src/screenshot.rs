@@ -255,6 +255,13 @@ impl Preview {
     }
 }
 
+// Bound editor previews to the largest screenshot dimensions accepted by the capture tool.
+const MAX_EDITOR_SCREENSHOT_WIDTH: u32 = 2560;
+const MAX_EDITOR_SCREENSHOT_HEIGHT: u32 = 4096;
+const MAX_EDITOR_SCREENSHOT_PIXELS: u64 = 2560 * 4096;
+const MAX_EDITOR_SCREENSHOT_ENCODED_BYTES: usize = 24 * 1024 * 1024;
+const MAX_EDITOR_SCREENSHOT_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+
 // Bounded local preview; encoded pixels never enter text tool results.
 // Keep dimensions in debug exports but omit the potentially private pixels.
 #[derive(Clone, Serialize, Deserialize)]
@@ -267,22 +274,32 @@ pub(crate) struct ScreenshotArtifact {
 
 impl ScreenshotArtifact {
     pub(crate) fn valid_size(&self) -> bool {
-        (1..=1024).contains(&self.width) && (1..=1024).contains(&self.height)
+        self.width > 0
+            && self.height > 0
+            && self.width <= MAX_EDITOR_SCREENSHOT_WIDTH
+            && self.height <= MAX_EDITOR_SCREENSHOT_HEIGHT
+            && u64::from(self.width) * u64::from(self.height) <= MAX_EDITOR_SCREENSHOT_PIXELS
     }
 
     pub(crate) fn color_image(&self) -> Result<egui::ColorImage, String> {
-        if !self.valid_size() { return Err("Invalid saved screenshot dimensions.".into()); }
+        if !self.valid_size() {
+            return Err("Invalid saved screenshot dimensions.".into());
+        }
         let encoded = self.jpeg.as_ref().ok_or("Screenshot pixels not retained.")?;
-        if encoded.len() > 4 * 1024 * 1024 { return Err("Saved screenshot exceeds size limit.".into()); }
+        if encoded.len() > MAX_EDITOR_SCREENSHOT_ENCODED_BYTES {
+            return Err("Saved screenshot exceeds size limit.".into());
+        }
         let bytes = STANDARD.decode(encoded).map_err(|_| "Invalid saved screenshot encoding.")?;
         let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Jpeg);
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(1024);
-        limits.max_image_height = Some(1024);
-        limits.max_alloc = Some(8 * 1024 * 1024);
+        limits.max_image_width = Some(MAX_EDITOR_SCREENSHOT_WIDTH);
+        limits.max_image_height = Some(MAX_EDITOR_SCREENSHOT_HEIGHT);
+        limits.max_alloc = Some(MAX_EDITOR_SCREENSHOT_DECODE_BYTES);
         reader.limits(limits);
         let rgb = reader.decode().map_err(|e| format!("Saved screenshot decoding: {e}"))?.into_rgb8();
-        if rgb.dimensions() != (self.width, self.height) { return Err("Saved screenshot dimensions do not match.".into()); }
+        if rgb.dimensions() != (self.width, self.height) {
+            return Err("Saved screenshot dimensions do not match.".into());
+        }
         Ok(egui::ColorImage::from_rgb([self.width as usize, self.height as usize], &rgb))
     }
 }
@@ -1190,6 +1207,30 @@ mod tests {
         assert!(output.contains("startup failed token=[preview token]"));
         assert!(!output.contains("private-token"));
         assert!(output.len() <= 4100);
+    }
+
+    #[test]
+    fn workspace_screenshot_artifacts_support_standard_capture_dimensions() {
+        let preview =
+            Preview::from_rgb_native(RgbImage::from_pixel(1280, 800, image::Rgb([36, 48, 64])));
+        let artifact = preview.artifact().unwrap();
+
+        assert!(artifact.valid_size());
+        let image = artifact.color_image().unwrap();
+        assert_eq!(image.resolution(), [1280, 800]);
+    }
+
+    #[test]
+    fn workspace_screenshot_artifacts_reject_dimensions_beyond_capture_limits() {
+        for (width, height) in [(2561, 800), (1280, 4097), (4096, 4096), (0, 800)] {
+            let artifact = ScreenshotArtifact {
+                width,
+                height,
+                jpeg: Some(String::new()),
+            };
+            assert!(!artifact.valid_size(), "{width}x{height}");
+            assert!(artifact.color_image().is_err());
+        }
     }
 
     #[test]

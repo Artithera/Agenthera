@@ -1510,8 +1510,8 @@ impl Agenthera {
                                 let spacing = if chat.avatars { ui.spacing().item_spacing.x } else { 0.0 };
                                 let max_bubble = (width * 0.76).min((width - avatar - spacing).max(1.0));
                                 let bubble = message_bubble_width(ui, &message.text, max_bubble);
-                                ui.horizontal_top(|ui| {
-                                    ui.add_space((width - bubble - avatar - spacing * 2.0).max(0.0));
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    if chat.avatars { self.profile.show(ui, avatar); }
                                     ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
                                         ui.set_width(bubble);
                                         ui.set_max_width(bubble);
@@ -1520,7 +1520,6 @@ impl Agenthera {
                                             render_message(ui, &mut self.markdown, &message.text);
                                         });
                                     });
-                                    if chat.avatars { self.profile.show(ui, avatar); }
                                 });
                             } else if compact_tool {
                                 let card_width = (width * 0.82).max(width.min(240.0));
@@ -3027,6 +3026,122 @@ pub(crate) mod ui_test_support {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn user_avatar_sits_immediately_right_of_right_aligned_message() {
+        let ctx = egui::Context::default();
+        let spacing = 8.0;
+        let mut avatar = None;
+        let mut bubble = None;
+        let mut row_bounds = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                let row = ui.allocate_ui_with_layout(
+                    Vec2::new(800.0, 48.0),
+                    Layout::right_to_left(Align::Min),
+                    |ui| {
+                        avatar = Some(
+                            ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover())
+                                .0,
+                        );
+                        bubble = Some(
+                            ui.allocate_exact_size(Vec2::new(300.0, 48.0), egui::Sense::hover())
+                                .0,
+                        );
+                    },
+                );
+                row_bounds = Some(row.response.rect);
+            },
+        );
+        output.textures_delta.clear();
+
+        let avatar = avatar.unwrap();
+        let bubble = bubble.unwrap();
+        assert!(bubble.right() <= avatar.left());
+        assert!((avatar.left() - bubble.right() - spacing).abs() < 1.0);
+        assert!((avatar.right() - row_bounds.unwrap().right()).abs() < 1.0);
+    }
+
+    #[test]
+    fn user_message_row_keeps_avatar_optional_and_fits_narrow_rows() {
+        let ctx = egui::Context::default();
+        let mut bubble = None;
+        let mut avatar = None;
+        let mut row_bounds = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(200.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let row = ui.allocate_ui_with_layout(
+                    Vec2::new(200.0, 48.0),
+                    Layout::right_to_left(Align::Min),
+                    |ui| {
+                        avatar = Some(
+                            ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover())
+                                .0,
+                        );
+                        bubble = Some(
+                            ui.allocate_exact_size(Vec2::new(160.0, 48.0), egui::Sense::hover())
+                                .0,
+                        );
+                    },
+                );
+                row_bounds = Some(row.response.rect);
+            },
+        );
+        output.textures_delta.clear();
+
+        let avatar = avatar.unwrap();
+        let bubble = bubble.unwrap();
+        let row_bounds = row_bounds.unwrap();
+        assert!(bubble.left() >= row_bounds.left());
+        assert!((avatar.left() - bubble.right() - 8.0).abs() < 1.0);
+        assert!(avatar.right() <= row_bounds.right());
+
+        // With avatars disabled, the same right-to-left layout anchors the bubble
+        // directly against the right edge without reserving avatar space.
+        let mut bubble_only = None;
+        let mut hidden_row_bounds = None;
+        let mut hidden_output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let row = ui.allocate_ui_with_layout(
+                    Vec2::new(200.0, 48.0),
+                    Layout::right_to_left(Align::Min),
+                    |ui| {
+                        bubble_only = Some(
+                            ui.allocate_exact_size(Vec2::new(160.0, 48.0), egui::Sense::hover())
+                                .0,
+                        );
+                    },
+                );
+                hidden_row_bounds = Some(row.response.rect);
+            },
+        );
+        hidden_output.textures_delta.clear();
+        assert!((bubble_only.unwrap().right() - hidden_row_bounds.unwrap().right()).abs() < 1.0);
+    }
 
     #[test]
     fn interface_symbols_have_glyphs() {

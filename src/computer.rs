@@ -26,6 +26,20 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(any(windows, test))]
+const CONTROL_OVERLAY_COLOR_RGB: [u8; 3] = [0x7B, 0x4A, 0xC6];
+
+#[cfg(any(windows, test))]
+fn control_overlay_bgra(alpha: u8) -> [u8; 4] {
+    let premultiply = |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
+    [
+        premultiply(CONTROL_OVERLAY_COLOR_RGB[2]),
+        premultiply(CONTROL_OVERLAY_COLOR_RGB[1]),
+        premultiply(CONTROL_OVERLAY_COLOR_RGB[0]),
+        alpha,
+    ]
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Monitor {
     index: usize,
@@ -2729,13 +2743,8 @@ fn create_control_overlay_windows(monitors: &[Monitor]) -> Result<(), String> {
                 if alpha == 0 {
                     continue;
                 }
-                let premultiply =
-                    |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
                 let offset = (y as usize * width as usize + x as usize) * 4;
-                buffer[offset] = premultiply(185);
-                buffer[offset + 1] = premultiply(105);
-                buffer[offset + 2] = premultiply(255);
-                buffer[offset + 3] = alpha;
+                buffer[offset..offset + 4].copy_from_slice(&control_overlay_bgra(alpha));
             }
         }
         let destination = OverlayPoint {
@@ -3317,6 +3326,13 @@ fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null())
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computer_control_overlay_uses_requested_purple_hex_color() {
+        assert_eq!(CONTROL_OVERLAY_COLOR_RGB, [0x7B, 0x4A, 0xC6]);
+        assert_eq!(control_overlay_bgra(255), [0xC6, 0x4A, 0x7B, 255]);
+        assert_eq!(control_overlay_bgra(0), [0, 0, 0, 0]);
+    }
 
     #[cfg(windows)]
     #[test]

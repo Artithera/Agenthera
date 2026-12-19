@@ -4,7 +4,7 @@
 //! Workspace navigation, source tabs and the interface's small vector icons.
 use super::{highlighted_job, BG, BORDER, CARD, GREEN, MUTED, PURPLE, RED, SIDE, TEXT};
 use crate::live_edit::{Begin, Change, Progress, Status, Strategy};
-use eframe::egui::{self, Color32, FontId, Frame, Rect, RichText, Stroke, Vec2};
+use eframe::egui::{self, Align, Color32, FontId, Frame, Layout, Rect, RichText, Stroke, Vec2};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -309,7 +309,6 @@ pub(super) fn action_icon(
 
 pub(super) struct Workspace {
     pub section: Section,
-    pub tools_expanded: bool,
     pub tool_detail: Option<String>,
     pub tools: Vec<(String, String)>,
     pub branch: Option<String>,
@@ -342,7 +341,6 @@ impl Default for Workspace {
         });
         Self {
             section: Section::Workspace,
-            tools_expanded: false,
             tool_detail: None,
             tools,
             branch: None,
@@ -405,6 +403,7 @@ enum Tab {
 
 struct ImageTab {
     id: u64,
+    revision: String,
     title: String,
     image: egui::ColorImage,
     texture: Option<egui::TextureHandle>,
@@ -412,6 +411,7 @@ struct ImageTab {
 
 struct ComputerPreviewTab {
     id: u64,
+    revision: String,
     title: String,
     screens: Vec<ComputerPreviewImage>,
 }
@@ -766,6 +766,7 @@ impl Editor {
             .collect();
         let preview = ComputerPreviewTab {
             id: u64::MAX,
+            revision: crate::history::new_id(),
             title: "Computer Use · Latest".into(),
             screens,
         };
@@ -785,13 +786,20 @@ impl Editor {
     pub fn open_image(&mut self, id: u64, title: String, image: egui::ColorImage) {
         if let Some(index) = self.tabs.iter().position(|tab| matches!(tab, Tab::Image(existing) if existing.id == id)) {
             if let Tab::Image(existing) = &mut self.tabs[index] {
+                existing.revision = crate::history::new_id();
                 existing.title = title;
                 existing.image = image;
                 existing.texture = None;
             }
             self.selected = Some(index);
         } else {
-            self.tabs.push(Tab::Image(ImageTab { id, title, image, texture: None }));
+            self.tabs.push(Tab::Image(ImageTab {
+                id,
+                revision: crate::history::new_id(),
+                title,
+                image,
+                texture: None,
+            }));
             self.selected = Some(self.tabs.len() - 1);
         }
         self.notice.clear();
@@ -1108,7 +1116,7 @@ impl Editor {
             let per_screen_width = (viewport.x / count as f32).clamp(320.0, 1600.0);
             let max_height = (viewport.y - 24.0).max(1.0);
             egui::ScrollArea::both()
-                .id_salt(("computer-preview", preview.id))
+                .id_salt(("computer-preview", &preview.revision))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
@@ -1116,7 +1124,7 @@ impl Editor {
                             let [width, height] = screen.image.resolution();
                             if screen.texture.is_none() {
                                 screen.texture = Some(ui.ctx().load_texture(
-                                    format!("computer-preview-{}-{index}", preview.id),
+                                    format!("computer-preview-{}-{index}", preview.revision),
                                     screen.image.clone(),
                                     egui::TextureOptions::LINEAR,
                                 ));
@@ -1131,17 +1139,19 @@ impl Editor {
                                 .corner_radius(6)
                                 .inner_margin(8)
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(&screen.label).size(12.0).color(MUTED));
-                                    let original = Vec2::new(width as f32, height as f32);
-                                    let scale = (per_screen_width / original.x.max(1.0))
-                                        .min(max_height / original.y.max(1.0))
-                                        .min(1.0);
-                                    ui.image((texture.id(), original * scale));
-                                    ui.label(
-                                        RichText::new(format!("{width} × {height}"))
-                                            .size(11.0)
-                                            .color(MUTED),
-                                    );
+                                    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                        ui.label(RichText::new(&screen.label).size(12.0).color(MUTED));
+                                        let original = Vec2::new(width as f32, height as f32);
+                                        let scale = (per_screen_width / original.x.max(1.0))
+                                            .min(max_height / original.y.max(1.0))
+                                            .min(1.0);
+                                        ui.image((texture.id(), original * scale));
+                                        ui.label(
+                                            RichText::new(format!("{width} × {height}"))
+                                                .size(11.0)
+                                                .color(MUTED),
+                                        );
+                                    });
                                 });
                         }
                     });
@@ -1159,7 +1169,7 @@ impl Editor {
             });
             ui.separator();
             let texture = image.texture.get_or_insert_with(|| ui.ctx().load_texture(
-                format!("editor-image-{}", image.id),
+                format!("editor-image-{}-{}", image.id, image.revision),
                 image.image.clone(),
                 egui::TextureOptions::LINEAR,
             ));
@@ -1168,7 +1178,7 @@ impl Editor {
             let scale = (available.x.max(1.0) / original.x.max(1.0))
                 .min(available.y.max(1.0) / original.y.max(1.0))
                 .min(1.0);
-            egui::ScrollArea::both().id_salt(("editor-image", image.id))
+            egui::ScrollArea::both().id_salt(("editor-image", &image.revision))
                 .auto_shrink([false, false]).show(ui, |ui| {
                     ui.centered_and_justified(|ui| {
                         ui.image((texture.id(), original * scale));
@@ -1552,11 +1562,42 @@ mod tests {
         assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
             if tab.id == 41 && tab.title == "Screenshot 41.png" && tab.image.resolution() == [2, 3]));
 
+        let first_revision = match &editor.tabs[editor.selected.unwrap()] {
+            Tab::Image(tab) => tab.revision.clone(),
+            _ => unreachable!(),
+        };
         let replacement = egui::ColorImage::new([4, 2], vec![Color32::BLACK; 8]);
         editor.open_image(41, "Screenshot 41.png".into(), replacement);
         assert_eq!(editor.tab_count(), initial_count + 1);
-        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
-            if tab.id == 41 && tab.image.resolution() == [4, 2] && tab.texture.is_none()));
+        assert!(
+            matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
+                if tab.id == 41 && tab.image.resolution() == [4, 2] && tab.texture.is_none()
+                    && tab.revision != first_revision)
+        );
+    }
+
+    #[test]
+    fn workspace_editor_opens_full_size_screenshot_artifacts() {
+        let preview = crate::screenshot::Preview::from_rgb_native(image::RgbImage::from_pixel(
+            1280,
+            800,
+            image::Rgb([36, 48, 64]),
+        ));
+        let image = preview.artifact().unwrap().color_image().unwrap();
+        let mut editor = Editor::default();
+
+        editor.open_image(42, "Screenshot 42.png".into(), image);
+
+        assert_eq!(editor.tab_count(), 1);
+        assert_eq!(editor.selected_path(), None);
+        assert!(!editor.dirty());
+        assert!(matches!(
+            &editor.tabs[editor.selected.unwrap()],
+            Tab::Image(tab)
+                if tab.id == 42
+                    && tab.title == "Screenshot 42.png"
+                    && tab.image.resolution() == [1280, 800]
+        ));
     }
 
     #[test]
@@ -1569,6 +1610,10 @@ mod tests {
             ("Monitor 1 · Portrait".into(), second),
         ]);
         let count = editor.tab_count();
+        let first_revision = match &editor.tabs[editor.selected.unwrap()] {
+            Tab::ComputerPreview(tab) => tab.revision.clone(),
+            _ => unreachable!(),
+        };
         assert_eq!(count, 1);
         assert!(
             matches!(&editor.tabs[editor.selected.unwrap()], Tab::ComputerPreview(tab)
@@ -1587,7 +1632,8 @@ mod tests {
                 if tab.id == u64::MAX
                     && tab.screens.len() == 1
                     && tab.screens[0].image.resolution() == [8, 5]
-                    && tab.screens[0].texture.is_none())
+                    && tab.screens[0].texture.is_none()
+                    && tab.revision != first_revision)
         );
     }
 
