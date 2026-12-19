@@ -250,7 +250,7 @@ fn archive_markdown(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let safe_name = identity.chat_name.replace('\r', " ").replace('\n', " ");
+    let safe_name = identity.chat_name.replace(['\r', '\n'], " ");
     let mut output = format!(
         "# Conversation context archive\n\n- Chat: {safe_name}\n- Archive: {filename}\n- Created (Unix): {now}\n- Snapshot: {snapshot}\n- Messages: {}\n",
         messages.len()
@@ -493,9 +493,10 @@ mod vector_blob {
                 "Embedding blob has an invalid byte length.",
             ));
         }
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        let (chunks, _) = bytes.as_chunks::<4>();
+        Ok(chunks
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
             .collect())
     }
 }
@@ -948,8 +949,7 @@ pub(crate) fn read_archive_range(
     }
     let byte_limit = (capacity as usize * 3).clamp(2_048, 24_000);
     let mut output = format!("{archive} · lines {start}-{end} of {}\n", lines.len());
-    let mut current_line = start;
-    for line in &lines[start - 1..end] {
+    for (current_line, line) in (start..).zip(lines[start - 1..end].iter()) {
         let entry = format!("{current_line:>6} | {line}\n");
         if output.len() + entry.len() > byte_limit {
             output.push_str(
@@ -958,7 +958,6 @@ pub(crate) fn read_archive_range(
             break;
         }
         output.push_str(&entry);
-        current_line += 1;
     }
     Ok(output)
 }

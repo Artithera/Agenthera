@@ -986,92 +986,65 @@ impl Agenthera {
         let elapsed = request.started.elapsed();
         let typical = typical_request_duration(&self.recent_request_durations);
         let remaining = request_eta(typical, elapsed);
-        let fraction = request_progress_fraction(typical, elapsed);
-        let progress_label = match (typical, remaining) {
-            (Some(_), Some(eta)) => {
-                format!("Estimated request progress · ETA {}", format_duration(eta))
-            }
-            (Some(duration), None) => format!(
-                "Past recent typical duration · median {}",
-                format_duration(duration)
-            ),
-            (None, _) => {
-                "Calibrating request timing · ETA available after two completed requests".into()
-            }
-        };
-
+        let sample_count = self.recent_request_durations.len().min(5);
         let output = self
             .live_answer
             .or(self.live_reasoning)
             .and_then(|index| self.sessions[self.selected].messages.get(index))
             .and_then(|message| message.meter.label(false));
-        let context = format!(
-            "Prompt ~{} / {} context tokens · estimated",
-            request.prompt_tokens, request.context_capacity
-        );
 
-        let width = ui.available_width().min(720.0);
-        centered(ui, width, |ui| {
-            Frame::default()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(8)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(format!(
-                                "Model request {} / {}",
-                                request.round, request.max_rounds
-                            ))
-                            .strong()
-                            .color(PURPLE),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            muted(ui, &request.model);
-                        });
-                    });
-                    ui.label(RichText::new(&request.phase).color(TEXT).strong());
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_height(8.0)
-                            .animate(true)
-                            .text(progress_label),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        muted(ui, format!("Elapsed · {}", format_duration(elapsed)));
-                        ui.separator();
-                        muted(
-                            ui,
-                            format!(
-                                "Round budget · {} of {} used",
-                                request.round, request.max_rounds
-                            ),
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        muted(ui, context);
-                        if let Some(output) = output {
-                            ui.separator();
-                            muted(ui, format!("Live output · {output}"));
-                        } else {
-                            ui.separator();
-                            muted(ui, "Waiting for first output token");
-                        }
-                    });
-                    if let (Some(duration), Some(eta)) = (typical, remaining) {
-                        muted(
-                            ui,
-                            format!(
-                                "ETA is based on the median of {} previous model requests ({})",
-                                self.recent_request_durations.len().min(5),
-                                format_duration(duration.saturating_sub(eta)),
-                            ),
-                        );
-                    }
-                });
+        ui.vertical_centered(|ui| {
+            ui.spinner();
+            ui.add_space(4.0);
+            muted(
+                ui,
+                format!(
+                    "Model request {} of {} · {}",
+                    request.round, request.max_rounds, request.model
+                ),
+            );
+            ui.label(RichText::new(&request.phase).color(TEXT).strong());
+            muted(
+                ui,
+                format!(
+                    "Elapsed · {} · Prompt estimate · ~{} of {} context tokens",
+                    format_duration(elapsed),
+                    request.prompt_tokens,
+                    request.context_capacity
+                ),
+            );
+            if let Some(output) = output {
+                muted(ui, format!("Live output · {output}"));
+            } else {
+                muted(ui, "Waiting for the first output token from the inference server");
+            }
+
+            match (typical, remaining) {
+                (Some(median), Some(eta)) => muted(
+                    ui,
+                    format!(
+                        "Estimated remaining · {} · median of {} recent completed requests · typical duration {}",
+                        format_duration(eta),
+                        sample_count,
+                        format_duration(median)
+                    ),
+                ),
+                (Some(median), None) => muted(
+                    ui,
+                    format!(
+                        "Still waiting beyond the recent median duration of {} · based on {} completed requests",
+                        format_duration(median),
+                        sample_count
+                    ),
+                ),
+                (None, _) => muted(
+                    ui,
+                    format!(
+                        "Timing calibration · {} completed request sample(s); an ETA becomes available after at least two",
+                        self.recent_request_durations.len()
+                    ),
+                ),
+            };
         });
     }
 
@@ -1270,7 +1243,7 @@ impl Agenthera {
                     self.context_used = used; self.context_capacity = capacity;
                     self.context_estimated = estimated; self.compactions = compactions;
                 },
-                Event::ContextArchived { archive: _ } => {
+                Event::ContextArchived => {
                     let session = &mut self.sessions[self.selected];
                     session.archived_through = session.messages.len();
                     self.mark_history(self.selected, true);
@@ -2149,12 +2122,6 @@ fn typical_request_duration(samples: &VecDeque<Duration>) -> Option<Duration> {
 
 fn request_eta(typical: Option<Duration>, elapsed: Duration) -> Option<Duration> {
     typical.and_then(|duration| duration.checked_sub(elapsed))
-}
-
-fn request_progress_fraction(typical: Option<Duration>, elapsed: Duration) -> f32 {
-    typical.map_or(0.18, |duration| {
-        (elapsed.as_secs_f64() / duration.as_secs_f64().max(0.001)).clamp(0.02, 0.98) as f32
-    })
 }
 
 fn send_modifiers(ctrl_enter: bool, modifiers: egui::Modifiers) -> bool {
@@ -3532,26 +3499,6 @@ mod activity_tests {
         assert_eq!(
             request_eta(Some(Duration::from_secs(20)), Duration::from_secs(25)),
             None
-        );
-    }
-
-    #[test]
-    fn request_progress_fraction_is_bounded_and_calibrates_without_samples() {
-        assert_eq!(
-            request_progress_fraction(None, Duration::from_secs(12)),
-            0.18
-        );
-        assert_eq!(
-            request_progress_fraction(Some(Duration::from_secs(20)), Duration::ZERO),
-            0.02
-        );
-        assert_eq!(
-            request_progress_fraction(Some(Duration::from_secs(20)), Duration::from_secs(10)),
-            0.5
-        );
-        assert_eq!(
-            request_progress_fraction(Some(Duration::from_secs(20)), Duration::from_secs(60)),
-            0.98
         );
     }
 

@@ -103,8 +103,8 @@ jobs:
 
           rustfmt +nightly-2026-12-18 --check --edition 2021 --unstable-features --file-lines "$FILE_LINES" "${files[@]}"
 
-      - name: Clippy
-        run: cargo +stable clippy --locked --all-targets
+      - name: Clippy (warnings denied)
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
 
       - name: Test
         run: cargo +stable test --locked

@@ -238,9 +238,7 @@ pub enum Event {
         estimated: bool,
         compactions: u32,
     },
-    ContextArchived {
-        archive: String,
-    },
+    ContextArchived,
     WorkspaceChanged(Option<PathBuf>),
     Approval {
         title: String,
@@ -1061,7 +1059,7 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
         } else { String::new() };
         if context.count() != before {
             if let Some(archive) = context.last_archive() {
-                let _ = tx.send(Event::ContextArchived { archive: archive.to_owned() });
+                let _ = tx.send(Event::ContextArchived);
                 status(tx, format!("Context archive #{} indexed at {archive}; the live prompt now retains system instructions, the current objective and an archive reference.", context.count()));
             }
         }
@@ -5993,8 +5991,10 @@ mod tests {
         let first = make_job("first", "click", 637);
         let same = make_job("same", "click", 637);
         let different = make_job("different", "click", 638);
-        let mut work = TurnWork::default();
-        work.last_computer_click = TurnWork::computer_click_key(&first);
+        let mut work = TurnWork {
+            last_computer_click: TurnWork::computer_click_key(&first),
+            ..TurnWork::default()
+        };
         assert!(work.repeated_computer_click(&same).is_some());
         assert!(work.repeated_computer_click(&different).is_none());
 
