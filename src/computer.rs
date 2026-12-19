@@ -2091,6 +2091,89 @@ mod tests {
     }
 
     #[test]
+    fn os_pointer_readback_roundtrips_scaled_monitor_coordinates() {
+        let monitor = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            primary: true,
+        };
+        let region = CaptureRegion::full(&monitor).unwrap();
+        let image_size = region.image_size(&monitor);
+        let target = (320, 180);
+        let desktop = map_view_image_point(
+            &monitor, region, image_size, target.0, target.1, (0, 0)
+        ).unwrap();
+        assert_eq!(
+            map_input_point_to_image(&monitor, region, image_size, (0, 0), desktop),
+            Some((target.0 as u32, target.1 as u32))
+        );
+        assert_eq!(
+            map_input_point_to_image(&monitor, region, image_size, (0, 0), (-1, 10)),
+            None
+        );
+    }
+
+    #[test]
+    fn os_pointer_readback_roundtrips_nested_crops_without_coordinate_drift() {
+        let monitor = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            primary: true,
+        };
+        let full = CaptureRegion::full(&monitor).unwrap();
+        let first = image_rect_to_region(&monitor, full, full.image_size(&monitor), 320, 180, 640, 360).unwrap();
+        let second = image_rect_to_region(&monitor, first, first.image_size(&monitor), 256, 144, 256, 144).unwrap();
+        let image_size = second.image_size(&monitor);
+        assert_eq!(image_size, (384, 216));
+
+        for target in [(0, 0), (1, 1), (128, 72), (383, 215)] {
+            let desktop = map_view_image_point(
+                &monitor, second, image_size, target.0, target.1, (0, 0)
+            ).unwrap();
+            assert_eq!(
+                map_input_point_to_image(&monitor, second, image_size, (0, 0), desktop),
+                Some((target.0 as u32, target.1 as u32)),
+                "pointer mapping drifted at screenshot point {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn os_pointer_readback_roundtrips_negative_origin_application_windows() {
+        let window = NativeWindow {
+            id: "0xabc/42".into(),
+            title: "Editor".into(),
+            process: "editor".into(),
+            pid: 42,
+            x: -1280,
+            y: -100,
+            width: 1280,
+            height: 800,
+            minimized: false,
+        };
+        let target = window_monitor(&window);
+        let region = CaptureRegion::full(&target).unwrap();
+        let image_size = region.image_size(&target);
+        let desktop_origin = (0, 0);
+        let screenshot_point = (640, 400);
+        let desktop = map_view_image_point(
+            &target, region, image_size, screenshot_point.0, screenshot_point.1, desktop_origin
+        ).unwrap();
+        assert_eq!(
+            map_input_point_to_image(&target, region, image_size, desktop_origin, desktop),
+            Some((640, 400))
+        );
+    }
+
+    #[test]
     fn virtual_desktop_absolute_mouse_mapping_handles_origins_edges_and_single_pixel_axes() {
         assert_eq!(normalize_absolute_coordinate(-1920, -1920, 4480).unwrap(), 0);
         assert_eq!(normalize_absolute_coordinate(2559, -1920, 4480).unwrap(), 65_535);
