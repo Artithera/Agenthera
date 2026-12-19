@@ -1118,13 +1118,17 @@ impl Editor {
                     ui.horizontal_top(|ui| {
                         for (index, screen) in preview.screens.iter_mut().enumerate() {
                             let [width, height] = screen.image.resolution();
-                            let texture = screen.texture.get_or_insert_with(|| {
-                                ui.ctx().load_texture(
+                            if screen.texture.is_none() {
+                                screen.texture = Some(ui.ctx().load_texture(
                                     format!("computer-preview-{}-{index}", preview.id),
                                     screen.image.clone(),
                                     egui::TextureOptions::LINEAR,
-                                )
-                            });
+                                ));
+                            }
+                            let texture = screen
+                                .texture
+                                .as_ref()
+                                .expect("computer preview texture was initialized");
                             Frame::default()
                                 .fill(BG)
                                 .stroke(Stroke::new(1.0, BORDER))
