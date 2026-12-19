@@ -180,6 +180,7 @@ struct Shared {
     selected_window: Arc<Mutex<Option<String>>>,
     window_refresh_required: Arc<Mutex<bool>>,
     monitor_inventory_required: Arc<Mutex<bool>>,
+    stitched_frame_available: Arc<Mutex<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -476,6 +477,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
         monitor_inventory_required: Arc::new(Mutex::new(true)),
+        stitched_frame_available: Arc::new(Mutex::new(false)),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -846,6 +848,9 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
                 let width = parse("width")?;
                 let height = parse("height")?;
                 let rectangle = if coordinate_space == "stitched" {
+                    if !*shared.stitched_frame_available.lock().map_err(|_| "Stitched screenshot state unavailable.")? {
+                        return Err("Stitched view coordinates are only valid while the initial all-monitor composite is still the latest screenshot.".into());
+                    }
                     if base.region != CaptureRegion::full(&monitor)?
                         || base.image_size != (monitor.width as u32, monitor.height as u32) {
                         return Err("Stitched view coordinates are only valid against the initial stitched monitors image.".into());
@@ -1134,6 +1139,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             "\nThe OS pointer is outside this target viewport or its position could not be read; no pointer marker is shown.".into()
         }
     };
+    *shared.stitched_frame_available.lock().map_err(|_| "Stitched screenshot state unavailable.")? = false;
     let report = format!("{report}{coordinate_frame}{pointer_note}");
     let report = if settle_ms > 0 {
         format!("{report}\nWaited {settle_ms} ms for the interface to settle before capturing the post action screenshot.")
@@ -1192,6 +1198,7 @@ fn capture_stitched_monitors(
     let report = format!("Detected {} active displays and stitched them into ONE virtual-desktop screenshot ({}x{} image pixels; native desktop origin=({}, {}), size={}x{}). Each monitor's rectangle in the stitched image is listed below. Gaps between displays are dark empty space. To click from this initial stitched image, pass the target monitor index and coordinate_space=\"stitched\"; Agenthera converts composite coordinates to that monitor's native coordinates. The first subsequent action that captures a monitor replaces this composite with that monitor's ordinary screenshot.\n{}",
         monitors.len(), stitched.image_size.0, stitched.image_size.1, stitched.desktop_origin.0, stitched.desktop_origin.1,
         stitched.native_size.0, stitched.native_size.1, details.join("\n"));
+    *shared.stitched_frame_available.lock().map_err(|_| "Stitched screenshot state unavailable.")? = true;
     Ok((report, vec![("Stitched desktop · all monitors".into(), preview)]))
 }
 
@@ -1794,6 +1801,9 @@ fn point(
         else { (parse(x)?, parse(y)?) }
     } else { (parse(x)?, parse(y)?) };
     let screenshot = if coordinate_space == "stitched" {
+        if !*shared.stitched_frame_available.lock().map_err(|_| "Stitched screenshot state unavailable.")? {
+            return Err("Stitched coordinates are only valid while the initial all-monitor composite is still the latest screenshot. Use the current monitor screenshot coordinates.".into());
+        }
         if frame.region != CaptureRegion::full(monitor)? || frame.image_size != (monitor.width as u32, monitor.height as u32) {
             return Err("Stitched coordinates are only valid against the initial stitched monitors image. Use the latest monitor screenshot coordinates or recapture monitors.".into());
         }
