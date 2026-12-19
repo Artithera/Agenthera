@@ -134,6 +134,25 @@ pub(crate) struct Plan {
     end: usize,
 }
 
+fn explicitly_requests_full_rewrite(instruction: &str) -> bool {
+    let instruction = instruction.to_ascii_lowercase();
+    let rewrite_action = [
+        "rewrite", "replace", "rebuild", "redesign", "recreate", "start over",
+    ]
+    .iter()
+    .any(|action| instruction.contains(action));
+    let whole_file_scope = [
+        "entire file", "whole file", "entire document", "whole document",
+        "entire source", "whole source", "entire stylesheet", "whole stylesheet",
+        "entire script", "whole script", "entire page", "whole page",
+        "all file contents", "all document contents", "all source contents",
+        "all of the file", "all of the document",
+    ]
+    .iter()
+    .any(|scope| instruction.contains(scope));
+    rewrite_action && whole_file_scope
+}
+
 impl Plan {
     /// Reserve room for instructions and output. Large files use a bounded
     /// original line window, optionally selected by the calling agent.
@@ -161,6 +180,9 @@ impl Plan {
             "auto" | "incremental" => Strategy::Incremental,
             "full" if !whole => return Err(
                 "Full editing requires an unbounded complete-file rewrite with no selected line range. Use incremental editing for localized changes.".into(),
+            ),
+            "full" if !explicitly_requests_full_rewrite(instruction) => return Err(
+                "Full strategy requires the instruction to explicitly request rewriting the entire file or document. Use auto/incremental for additions, modifications, and other localized changes.".into(),
             ),
             "full" if original.len() <= FULL_REWRITE_MAX_BYTES => Strategy::Full,
             "full" => return Err(format!(
@@ -639,7 +661,7 @@ fn has_new_duplicate_declaration_block(original: &str, working: &str) -> bool {
 
     let before = counts(original);
     counts(working).into_iter().any(|(block, count)| {
-        count > before.get(&block).copied().unwrap_or(0)
+        count > 1 && count > before.get(&block).copied().unwrap_or(0)
     })
 }
 
@@ -966,7 +988,12 @@ mod tests {
     use super::*;
 
     fn buffer(source: &str, strategy: &str) -> Buffer {
-        let plan = Plan::new(source, strategy, 8192, "change source", None, None).unwrap();
+        let instruction = if strategy == "full" {
+            "Rewrite the entire document"
+        } else {
+            "change source"
+        };
+        let plan = Plan::new(source, strategy, 8192, instruction, None, None).unwrap();
         Buffer::new(
             1,
             PathBuf::from("example.txt"),
@@ -1268,15 +1295,40 @@ mod tests {
             "fn run() {}\n",
             "full",
             8192,
-            "Change the function",
+            "Rewrite the entire file",
             Some(1),
             Some(1),
         )
         .unwrap_err();
         assert!(localized.contains("no selected line range"));
 
+        let partial_instruction = Plan::new(
+            "fn run() {}\n",
+            "full",
+            8192,
+            "Add a helper function and update the existing one",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(partial_instruction.contains("explicitly request rewriting the entire file"));
+
         let auto = Plan::new(&small, "auto", 8192, "Rewrite the entire document", None, None).unwrap();
         assert_eq!(auto.strategy, Strategy::Incremental);
+    }
+
+    #[test]
+    fn new_javascript_declarations_are_not_mistaken_for_duplicate_blocks() {
+        let original = "document.addEventListener('DOMContentLoaded', function() {\n});\n";
+        let working = concat!(
+            "document.addEventListener('DOMContentLoaded', function() {\n",
+            "    const cursor = document.createElement('div');\n",
+            "    const animateCursor = function() { requestAnimationFrame(animateCursor); };\n",
+            "    const typeWriter = function() { headerTitle.textContent = 'Goby'; };\n",
+            "});\n",
+        );
+        assert!(!has_new_duplicate_declaration_block(original, working));
+        validate_candidate(Path::new("script.js"), original, working).unwrap();
     }
 
     #[test]
