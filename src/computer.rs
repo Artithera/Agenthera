@@ -582,7 +582,7 @@ fn stale_application_window_error(error: &str) -> bool {
 
 fn require_initial_monitor_inventory(action: &str, required: bool) -> Result<(), String> {
     if required && action != "monitors" {
-        Err("A display inventory and full-screen screenshots are required at the start of every Computer Use session. The next action must be computer(action=\"monitors\") without a monitor argument. This captures every active display as a separate native-resolution image in one capture set. Inspect every display before choosing an application window.".into())
+        Err("A display inventory and full-screen screenshot are required at the start of every Computer Use session. The next action must be computer(action=\"monitors\") without a monitor argument. This captures every active display into one composite image, with each display reduced to 25% of its native width and height. Inspect the entire desktop before choosing an application window.".into())
     } else {
         Ok(())
     }
@@ -631,7 +631,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     let requested_window = args.get("window_id").and_then(Value::as_str);
     if action == "monitors" && monitor_inventory_required {
         if !capture_all_monitors_by_default(args) {
-            return Err("The first monitors action must omit monitor so Agenthera can capture every active display as separate native-resolution images in one capture set. Select an individual monitor only after this initial capture.".into());
+            return Err("The first monitors action must omit monitor so Agenthera can capture every active display in one composite desktop image at 25% width and height per display. Select an individual monitor only after this initial capture.".into());
         }
         if requested_window.is_some() {
             return Err("Do not pass window_id for a desktop-wide action.".into());
@@ -1188,12 +1188,15 @@ fn capture_all_monitors(
             y.saturating_add(desktop_origin.1),
         )
     });
-    let mut captures = Vec::with_capacity(monitors.len());
+    let desktop_left = monitors.iter().map(|monitor| i64::from(monitor.x)).min().unwrap();
+    let desktop_top = monitors.iter().map(|monitor| i64::from(monitor.y)).min().unwrap();
+    let mut displays = Vec::with_capacity(monitors.len());
     let mut details = Vec::with_capacity(monitors.len());
+
     for monitor in monitors {
         check(shared)?;
         let region = CaptureRegion::full(monitor)?;
-        let mut preview = capture(monitor, region, desktop_origin)?;
+        let preview = capture(monitor, region, desktop_origin)?;
         let frame = ViewportFrame {
             region,
             image_size: preview.dimensions(),
@@ -1208,23 +1211,62 @@ fn capture_all_monitors(
             .lock()
             .map_err(|_| "Computer screenshot history unavailable.")?
             .record(monitor.clone(), region);
-        if let Some((cursor_x, cursor_y)) = cursor {
-            let local_x = cursor_x - monitor.x;
-            let local_y = cursor_y - monitor.y;
-            if local_x >= 0
-                && local_y >= 0
-                && local_x < monitor.width
-                && local_y < monitor.height
-            {
-                preview.mark_pointer(local_x as u32, local_y as u32);
-            }
-        }
-        details.push(monitor.description());
-        captures.push((
-            format!("Monitor {} · {}", monitor.index, monitor.name),
-            preview,
+
+        let (scaled_width, scaled_height) =
+            Preview::quarter_resolution(preview.dimensions().0, preview.dimensions().1);
+        let composite_x = (i64::from(monitor.x) - desktop_left + 2) / 4;
+        let composite_y = (i64::from(monitor.y) - desktop_top + 2) / 4;
+        details.push(format!(
+            "Monitor {} · {}{}: native desktop bounds ({}, {}) {}x{}; composite rectangle ({}, {}) {}x{}. For a point (x, y) inside this composite rectangle, convert to the monitor's native screenshot with native_x = floor((x - {} + 0.5) * {} / {}) and native_y = floor((y - {} + 0.5) * {} / {}).",
+            monitor.index,
+            monitor.name,
+            if monitor.primary { " (primary)" } else { "" },
+            monitor.x,
+            monitor.y,
+            monitor.width,
+            monitor.height,
+            composite_x,
+            composite_y,
+            scaled_width,
+            scaled_height,
+            composite_x,
+            monitor.width,
+            scaled_width,
+            composite_y,
+            monitor.height,
+            scaled_height,
         ));
+        displays.push((monitor.x, monitor.y, preview));
     }
+
+    let mut preview = Preview::from_display_previews(displays)?;
+    if let Some((cursor_x, cursor_y)) = cursor {
+        if let Some(monitor) = monitors.iter().find(|monitor| {
+            let local_x = i64::from(cursor_x) - i64::from(monitor.x);
+            let local_y = i64::from(cursor_y) - i64::from(monitor.y);
+            local_x >= 0
+                && local_y >= 0
+                && local_x < i64::from(monitor.width)
+                && local_y < i64::from(monitor.height)
+        }) {
+            let local_x = i64::from(cursor_x) - i64::from(monitor.x);
+            let local_y = i64::from(cursor_y) - i64::from(monitor.y);
+            let (scaled_width, scaled_height) = Preview::quarter_resolution(
+                monitor.width as u32,
+                monitor.height as u32,
+            );
+            let composite_x = (i64::from(monitor.x) - desktop_left + 2) / 4;
+            let composite_y = (i64::from(monitor.y) - desktop_top + 2) / 4;
+            let pointer_x = composite_x
+                + ((local_x * 2 + 1) * i64::from(scaled_width)
+                    / (2 * i64::from(monitor.width)));
+            let pointer_y = composite_y
+                + ((local_y * 2 + 1) * i64::from(scaled_height)
+                    / (2 * i64::from(monitor.height)));
+            preview.mark_pointer(pointer_x as u32, pointer_y as u32);
+        }
+    }
+
     *shared
         .monitor_inventory_required
         .lock()
@@ -1233,10 +1275,16 @@ fn capture_all_monitors(
         .window_refresh_required
         .lock()
         .map_err(|_| "Computer window recovery state unavailable.")? = false;
+    let (width, height) = preview.dimensions();
+    let captures = vec![(
+        "Entire desktop · all displays (25% scale)".to_owned(),
+        preview,
+    )];
     let report = format!(
-        "Detected {} active display(s). Attached {} separate native-resolution screenshots as one desktop capture set. Each image remains independent and is labeled with its zero-based monitor index; coordinates are local to the selected monitor, never global desktop coordinates. Inspect all attached displays before choosing a target. For every subsequent screenshot, zoom or input action on a multi-display system, pass the matching monitor index. A new capture replaces the entire previous capture set in model context and the single Computer Use preview.\n{}",
+        "Detected {} active display(s). Attached one desktop-wide composite screenshot at {}x{} pixels. Each display was captured at native resolution, individually reduced to 25% of its original width and height, then positioned to match its location in the virtual desktop. This composite is for whole-desktop visual inspection. For coordinate-based work, select a monitor index and call computer(action=\"monitors\", monitor=N) to capture that display at native resolution; all later view and pointer coordinates remain local to that selected monitor. Composite coordinates can be converted to native monitor coordinates with the per-display mappings below.\n{}",
         monitors.len(),
-        captures.len(),
+        width,
+        height,
         details.join("\n")
     );
     Ok((report, captures))
