@@ -658,7 +658,7 @@ fn long_history_keeps_the_current_task_and_drops_old_payloads() {
     }
     assert!(matches!(rx.iter().last(),Some(Event::Done(Ok(_)))));
     embedding_worker.join().unwrap();
-    fs::remove_dir(dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
