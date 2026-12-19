@@ -1596,6 +1596,10 @@ impl TurnWork {
                         self.last_computer_click = None;
                     }
                 }
+                if output.starts_with("Repeated desktop click was not executed") {
+                    recovery = Some("The repeated click was blocked without sending input. Inspect the latest post-action screenshot, then call view or obtain a fresh screenshot and re-identify the intended control before another click.".into());
+                    continue;
+                }
                 if output.starts_with("Repeated failed desktop action") {
                     recovery = Some(if is_stale_application_window_error(output) {
                         STALE_APPLICATION_WINDOW_RECOVERY.to_owned()
@@ -5717,6 +5721,14 @@ mod tests {
             success: true,
             image: Some(screenshot::Preview::test_image()),
         };
+        let blocked = JobResult {
+            message: json!({"content":"Repeated desktop click was not executed. Re-identify the target."}),
+            success: false,
+            image: None,
+        };
+        work.observe(std::slice::from_ref(&same), std::slice::from_ref(&blocked));
+        assert!(work.invalid_computer_actions.is_empty());
+
         work.observe(std::slice::from_ref(&view), std::slice::from_ref(&result));
         assert!(work.last_computer_click.is_none());
         assert!(work.repeated_computer_click(&same).is_none());
