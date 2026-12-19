@@ -769,7 +769,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         "move" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
-            move_pointer_lerp(&shared, mapped.desktop)?;
+            move_pointer_slerp(&shared, mapped.desktop)?;
             format!(
                 "Moved pointer smoothly to screenshot coordinate ({}, {}) in {target_label}.\n{}",
                 mapped.screenshot.0, mapped.screenshot.1,
@@ -779,7 +779,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         "click" | "double_click" | "right_click" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
-            move_pointer_lerp(&shared, mapped.desktop)?;
+            move_pointer_slerp(&shared, mapped.desktop)?;
             let button = if action == "right_click" {
                 3
             } else {
@@ -811,10 +811,10 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             let end = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(end.screenshot);
             let input = Held::Button(1);
-            move_pointer_lerp(&shared, start.desktop)?;
+            move_pointer_slerp(&shared, start.desktop)?;
             hold(&shared, input)?;
             let result = cursor_position().and_then(|drag_start| {
-                move_pointer_lerp_from(&shared, drag_start, end.desktop)
+                move_pointer_slerp_from(&shared, drag_start, end.desktop)
             });
             release(&shared, input);
             result?;
@@ -827,7 +827,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         "scroll" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
-            move_pointer_lerp(&shared, mapped.desktop)?;
+            move_pointer_slerp(&shared, mapped.desktop)?;
             let direction = args["direction"].as_str().unwrap_or("down");
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1, 20) as u32;
             scroll(direction, amount)?;
@@ -1371,8 +1371,16 @@ struct MappedPoint {
     desktop: (i32, i32),
 }
 
-fn lerp_point(start: (i32, i32), end: (i32, i32), progress: f64) -> (i32, i32) {
-    let progress = progress.clamp(0.0, 1.0);
+// Project the horizontal component of a SLERP along a unit semicircle onto
+// [0, 1]. This gives zero velocity at both ends while preserving a straight,
+ // predictable screen-space path instead of orbiting around the screen origin.
+fn slerp_progress(progress: f64) -> f64 {
+    let angle = std::f64::consts::PI * progress.clamp(0.0, 1.0);
+    ((1.0 - angle.cos()) * 0.5).clamp(0.0, 1.0)
+}
+
+fn slerp_point(start: (i32, i32), end: (i32, i32), progress: f64) -> (i32, i32) {
+    let progress = slerp_progress(progress);
     let interpolate = |from: i32, to: i32| {
         (f64::from(from) + (f64::from(to) - f64::from(from)) * progress).round() as i32
     };
@@ -1385,13 +1393,13 @@ fn pointer_movement_duration(start: (i32, i32), end: (i32, i32)) -> Duration {
     Duration::from_millis((dx.hypot(dy) * 0.16).round().clamp(80.0, 360.0) as u64)
 }
 
-fn move_pointer_lerp(shared: &Shared, target: (i32, i32)) -> Result<(), String> {
+fn move_pointer_slerp(shared: &Shared, target: (i32, i32)) -> Result<(), String> {
     check(shared)?;
     let start = cursor_position()?;
-    move_pointer_lerp_from(shared, start, target)
+    move_pointer_slerp_from(shared, start, target)
 }
 
-fn move_pointer_lerp_from(
+fn move_pointer_slerp_from(
     shared: &Shared,
     start: (i32, i32),
     target: (i32, i32),
@@ -1408,7 +1416,7 @@ fn move_pointer_lerp_from(
         check(shared)?;
         let elapsed = started.elapsed();
         let progress = (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0);
-        let position = lerp_point(start, target, progress);
+        let position = slerp_point(start, target, progress);
         if position != previous {
             move_to(position.0, position.1)?;
             previous = position;
@@ -1959,12 +1967,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pointer_lerp_uses_linear_interpolation_and_exact_endpoints() {
-        assert_eq!(lerp_point((-100, 20), (100, 220), 0.0), (-100, 20));
-        assert_eq!(lerp_point((-100, 20), (100, 220), 0.25), (-50, 70));
-        assert_eq!(lerp_point((-100, 20), (100, 220), 0.5), (0, 120));
-        assert_eq!(lerp_point((-100, 20), (100, 220), 1.0), (100, 220));
-        assert_eq!(lerp_point((10, 20), (30, 40), 2.0), (30, 40));
+    fn pointer_slerp_has_smooth_endpoints_and_exact_targeting() {
+        assert_eq!(slerp_point((-100, 20), (100, 220), 0.0), (-100, 20));
+        assert_eq!(slerp_point((-100, 20), (100, 220), 0.25), (-71, 49));
+        assert_eq!(slerp_point((-100, 20), (100, 220), 0.5), (0, 120));
+        assert_eq!(slerp_point((-100, 20), (100, 220), 0.75), (71, 191));
+        assert_eq!(slerp_point((-100, 20), (100, 220), 1.0), (100, 220));
+        assert_eq!(slerp_point((10, 20), (30, 40), 2.0), (30, 40));
+    }
+
+    #[test]
+    fn spherical_progress_is_monotonic_and_symmetric() {
+        let quarter = slerp_progress(0.25);
+        let midpoint = slerp_progress(0.5);
+        let three_quarters = slerp_progress(0.75);
+        assert!((quarter - 0.1464466094).abs() < 1e-9);
+        assert!((midpoint - 0.5).abs() < 1e-9);
+        assert!((three_quarters - 0.8535533906).abs() < 1e-9);
+        assert!(quarter < midpoint && midpoint < three_quarters);
+        assert_eq!(slerp_progress(-1.0), 0.0);
+        assert_eq!(slerp_progress(2.0), 1.0);
     }
 
     #[test]
