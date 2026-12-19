@@ -670,6 +670,12 @@ impl Agenthera {
                                 ui.add(egui::DragValue::new(&mut self.config.context_capacity).range(512..=262144).speed(256));
                             });
                             muted(ui, "Match the context window configured on the server.");
+                            ui.add_space(6.0);
+                            ui.label("Context embedding model");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the active model"));
+                            muted(ui, "Must be available at the same endpoint with an OpenAI compatible /embeddings API.");
                         });
                         group(ui, "Data sharing", |ui| {
                             ui.checkbox(&mut self.config.vision, "Send screenshot images to this vision model");
@@ -739,6 +745,12 @@ impl Agenthera {
                                 });
                             });
                             muted(ui, "Editing the value fixes the context size. The model limit still applies. Auto selects a size from available memory when enabled.");
+                            ui.add_space(6.0);
+                            ui.label("Vector embedding model");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the active model"));
+                            muted(ui, "The inference endpoint must expose /v1/embeddings. A separate embedding model must already be served by that endpoint.");
                             if let Some(context) = loaded_context {
                                 muted(ui, format!("Currently loaded: {context} tokens. Changes apply after unloading and loading the model."));
                             }
@@ -752,6 +764,12 @@ impl Agenthera {
                                 });
                             });
                             muted(ui, "Match the context window configured on the external server.");
+                            ui.add_space(6.0);
+                            ui.label("Vector embedding model");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the active model"));
+                            muted(ui, "Must be available at the same endpoint with an OpenAI compatible /embeddings API.");
                         });
                     }
                     if !self.config.managed {
