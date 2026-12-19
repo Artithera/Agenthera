@@ -238,6 +238,9 @@ pub enum Event {
         estimated: bool,
         compactions: u32,
     },
+    ContextArchived {
+        archive: String,
+    },
     WorkspaceChanged(Option<PathBuf>),
     Approval {
         title: String,
@@ -1043,7 +1046,10 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
             note
         } else { String::new() };
         if context.count() != before {
-            status(tx, format!("Context archive #{} indexed; only system instructions, the current objective and archive reference remain in the prompt.", context.count()));
+            if let Some(archive) = context.last_archive() {
+                let _ = tx.send(Event::ContextArchived { archive: archive.to_owned() });
+                status(tx, format!("Context archive #{} indexed at {archive}; the live prompt now retains system instructions, the current objective and an archive reference.", context.count()));
+            }
         }
         let _ = tx.send(Event::Context { used: prompt, capacity: capacity as u64, estimated: true, compactions: context.count() });
         let _ = tx.send(Event::RoundStarted);
