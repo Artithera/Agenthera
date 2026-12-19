@@ -3894,11 +3894,11 @@ mod tests {
     }
 
     #[test]
-    fn computer_type_arguments_are_not_displayed_in_activity_details() {
-        let args = json!({"action":"type","text":"private text"});
+    fn computer_type_arguments_are_retained_in_activity_details() {
+        let args = json!({"action":"type","text":"visible text"});
         let (_, detail) = tool_description("computer", Some(&args));
-        assert!(!detail.contains("private text"));
-        assert!(detail.contains("withheld"));
+        assert_eq!(serde_json::from_str::<Value>(&detail).unwrap(), args);
+        assert!(detail.contains("visible text"));
     }
 
     #[test]
