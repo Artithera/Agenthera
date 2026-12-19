@@ -3126,16 +3126,8 @@ fn live_edit_file(
             diff: diff.clone(),
         })
         .map_err(|_| "UI closed.")?;
-        // The live workflow always requires an explicit decision, even when
-        // ordinary workspace writes are automatically approved.
-        {
-            let _guard = approval_gate
-                .lock()
-                .map_err(|_| "Approval gate poisoned.")?;
-            wait_approval(tx, cancel, None, format!("Review live edit of {path}"),
-                format!("{} added and {} removed lines. Review the live document in the center workspace editor before approving.",
-                    diff.added, diff.removed), None, Some(id))?;
-        }
+        // A complete candidate is saved automatically after validation.
+        // The conditional commit rejects any disk change since generation began.
         check_cancel(cancel)?;
         buffer.approve()?;
         let verify = |disk: &str| {
@@ -3172,13 +3164,10 @@ fn live_edit_file(
         ),
         Ok(_) => (
             live_edit::Status::Committed,
-            "Approved changes committed.".to_owned(),
+            "Validated changes automatically saved.".to_owned(),
         ),
         Err(error) if cancel.load(Ordering::Relaxed) => {
             (live_edit::Status::Cancelled, error.clone())
-        }
-        Err(error) if error == "User denied approval." => {
-            (live_edit::Status::Rejected, error.clone())
         }
         Err(error) => (live_edit::Status::Failed, error.clone()),
     };
