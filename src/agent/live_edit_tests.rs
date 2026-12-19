@@ -21,14 +21,32 @@ fn run_case(outcome: Outcome) {
     fs::write(&file, original).unwrap();
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let config = Config {
         workspace: root.display().to_string(),
         endpoint: format!("http://{}", listener.local_addr().unwrap()),
         context_capacity: 8192,
+        timeout_secs: 30,
         ..Config::default()
     };
     let model = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut socket, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("mock model did not receive a live-edit request: {error}"),
+            }
+        };
+        // Avoid delayed ACK stalls while deliberately fragmenting SSE bytes.
+        socket.set_nodelay(true).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(&mut socket);
         let mut length = 0;
         loop {
@@ -101,11 +119,16 @@ fn run_case(outcome: Outcome) {
         } else {
             "incremental"
         };
+        let instruction = if strategy == "full" {
+            "Rewrite the entire file to replace old"
+        } else {
+            "Replace old"
+        };
         live_edit_file(
             &root,
-            &json!({"path":"example.txt","instruction":"Replace old","strategy":strategy}),
+            &json!({"path":"example.txt","instruction":instruction,"strategy":strategy}),
             &config,
-            "Replace old",
+            instruction,
             LiveEditControl {
                 tx: &tx,
                 cancel: &worker_cancel,
