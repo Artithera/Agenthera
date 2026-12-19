@@ -81,6 +81,7 @@ fn mock_embeddings() -> (String, thread::JoinHandle<()>) {
                 Err(error) => panic!("Mock embeddings listener failed: {error}"),
             }
         };
+        socket.set_nonblocking(false).unwrap();
         let mut reader = BufReader::new(socket.try_clone().unwrap());
         let mut length = 0usize;
         for line in reader.by_ref().lines() {
