@@ -612,18 +612,17 @@ mod computer_tool_tests {
         assert_eq!(parameters["height"]["minimum"], 2);
         assert_eq!(parameters["reset"]["type"], "boolean");
         let instructions = definition["function"]["description"].as_str().unwrap();
-        assert!(instructions.contains("composes them into one desktop-wide image"));
-        assert!(instructions.contains("25% of its original width and height"));
+        assert!(instructions.contains("one orientation composite"));
+        assert!(instructions.contains("composite is for inspection only"));
         assert!(instructions.contains("UI Automation"));
         assert!(instructions.contains("action=click_target"));
-        assert!(instructions.contains("Pixel-point clicks without a rectangle"));
-        assert!(instructions.contains("application windows"));
+        assert!(instructions.contains("complete visible rectangle as bounds"));
+        assert!(instructions.contains("isolated app client area"));
         assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
         assert!(instructions.contains("Verify the expected UI state change"));
-        assert!(instructions.contains("native UI Automation pattern"));
-        assert!(instructions.contains("visual bounds"));
-        assert!(instructions.contains("target_id from that current inventory"));
-        assert!(instructions.contains("spherical interpolation (SLERP)"));
+        assert!(instructions.contains("fresh UI Automation inventory"));
+        assert!(instructions.contains("visual coordinates"));
+        assert!(instructions.contains("exact target_id"));
         assert!(parameters["x"]["description"]
             .as_str()
             .unwrap()
@@ -5850,24 +5849,18 @@ mod tests {
         assert!(description.contains("screenshot_id"));
         assert!(description.contains("confidence >= 0.65"));
         assert!(description.contains("per-monitor DPI aware"));
-        assert!(
-            description.contains("reduces each screenshot to 25% of its original width and height")
-        );
-        assert!(description.contains("composes them into one desktop-wide image"));
+        assert!(description.contains("one orientation composite"));
+        assert!(description.contains("composite is for inspection only"));
         assert!(description.contains("capture the chosen display at native resolution"));
-        assert!(description.contains("without a monitor argument"));
-        assert!(description.contains(
-            "Any monitors call without a monitor argument captures all active displays into a new quarter-scale composite"
-        ));
+        assert!(description.contains("without monitor to capture"));
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
-        assert!(description.contains("app-scoped client area"));
-        assert!(description.contains("latest full screenshot of the selected monitor"));
-        assert!(description.contains("Zoom is visual-only"));
-        assert!(description.contains("post-action screenshot"));
-        assert!(description.contains("Verify the expected UI state change"));
-        assert!(description.contains("visually retargeting"));
-        assert!(description.contains("Esc to revoke control"));
+        assert!(description.contains("isolated app client area"));
+        assert!(description.contains("selected native screenshot"));
+        assert!(description.contains("Zoom crops are visual-only"));
+        assert!(description.contains("post-action screenshots"));
+        assert!(description.contains("Verify the expected state change"));
+        assert!(description.contains("Escape revokes control"));
         let schema = computer_tool()["function"]["parameters"]["properties"].clone();
         assert!(
             schema["monitor"]["description"]
