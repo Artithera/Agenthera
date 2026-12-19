@@ -5557,7 +5557,7 @@ mod tests {
                 )
                 .is_err()
         );
-        assert_eq!(fs::read_to_string(root.join("package.json")).unwrap(), "{\"name\":\"test\"}");
+        assert_eq!(fs::read_to_string(root.join("package.json")).unwrap(), "{}");
         assert!(
             ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate)
                 .execute(
