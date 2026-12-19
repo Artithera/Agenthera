@@ -5694,8 +5694,6 @@ mod tests {
         assert_eq!(MAX_TASK_DURATION, Duration::from_secs(1800));
     }
 
-
-
     #[test]
     #[ignore = "manual microbenchmark; run cargo test --release --bin agenthera benchmark_tool_schema_validation_throughput -- --ignored --nocapture"]
     fn benchmark_tool_schema_validation_throughput() {
@@ -5703,19 +5701,31 @@ mod tests {
         let cases = [
             ("read_file", json!({"path":"src/lib.rs"})),
             ("search_files", json!({"path":".","query":"fn main"})),
-            ("apply_anchored", json!({
-                "path":"src/lib.rs","language":"rust","revision":"revision",
-                "old_text":"old","text":"new"
-            })),
-            ("run_command", json!({
-                "program":"cargo","args":["check"],"purpose":"verify"
-            })),
+            (
+                "apply_anchored",
+                json!({
+                    "path":"src/lib.rs","language":"rust","revision":"revision",
+                    "old_text":"old","text":"new"
+                }),
+            ),
+            (
+                "run_command",
+                json!({
+                    "program":"cargo","args":["check"],"purpose":"verify"
+                }),
+            ),
             ("web_search", json!({"query":"Rust tool calling"})),
             ("calculator", json!({"expression":"(2 + 3) * 4"})),
-            ("computer", json!({"action":"click","monitor":0,"x":10,"y":10})),
-            ("write_file", json!({
-                "path":"new.txt","language":"text","content":"hello"
-            })),
+            (
+                "computer",
+                json!({"action":"click","monitor":0,"x":10,"y":10}),
+            ),
+            (
+                "write_file",
+                json!({
+                    "path":"new.txt","language":"text","content":"hello"
+                }),
+            ),
         ];
         let iterations = 2_000usize;
         let started = std::time::Instant::now();
