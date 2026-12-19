@@ -2,6 +2,12 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7.
 
 use crate::screenshot::Preview;
+#[cfg(windows)]
+use base64::{engine::general_purpose::STANDARD, Engine};
+#[cfg(windows)]
+use serde::Deserialize;
+#[cfg(windows)]
+use std::process::Command;
 #[path = "window.rs"]
 mod window;
 use self::window::NativeWindow;
@@ -766,6 +772,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
                 )
             }
         }
+        "targets" => format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame)?,
         "move" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
@@ -805,6 +812,26 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
                 if count == 2 { " twice" } else { "" },
                 coordinate_diagnostic(&monitor, mapped)?
             )
+        }
+        "click_target" => {
+            let target_id = args["target_id"].as_str()
+                .ok_or("computer.target_id is required for action=click_target.")?;
+            let (mapped, target_description) = accessible_click_point(
+                &shared, target_id, window_target.as_ref(), &monitor, frame, desktop_origin
+            )?;
+            expected_pointer_pixel = Some(mapped.screenshot);
+            move_pointer_slerp(&shared, mapped.desktop)?;
+            let button = match args["button"].as_str().unwrap_or("left") {
+                "left" => 1, "middle" => 2, "right" => 3,
+                _ => return Err("button must be left, middle or right.".into()),
+            };
+            let input = Held::Button(button);
+            hold(&shared, input)?;
+            thread::sleep(Duration::from_millis(35));
+            release(&shared, input);
+            format!("Clicked UI Automation target with {} button.\n{}\n{}",
+                if button == 1 { "left" } else if button == 2 { "middle" } else { "right" },
+                target_description, coordinate_diagnostic(&monitor, mapped)?)
         }
         "drag" => {
             let start = point(args, "from_x", "from_y", &monitor, frame, desktop_origin, &shared)?;
@@ -1122,6 +1149,8 @@ fn settle_delay_ms(action: &str, args: &Value) -> Result<u64, String> {
         "type" => 300,
         "keypress" => 600,
         "move" => 100,
+        "targets" => 0,
+        "click_target" => 800,
         _ => 0,
     })
 }
@@ -1432,6 +1461,190 @@ fn move_pointer_slerp_from(
     }
 }
 
+
+#[cfg(windows)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccessibleTarget {
+    id: String, name: String, role: String, automation_id: String,
+    x: f64, y: f64, width: f64, height: f64,
+}
+
+#[cfg(windows)]
+fn accessibility_window_handle(window: Option<&NativeWindow>) -> Result<usize, String> {
+    if let Some(window) = window {
+        let raw = window.id.split('/').next().ok_or("Selected window has an invalid native ID.")?;
+        return usize::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16)
+            .map_err(|_| "Selected window has an invalid native handle.");
+    }
+    let handle = unsafe { GetForegroundWindow() };
+    if handle.is_null() {
+        Err("Windows could not identify the foreground application window for target discovery.".into())
+    } else {
+        Ok(handle as usize)
+    }
+}
+
+#[cfg(windows)]
+fn enumerate_accessible_targets(
+    shared: &Shared,
+    hwnd: usize,
+    target_id: Option<&str>,
+) -> Result<Vec<AccessibleTarget>, String> {
+    check(shared)?;
+    if let Some(id) = target_id {
+        if id.is_empty() || id.len() > 256 || !id.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
+            return Err("target_id is invalid. Refresh action=targets and use an exact returned ID.".into());
+        }
+    }
+    let command = format!(
+        "$WindowHandle = [Int64]{hwnd}\n$TargetId = '{}'\n$Maximum = 180\n{}",
+        target_id.unwrap_or(""),
+        include_str!("computer_accessibility.ps1")
+    );
+    let wide: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = STANDARD.encode(wide);
+    let output = Command::new("powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+        .output()
+        .map_err(|error| format!("Could not start Windows UI Automation: {error}"))?;
+    check(shared)?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("Windows UI Automation exited with {}.", output.status)
+        } else {
+            format!("Windows UI Automation failed: {}", crate::context::excerpt(detail, 500))
+        });
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Windows UI Automation returned invalid target data: {error}"))
+}
+
+#[cfg(windows)]
+fn accessible_target_rect(target: &AccessibleTarget) -> Option<(i32, i32, i32, i32)> {
+    if !target.x.is_finite() || !target.y.is_finite() || !target.width.is_finite()
+        || !target.height.is_finite() || target.width < 2.0 || target.height < 2.0 { return None; }
+    let left = target.x.floor();
+    let top = target.y.floor();
+    let right = (target.x + target.width).ceil();
+    let bottom = (target.y + target.height).ceil();
+    if left < i32::MIN as f64 || top < i32::MIN as f64 || right > i32::MAX as f64 || bottom > i32::MAX as f64 {
+        return None;
+    }
+    let (left, top, right, bottom) = (left as i32, top as i32, right as i32, bottom as i32);
+    (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
+}
+
+fn clip_desktop_rect_to_viewport(
+    monitor: &Monitor, frame: ViewportFrame, rect: (i32, i32, i32, i32),
+) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
+    let (x, y, width, height) = rect;
+    if width <= 0 || height <= 0 || frame.region.width == 0 || frame.region.height == 0 { return None; }
+    let origin_x = i64::from(monitor.x) + i64::from(frame.region.x);
+    let origin_y = i64::from(monitor.y) + i64::from(frame.region.y);
+    let right_edge = origin_x + i64::from(frame.region.width);
+    let bottom_edge = origin_y + i64::from(frame.region.height);
+    let left = i64::from(x).max(origin_x);
+    let top = i64::from(y).max(origin_y);
+    let right = (i64::from(x) + i64::from(width)).min(right_edge);
+    let bottom = (i64::from(y) + i64::from(height)).min(bottom_edge);
+    if right - left < 2 || bottom - top < 2 { return None; }
+    let sx0 = (left - origin_x) * i64::from(frame.image_size.0) / i64::from(frame.region.width);
+    let sy0 = (top - origin_y) * i64::from(frame.image_size.1) / i64::from(frame.region.height);
+    let sx1 = ((right - origin_x) * i64::from(frame.image_size.0) + i64::from(frame.region.width) - 1)
+        / i64::from(frame.region.width);
+    let sy1 = ((bottom - origin_y) * i64::from(frame.image_size.1) + i64::from(frame.region.height) - 1)
+        / i64::from(frame.region.height);
+    Some((
+        (i32::try_from(left).ok()?, i32::try_from(top).ok()?, i32::try_from(right-left).ok()?, i32::try_from(bottom-top).ok()?),
+        (i32::try_from(sx0).ok()?, i32::try_from(sy0).ok()?, i32::try_from(sx1-sx0).ok()?, i32::try_from(sy1-sy0).ok()?),
+    ))
+}
+
+#[cfg(windows)]
+fn format_accessible_targets(
+    shared: &Shared, window: Option<&NativeWindow>, monitor: &Monitor, frame: ViewportFrame,
+) -> Result<String, String> {
+    let hwnd = accessibility_window_handle(window)?;
+    let targets = enumerate_accessible_targets(shared, hwnd, None)?;
+    let mut lines = Vec::new();
+    for target in &targets {
+        let Some(rect) = accessible_target_rect(target) else { continue };
+        let Some((_, (x,y,width,height))) = clip_desktop_rect_to_viewport(monitor, frame, rect) else { continue };
+        let id = format!("{hwnd:x}|{}", target.id);
+        let name = if target.name.trim().is_empty() {
+            if target.automation_id.trim().is_empty() { "(unnamed)".to_owned() }
+            else { format!("automation_id={}", target.automation_id) }
+        } else { target.name.replace('\r', " ").replace('\n', " ") };
+        lines.push(format!(
+            "target_id={id} | role={} | name={:?} | bounds=({x},{y}) {width}x{height} | center=({},{})",
+            target.role, crate::context::excerpt(&name, 100), x+width/2, y+height/2
+        ));
+    }
+    if lines.is_empty() {
+        return Ok(format!(
+            "Windows UI Automation found no visible interactive controls inside the current {target} viewport. This application may not expose an accessibility tree. Use a zoomed screenshot and pass bounds: {{x, y, width, height}} with action=click; Agenthera validates the rectangle and calculates its center.",
+            target = if window.is_some() { "application" } else { "monitor" }
+        ));
+    }
+    Ok(format!(
+        "Windows UI Automation found {} visible interactive control(s). Each target_id is scoped to this window. Use action=click_target; Agenthera re-resolves the element and current bounds immediately before clicking. IDs become stale when the UI or target window changes.\n{}",
+        lines.len(), lines.join("\n")
+    ))
+}
+
+#[cfg(windows)]
+fn accessible_click_point(
+    shared: &Shared, target_id: &str, window: Option<&NativeWindow>, monitor: &Monitor,
+    frame: ViewportFrame, desktop_origin: (i32, i32),
+) -> Result<(MappedPoint, String), String> {
+    let (hwnd_text, runtime_id) = target_id.split_once('|')
+        .ok_or("target_id must be copied exactly from the latest action=targets result.")?;
+    let requested_hwnd = usize::from_str_radix(hwnd_text, 16)
+        .map_err(|_| "target_id contains an invalid window scope.")?;
+    let current_hwnd = accessibility_window_handle(window)?;
+    if requested_hwnd != current_hwnd {
+        return Err("This target_id belongs to a different window. Refresh action=targets for the selected window and use a new ID.".into());
+    }
+    let matches = enumerate_accessible_targets(shared, current_hwnd, Some(runtime_id))?;
+    if matches.len() != 1 {
+        return Err("The UI element no longer exists or its accessibility ID changed. Refresh action=targets, then choose a current target_id.".into());
+    }
+    let target = &matches[0];
+    let rect = accessible_target_rect(target)
+        .ok_or("The selected UI element no longer has usable visible bounds. Refresh action=targets.")?;
+    let (desktop_rect, _) = clip_desktop_rect_to_viewport(monitor, frame, rect)
+        .ok_or("The selected UI element is outside the current screenshot viewport. Inspect the correct monitor or refresh the target window.")?;
+    let (x,y,width,height) = desktop_rect;
+    let center = (x+width/2, y+height/2);
+    let desktop = (center.0-desktop_origin.0, center.1-desktop_origin.1);
+    let screenshot = map_input_point_to_image(monitor, frame.region, frame.image_size, desktop_origin, desktop)
+        .ok_or("The selected UI element center could not be mapped into the current screenshot.")?;
+    Ok((
+        MappedPoint { screenshot: (screenshot.0 as i32, screenshot.1 as i32), desktop },
+        format!("Revalidated UI Automation target role={} name={:?} bounds=({x},{y}) {width}x{height}; clicking its current center ({},{}).",
+            target.role, crate::context::excerpt(&target.name, 100), center.0, center.1)
+    ))
+}
+
+#[cfg(not(windows))]
+fn format_accessible_targets(
+    _shared: &Shared, _window: Option<&NativeWindow>, _monitor: &Monitor, _frame: ViewportFrame,
+) -> Result<String, String> {
+    Err("Native UI Automation target discovery is currently supported on Windows only. Use bounds: {x, y, width, height} with action=click on this platform.".into())
+}
+
+#[cfg(not(windows))]
+fn accessible_click_point(
+    _shared: &Shared, _target_id: &str, _window: Option<&NativeWindow>, _monitor: &Monitor,
+    _frame: ViewportFrame, _desktop_origin: (i32, i32),
+) -> Result<(MappedPoint, String), String> {
+    Err("click_target requires Windows UI Automation. Use a screenshot bounding rectangle with action=click instead.".into())
+}
+
+
 fn point(
     args: &Value,
     x: &str,
@@ -1441,12 +1654,33 @@ fn point(
     desktop_origin: (i32, i32),
     shared: &Shared,
 ) -> Result<MappedPoint, String> {
-    let parse = |key: &str| -> Result<i32,String> {
+    let parse = |key: &str| -> Result<i32, String> {
         let n = args[key].as_i64().ok_or_else(|| format!("{key} must be an integer."))?;
         i32::try_from(n).map_err(|_| format!("{key} is outside the coordinate range."))
     };
     check(shared)?;
-    let screenshot = (parse(x)?, parse(y)?);
+    let screenshot = if x == "x" && y == "y" {
+        if let Some(bounds) = args.get("bounds") {
+            let x = bounds["x"].as_i64().ok_or("bounds.x must be an integer.")?;
+            let y = bounds["y"].as_i64().ok_or("bounds.y must be an integer.")?;
+            let width = bounds["width"].as_i64().ok_or("bounds.width must be an integer.")?;
+            let height = bounds["height"].as_i64().ok_or("bounds.height must be an integer.")?;
+            if x < 0 || y < 0 || width < 2 || height < 2
+                || x.checked_add(width).is_none_or(|right| right > i64::from(frame.image_size.0))
+                || y.checked_add(height).is_none_or(|bottom| bottom > i64::from(frame.image_size.1))
+            {
+                return Err(format!("bounds must be a visible rectangle of at least 2x2 pixels fully inside the stable {}x{} screenshot.", frame.image_size.0, frame.image_size.1));
+            }
+            (
+                i32::try_from(x + width / 2).map_err(|_| "bounds center x is outside the coordinate range.")?,
+                i32::try_from(y + height / 2).map_err(|_| "bounds center y is outside the coordinate range.")?,
+            )
+        } else {
+            (parse(x)?, parse(y)?)
+        }
+    } else {
+        (parse(x)?, parse(y)?)
+    };
     let desktop = map_view_image_point(
         monitor,
         frame.region,
@@ -1907,6 +2141,7 @@ extern "system"{
     fn GetAsyncKeyState(key:c_int)->i16;
     fn GetSystemMetrics(index:c_int)->c_int;
     fn GetCursorPos(point:*mut CursorPoint)->i32;
+    fn GetForegroundWindow()->*mut c_void;
     fn GetDC(window:*mut c_void)->*mut c_void;
     fn ReleaseDC(window:*mut c_void,dc:*mut c_void)->c_int;
     fn SendInput(count:u32,inputs:*const Input,size:c_int)->u32;
