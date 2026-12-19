@@ -63,6 +63,50 @@ impl Monitor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StitchedFrame {
+    desktop_origin: (i32, i32), native_size: (u32, u32), image_size: (u32, u32),
+}
+fn stitched_frame(monitors: &[Monitor]) -> Result<StitchedFrame, String> {
+    if monitors.is_empty() { return Err("No active display monitors were detected.".into()); }
+    let left = monitors.iter().map(|m| i64::from(m.x)).min().unwrap_or(0);
+    let top = monitors.iter().map(|m| i64::from(m.y)).min().unwrap_or(0);
+    let right = monitors.iter().map(|m| i64::from(m.x) + i64::from(m.width)).max().unwrap_or(left);
+    let bottom = monitors.iter().map(|m| i64::from(m.y) + i64::from(m.height)).max().unwrap_or(top);
+    let width = u32::try_from(right - left).map_err(|_| "Virtual desktop width is outside supported bounds.")?;
+    let height = u32::try_from(bottom - top).map_err(|_| "Virtual desktop height is outside supported bounds.")?;
+    if width == 0 || height == 0 { return Err("Virtual desktop dimensions are invalid.".into()); }
+    Ok(StitchedFrame {
+        desktop_origin: (i32::try_from(left).map_err(|_| "Virtual desktop x origin is outside supported bounds.")?,
+            i32::try_from(top).map_err(|_| "Virtual desktop y origin is outside supported bounds.")?),
+        native_size: (width, height), image_size: Preview::stitched_resolution(width, height),
+    })
+}
+fn stitched_monitor_image_rect(frame: StitchedFrame, monitor: &Monitor) -> (i32, i32, i32, i32) {
+    let sx = f64::from(frame.image_size.0) / f64::from(frame.native_size.0);
+    let sy = f64::from(frame.image_size.1) / f64::from(frame.native_size.1);
+    let left = (f64::from(monitor.x - frame.desktop_origin.0) * sx).round() as i32;
+    let top = (f64::from(monitor.y - frame.desktop_origin.1) * sy).round() as i32;
+    let right = (f64::from(monitor.x - frame.desktop_origin.0 + monitor.width) * sx).round() as i32;
+    let bottom = (f64::from(monitor.y - frame.desktop_origin.1 + monitor.height) * sy).round() as i32;
+    (left, top, right - left, bottom - top)
+}
+fn stitched_point_to_monitor(frame: StitchedFrame, monitor: &Monitor, x: i32, y: i32) -> Result<(i32, i32), String> {
+    if x < 0 || y < 0 || x as u32 >= frame.image_size.0 || y as u32 >= frame.image_size.1 {
+        return Err(format!("Stitched screenshot coordinates ({x}, {y}) are outside bounds {}x{}.", frame.image_size.0, frame.image_size.1));
+    }
+    let native_x = ((i64::from(x) * 2 + 1) * i64::from(frame.native_size.0) / (2 * i64::from(frame.image_size.0))) as i32;
+    let native_y = ((i64::from(y) * 2 + 1) * i64::from(frame.native_size.1) / (2 * i64::from(frame.image_size.1))) as i32;
+    let desktop_x = frame.desktop_origin.0.saturating_add(native_x);
+    let desktop_y = frame.desktop_origin.1.saturating_add(native_y);
+    if desktop_x < monitor.x || desktop_y < monitor.y
+        || desktop_x >= monitor.x.saturating_add(monitor.width)
+        || desktop_y >= monitor.y.saturating_add(monitor.height) {
+        return Err(format!("Stitched screenshot point ({x}, {y}) is not on selected monitor {}. Select the monitor whose stitched rectangle contains the target.", monitor.index));
+    }
+    Ok((desktop_x - monitor.x, desktop_y - monitor.y))
+}
+
 #[derive(Clone, Copy)]
 enum Held { Button(u32), Key(u32) }
 
@@ -562,7 +606,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         if requested_window.is_some() {
             return Err("Do not pass window_id for a desktop-wide action.".into());
         }
-        return capture_primary_monitor(&shared, &monitors, desktop_origin, args);
+        return capture_stitched_monitors(&shared, &monitors, args);
     }
     if action == "windows" {
         if requested_window.is_some() || args.get("monitor").is_some_and(|value| !value.is_null()) {
@@ -774,7 +818,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         }
         "targets" => format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame)?,
         "move" => {
-            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             format!(
@@ -784,7 +828,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "click" | "double_click" | "right_click" => {
-            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             let button = if action == "right_click" {
@@ -835,7 +879,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         }
         "drag" => {
             let start = point(args, "from_x", "from_y", &monitor, frame, desktop_origin, &shared)?;
-            let end = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            let end = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(end.screenshot);
             let input = Held::Button(1);
             move_pointer_slerp(&shared, start.desktop)?;
@@ -852,7 +896,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "scroll" => {
-            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             let direction = args["direction"].as_str().unwrap_or("down");
@@ -1019,56 +1063,57 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     };
     Ok((report, vec![(target_label, preview)]))
 }
-fn capture_primary_monitor(
-    shared: &Shared,
-    monitors: &[Monitor],
-    desktop_origin: (i32, i32),
-    args: &Value,
+fn capture_stitched_monitors(
+    shared: &Shared, monitors: &[Monitor], args: &Value,
 ) -> Result<(String, Vec<(String, Preview)>), String> {
+    const MAX_TOTAL_MONITOR_PIXELS: u64 = 80_000_000;
+    let total_pixels = monitors.iter().try_fold(0u64, |total, monitor| {
+        let pixels = u64::from(monitor.width as u32).checked_mul(u64::from(monitor.height as u32))
+            .ok_or("Monitor dimensions overflow the screenshot budget.")?;
+        total.checked_add(pixels).ok_or("Combined monitor dimensions overflow the screenshot budget.")
+    })?;
+    if total_pixels > MAX_TOTAL_MONITOR_PIXELS {
+        return Err(format!("Capturing all {} monitors requires {total_pixels} source pixels, exceeding the {MAX_TOTAL_MONITOR_PIXELS} pixel safety budget.", monitors.len()));
+    }
+    let stitched = stitched_frame(monitors)?;
     wait_for_settle(shared, settle_delay_ms("monitors", args)?)?;
     check(shared)?;
-
-    *shared.selected_window.lock()
-        .map_err(|_| "Computer selected window state unavailable.")? = None;
-    shared.viewports.lock()
-        .map_err(|_| "Computer viewport state unavailable.")?
-        .retain_monitors(monitors);
-    shared.capture_history.lock()
-        .map_err(|_| "Computer screenshot history unavailable.")?
-        .retain_monitors(monitors);
-
-    // Keep the model context to one screenshot. Other monitors remain available by index.
-    let monitor = monitors.iter().find(|monitor| monitor.primary)
-        .or_else(|| monitors.first())
-        .ok_or("No active display monitors were detected.")?;
-    let region = CaptureRegion::full(monitor)?;
-    let mut preview = capture(monitor, region, desktop_origin)?;
-    let frame = ViewportFrame { region, image_size: preview.dimensions() };
-    shared.viewports.lock()
-        .map_err(|_| "Computer viewport state unavailable.")?
-        .set(monitor.clone(), frame);
-    shared.capture_history.lock()
-        .map_err(|_| "Computer screenshot history unavailable.")?
-        .record(monitor.clone(), region);
-
-    if let Ok((cursor_x, cursor_y)) = cursor_position() {
-        let local_x = cursor_x.saturating_add(desktop_origin.0).saturating_sub(monitor.x);
-        let local_y = cursor_y.saturating_add(desktop_origin.1).saturating_sub(monitor.y);
-        if local_x >= 0 && local_y >= 0 && local_x < monitor.width && local_y < monitor.height {
-            preview.mark_pointer(local_x as u32, local_y as u32);
+    *shared.selected_window.lock().map_err(|_| "Computer selected window state unavailable.")? = None;
+    shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?.retain_monitors(monitors);
+    shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?.retain_monitors(monitors);
+    let cursor = cursor_position().ok();
+    let mut captures = Vec::with_capacity(monitors.len());
+    let mut details = Vec::with_capacity(monitors.len());
+    for monitor in monitors {
+        check(shared)?;
+        let region = CaptureRegion::full(monitor)?;
+        let preview = capture(monitor, region, (0, 0))?;
+        let frame = ViewportFrame { region, image_size: preview.dimensions() };
+        shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?.set(monitor.clone(), frame);
+        shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?.record(monitor.clone(), region);
+        let (x, y, width, height) = stitched_monitor_image_rect(stitched, monitor);
+        details.push(format!("Monitor {} ({}) -> stitched image rectangle x={} y={} width={} height={}; desktop position ({}, {}), native resolution {}x{}{}.",
+            monitor.index, monitor.name, x, y, width, height, monitor.x, monitor.y, monitor.width, monitor.height,
+            if monitor.primary { " (primary)" } else { "" }));
+        captures.push((monitor.clone(), preview));
+    }
+    let sources = captures.iter().map(|(monitor, image)| (image, monitor.x, monitor.y)).collect::<Vec<_>>();
+    let mut preview = Preview::stitch(&sources, stitched.desktop_origin, stitched.native_size)?;
+    if let Some((cursor_x, cursor_y)) = cursor {
+        let local_x = cursor_x - stitched.desktop_origin.0;
+        let local_y = cursor_y - stitched.desktop_origin.1;
+        if local_x >= 0 && local_y >= 0 && local_x < stitched.native_size.0 as i32 && local_y < stitched.native_size.1 as i32 {
+            let x = ((i64::from(local_x) * 2 + 1) * i64::from(stitched.image_size.0) / (2 * i64::from(stitched.native_size.0))) as u32;
+            let y = ((i64::from(local_y) * 2 + 1) * i64::from(stitched.image_size.1) / (2 * i64::from(stitched.native_size.1))) as u32;
+            preview.mark_pointer(x, y);
         }
     }
-
-    *shared.monitor_inventory_required.lock()
-        .map_err(|_| "Computer display inventory state unavailable.")? = false;
-    *shared.window_refresh_required.lock()
-        .map_err(|_| "Computer window recovery state unavailable.")? = false;
-
-    let report = format!(
-        "Detected {} active display monitor(s). To keep the model context to one screenshot, captured only the primary monitor {} ({}) at native resolution. The inventory for every display is listed below. To inspect another display, call action=monitors with its monitor: N; only that display's screenshot will be attached. Coordinates remain local to the selected monitor.\n{}",
-        monitors.len(), monitor.index, monitor.name, monitor_report(monitors)
-    );
-    Ok((report, vec![(format!("Monitor {} · {}", monitor.index, monitor.name), preview)]))
+    *shared.monitor_inventory_required.lock().map_err(|_| "Computer display inventory state unavailable.")? = false;
+    *shared.window_refresh_required.lock().map_err(|_| "Computer window recovery state unavailable.")? = false;
+    let report = format!("Detected {} active displays and stitched them into ONE virtual-desktop screenshot ({}x{} image pixels; native desktop origin=({}, {}), size={}x{}). Each monitor's rectangle in the stitched image is listed below. Gaps between displays are dark empty space. To click from this initial stitched image, pass the target monitor index and coordinate_space=\"stitched\"; Agenthera converts composite coordinates to that monitor's native coordinates. The first subsequent action that captures a monitor replaces this composite with that monitor's ordinary screenshot.\n{}",
+        monitors.len(), stitched.image_size.0, stitched.image_size.1, stitched.desktop_origin.0, stitched.desktop_origin.1,
+        stitched.native_size.0, stitched.native_size.1, details.join("\n"));
+    Ok((report, vec![("Stitched desktop · all monitors".into(), preview)]))
 }
 
 const MAX_SETTLE_MS: u64 = 5_000;
@@ -1649,6 +1694,7 @@ fn point(
     x: &str,
     y: &str,
     monitor: &Monitor,
+    monitors: &[Monitor],
     frame: ViewportFrame,
     desktop_origin: (i32, i32),
     shared: &Shared,
@@ -1658,15 +1704,22 @@ fn point(
         i32::try_from(n).map_err(|_| format!("{key} is outside the coordinate range."))
     };
     check(shared)?;
-    let screenshot = if x == "x" && y == "y" {
-        if let Some(bounds) = args.get("bounds") {
-            screenshot_bounds_center(bounds, frame.image_size)?
-        } else {
-            (parse(x)?, parse(y)?)
-        }
-    } else {
-        (parse(x)?, parse(y)?)
+    let coordinate_space = args.get("coordinate_space").and_then(Value::as_str).unwrap_or("monitor");
+    let screenshot_size = match coordinate_space {
+        "monitor" => frame.image_size,
+        "stitched" => stitched_frame(monitors)?.image_size,
+        _ => return Err("coordinate_space must be monitor or stitched.".into()),
     };
+    let requested = if x == "x" && y == "y" {
+        if let Some(bounds) = args.get("bounds") { screenshot_bounds_center(bounds, screenshot_size)? }
+        else { (parse(x)?, parse(y)?) }
+    } else { (parse(x)?, parse(y)?) };
+    let screenshot = if coordinate_space == "stitched" {
+        if frame.region != CaptureRegion::full(monitor)? || frame.image_size != (monitor.width as u32, monitor.height as u32) {
+            return Err("Stitched coordinates are only valid against the initial stitched monitors image. Use the latest monitor screenshot coordinates or recapture monitors.".into());
+        }
+        stitched_point_to_monitor(stitched_frame(monitors)?, monitor, requested.0, requested.1)?
+    } else { requested };
     let desktop = map_view_image_point(
         monitor,
         frame.region,
@@ -2220,6 +2273,27 @@ mod tests {
             Some(((200, 150, 50, 80), (0, 25, 25, 40)))
         );
         assert_eq!(clip_desktop_rect_to_viewport(&monitor, frame, (10, 10, 20, 20)), None);
+    }
+
+    #[test]
+    fn stitched_desktop_mapping_preserves_monitor_offsets_and_rejects_gaps() {
+        let monitors = order_monitors(vec![
+            Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true },
+            Monitor { index: 1, name: "left".into(), x: -1280, y: 0, width: 1280, height: 1024, primary: false },
+            Monitor { index: 2, name: "above".into(), x: 0, y: -720, width: 1280, height: 720, primary: false },
+        ]).unwrap();
+        let frame = stitched_frame(&monitors).unwrap();
+        assert_eq!(frame.desktop_origin, (-1280, -720));
+        assert_eq!(frame.native_size, (3200, 1800));
+        let left = monitors.iter().find(|monitor| monitor.name == "left").unwrap();
+        let (lx, ly, lw, lh) = stitched_monitor_image_rect(frame, left);
+        assert_eq!((lx, ly, lw, lh), (0, 720, 1280, 1024));
+        assert_eq!(stitched_point_to_monitor(frame, left, lx + 640, ly + 512).unwrap(), (640, 512));
+        let primary = monitors.iter().find(|monitor| monitor.primary).unwrap();
+        let (px, py, pw, ph) = stitched_monitor_image_rect(frame, primary);
+        assert_eq!((px, py, pw, ph), (1280, 720, 1920, 1080));
+        assert_eq!(stitched_point_to_monitor(frame, primary, px + 960, py + 540).unwrap(), (960, 540));
+        assert!(stitched_point_to_monitor(frame, primary, 100, 100).is_err());
     }
 
     #[test]
