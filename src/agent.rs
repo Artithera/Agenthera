@@ -579,9 +579,7 @@ mod computer_tool_tests {
         assert!(instructions.contains("each display must remain a distinct image"));
         assert!(instructions.contains("UI Automation"));
         assert!(instructions.contains("action=click_target"));
-        assert!(instructions
-            .to_ascii_lowercase()
-            .contains("pixel coordinates"));
+        assert!(instructions.contains("Pixel-point clicks without a rectangle"));
         assert!(instructions.contains("application windows"));
         assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
         assert!(instructions.contains("Verify the expected UI state change"));
@@ -592,11 +590,11 @@ mod computer_tool_tests {
         assert!(parameters["x"]["description"]
             .as_str()
             .unwrap()
-            .contains("center of bounds"));
+            .contains("rectangle's left edge"));
         assert!(parameters["y"]["description"]
             .as_str()
             .unwrap()
-            .contains("center of bounds"));
+            .contains("rectangle's top edge"));
         assert!(instructions.contains("not an independent screenshot-alignment"));
     }
 }
