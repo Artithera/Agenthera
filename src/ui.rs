@@ -636,7 +636,7 @@ enum PendingSend { WaitingForUnload, Loading }
 pub(crate) fn session() -> Session {
     let now = history::timestamp();
     Session { id: history::new_id(), title: "New conversation".into(), messages: Vec::new(),
-        pinned: false, custom_title: false, created: now, updated: now, draft: String::new(), run: RunHistory::default(), archived: false }
+        pinned: false, custom_title: false, created: now, updated: now, draft: String::new(), run: RunHistory::default(), archived: false, archived_through: 0 }
 }
 fn card() -> Frame {
     Frame::default().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))
@@ -3337,6 +3337,25 @@ pub(crate) mod ui_test_support {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn model_history_excludes_messages_already_saved_in_context_archives() {
+        let mut chat = session();
+        chat.messages.push(Message::new("user", "Archived task".into()));
+        chat.messages.push(Message::new("assistant", "Archived answer".into()));
+        chat.archived_through = chat.messages.len();
+        chat.messages.push(Message::new("user", "Current follow-up".into()));
+
+        let history = chat.model_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["role"], "user");
+        assert_eq!(history[0]["content"], "Current follow-up");
+
+        let encoded = serde_json::to_string(&chat).unwrap();
+        let restored: Session = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.archived_through, 2);
+        assert_eq!(restored.model_history(), history);
+    }
 
     #[test]
     fn model_history_reconstructs_persisted_tool_calls_and_results() {
