@@ -10,7 +10,7 @@ use crate::agent::{self, Config, Event};
 use crate::runtime::{self, Runtime};
 use crate::history::{self, History};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, Vec2};
 use serde_json::json;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -517,9 +517,22 @@ pub struct Agenthera {
     generation_stats: Option<crate::stream::GenerationStats>,
     inference_totals: crate::stream::InferenceTotals,
     last_inference: Option<crate::stream::InferenceMetrics>,
+    model_request: Option<ModelRequestProgress>,
+    recent_request_durations: VecDeque<Duration>,
     context_used: u64, context_capacity: u64, context_estimated: bool, compactions: u32,
     status: String,
     failed: bool,
+}
+
+#[derive(Clone)]
+struct ModelRequestProgress {
+    round: usize,
+    max_rounds: usize,
+    model: String,
+    started: Instant,
+    prompt_tokens: u64,
+    context_capacity: u64,
+    phase: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -647,7 +660,9 @@ impl Agenthera {
             settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None, pending_send: None,
             live_answer: None, live_reasoning: None,
             cancel: Arc::new(AtomicBool::new(false)), approval: None, started: None,
-            elapsed: Duration::ZERO, tokens: 0, generation_stats: None, inference_totals: Default::default(), last_inference: None, context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, status: "Ready".into(), failed: false,
+            elapsed: Duration::ZERO, tokens: 0, generation_stats: None, inference_totals: Default::default(), last_inference: None,
+            model_request: None, recent_request_durations: VecDeque::new(),
+            context_used: 0, context_capacity: 0, context_estimated: true, compactions: 0, status: "Ready".into(), failed: false,
         };
         if let Err(e) = runtime::ensure_directories() {
             app.settings_notice = e;
@@ -702,6 +717,8 @@ impl Agenthera {
         self.generation_stats = chat.run.generation_stats;
         self.inference_totals = chat.run.inference_totals;
         self.last_inference = chat.run.last_inference;
+        self.model_request = None;
+        self.recent_request_durations.clear();
         self.context_used = chat.run.context_used; self.context_capacity = chat.run.context_capacity;
         self.context_estimated = chat.run.context_estimated; self.compactions = chat.run.compactions;
         self.status.clone_from(&chat.run.status);
@@ -833,9 +850,91 @@ impl Agenthera {
         self.generation_stats = None;
         self.inference_totals = Default::default();
         self.last_inference = None;
+        self.model_request = None;
+        self.recent_request_durations.clear();
         self.context_used = 0; self.context_capacity = 0; self.context_estimated = true; self.compactions = 0;
         self.failed = false;
         self.status = "Ready".into();
+    }
+
+    fn model_request_panel(&self, ui: &mut egui::Ui) {
+        let Some(request) = &self.model_request else { return; };
+        let elapsed = request.started.elapsed();
+        let typical = typical_request_duration(&self.recent_request_durations);
+        let remaining = typical.and_then(|duration| duration.checked_sub(elapsed));
+        let fraction = typical.map_or(0.18, |duration| {
+            (elapsed.as_secs_f64() / duration.as_secs_f64().max(0.001)).clamp(0.02, 0.98) as f32
+        });
+        let progress_label = match (typical, remaining) {
+            (Some(_), Some(eta)) => format!(
+                "Estimated request progress · ETA {}",
+                format_duration(eta)
+            ),
+            (Some(duration), None) => format!(
+                "Past recent typical duration · median {}",
+                format_duration(duration)
+            ),
+            (None, _) => "Calibrating request timing · ETA available after two completed requests".into(),
+        };
+
+        let output = self.live_answer.or(self.live_reasoning)
+            .and_then(|index| self.sessions[self.selected].messages.get(index))
+            .and_then(|message| message.meter.label(false));
+        let context = format!(
+            "Prompt ~{} / {} context tokens · estimated",
+            request.prompt_tokens, request.context_capacity
+        );
+
+        let width = ui.available_width().min(720.0);
+        centered(ui, width, |ui| {
+            Frame::default()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(8)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(format!(
+                            "Model request {} / {}",
+                            request.round, request.max_rounds
+                        )).strong().color(PURPLE));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            muted(ui, &request.model);
+                        });
+                    });
+                    ui.label(RichText::new(&request.phase).color(TEXT).strong().wrap());
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_height(8.0)
+                            .animate(true)
+                            .text(progress_label),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        muted(ui, format!("Elapsed · {}", format_duration(elapsed)));
+                        ui.separator();
+                        muted(ui, format!("Round budget · {} of {} used", request.round, request.max_rounds));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        muted(ui, context);
+                        if let Some(output) = output {
+                            ui.separator();
+                            muted(ui, format!("Live output · {output}"));
+                        } else {
+                            ui.separator();
+                            muted(ui, "Waiting for first output token");
+                        }
+                    });
+                    if let (Some(duration), Some(eta)) = (typical, remaining) {
+                        muted(ui, format!(
+                            "ETA is based on the median of {} previous model requests ({})",
+                            self.recent_request_durations.len().min(5),
+                            format_duration(duration.saturating_sub(eta)),
+                        ));
+                    }
+                });
+        });
     }
 
     fn refresh_files(&mut self) {
@@ -948,6 +1047,7 @@ impl Agenthera {
     fn finish(&mut self, result: Result<String, String>) {
         crate::computer::revoke();
         self.elapsed = self.started.take().map(|t| t.elapsed()).unwrap_or_default();
+        self.model_request = None;
         self.rx = None;
         self.inference_gate.store(false, Ordering::Release);
         self.approval = None;
@@ -993,9 +1093,20 @@ impl Agenthera {
             received = true;
             match event {
                 Event::Activity(s) => {
-                    if !self.cancel.load(Ordering::Relaxed) && self.approval.is_none() { self.status = s.clone(); }
+                    if !self.cancel.load(Ordering::Relaxed) && self.approval.is_none() {
+                        self.status = s.clone();
+                        if let Some(progress) = &mut self.model_request {
+                            progress.phase.clone_from(&s);
+                        }
+                    }
                     self.activities.push(s);
                     if self.activities.len() > 2048 { self.activities.drain(..1024); }
+                }
+                Event::ModelRequestStarted { round, max_rounds, model, started, prompt_tokens, context_capacity } => {
+                    self.model_request = Some(ModelRequestProgress {
+                        round, max_rounds, model, started, prompt_tokens, context_capacity,
+                        phase: "Sending request to the inference server".into(),
+                    });
                 }
                 Event::WorkspaceChanged(path) => {
                     self.files.tool_changed(path.as_deref());
@@ -1003,7 +1114,19 @@ impl Agenthera {
                 }
                 Event::Tokens(n) => self.tokens = self.tokens.saturating_add(n),
                 Event::GenerationStats(stats) => { self.generation_stats = Some(stats); }
-                Event::InferenceMetrics(metrics) => { self.inference_totals.add(metrics); self.last_inference = Some(metrics); }
+                Event::InferenceMetrics(metrics) => {
+                    self.inference_totals.add(metrics);
+                    self.last_inference = Some(metrics);
+                    if metrics.request_ms.is_finite() && metrics.request_ms > 0.0 {
+                        self.recent_request_durations.push_back(Duration::from_secs_f64(
+                            (metrics.request_ms / 1000.0).clamp(0.05, 600.0),
+                        ));
+                        while self.recent_request_durations.len() > 5 {
+                            self.recent_request_durations.pop_front();
+                        }
+                    }
+                    self.model_request = None;
+                }
                 Event::CompletionTokens(_) => {},
                 Event::Context { used, capacity, estimated, compactions } => {
                     self.context_used = used; self.context_capacity = capacity;
@@ -1028,6 +1151,13 @@ impl Agenthera {
                     }
                     if !self.cancel.load(Ordering::Relaxed) {
                         self.status = if reasoning { "Reasoning".into() } else { "Generating response".into() };
+                        if let Some(progress) = &mut self.model_request {
+                            progress.phase = if reasoning {
+                                "Streaming model reasoning".into()
+                            } else {
+                                "Streaming assistant response".into()
+                            };
+                        }
                     }
                 }
                 Event::TokenProbabilities { tokens, at } => {
@@ -1036,6 +1166,9 @@ impl Agenthera {
                     }
                 }
                 Event::RoundTools => {
+                    if let Some(progress) = &mut self.model_request {
+                        progress.phase = "Model response received · preparing tool calls".into();
+                    }
                     if let Some(index) = self.live_answer.take() {
                         self.sessions[self.selected].messages[index].role = "progress".into();
                     }
@@ -1046,12 +1179,18 @@ impl Agenthera {
                         self.sessions[self.selected].messages[index].role = "progress".into();
                     }
                     self.sessions[self.selected].tool_draft(id, &name, &arguments, at);
-                    if !self.cancel.load(Ordering::Relaxed) { self.status = "Generating tool arguments".into(); }
+                    if !self.cancel.load(Ordering::Relaxed) {
+                        self.status = if name.is_empty() { "Receiving tool call".into() } else { format!("Receiving {name} tool call") };
+                        if let Some(progress) = &mut self.model_request {
+                            progress.phase.clone_from(&self.status);
+                        }
+                    }
                 }
                 Event::AdvisorToolLinked { advisor_id, id, name } => {
                     self.sessions[self.selected].link_advisor_tool(advisor_id, id, name);
                 }
                 Event::ToolStarted { id, title, detail } => {
+                    self.status = format!("Executing tool: {title}");
                     self.sessions[self.selected].start_tool(id, title, detail);
                 }
                 Event::ToolOutput { id, text, at } => {
@@ -1667,10 +1806,16 @@ impl Agenthera {
                     }
                     if self.busy() {
                         ui.add_space(12.0);
-                        ui.vertical_centered(|ui| {
-                            ui.spinner();
-                            muted(ui, &self.status);
-                        });
+                        if self.model_request.is_some() {
+                            self.model_request_panel(ui);
+                        } else {
+                            ui.vertical_centered(|ui| {
+                                ui.spinner();
+                                muted(ui, &self.status);
+                                let elapsed = self.started.map_or(self.elapsed, |started| started.elapsed());
+                                muted(ui, format!("Task elapsed · {}", format_duration(elapsed)));
+                            });
+                        }
                     }
                     ui.add_space(12.0);
                 });
@@ -1832,6 +1977,26 @@ fn centered(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui)) 
             add(ui);
         });
     });
+}
+
+fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs_f64();
+    if seconds >= 60.0 {
+        format!("{}m {:02}s", duration.as_secs() / 60, duration.as_secs() % 60)
+    } else if seconds >= 10.0 {
+        format!("{seconds:.0}s")
+    } else {
+        format!("{seconds:.1}s")
+    }
+}
+
+fn typical_request_duration(samples: &VecDeque<Duration>) -> Option<Duration> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let mut recent: Vec<_> = samples.iter().rev().take(5).copied().collect();
+    recent.sort_unstable();
+    Some(recent[recent.len() / 2])
 }
 
 fn send_modifiers(ctrl_enter: bool, modifiers: egui::Modifiers) -> bool {
@@ -3026,6 +3191,32 @@ pub(crate) mod ui_test_support {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn request_eta_requires_two_samples_and_uses_recent_median() {
+        let mut samples = VecDeque::from([
+            Duration::from_secs(20),
+            Duration::from_secs(40),
+            Duration::from_secs(25),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+        ]);
+        assert_eq!(typical_request_duration(&samples), Some(Duration::from_secs(30)));
+
+        samples.pop_back();
+        assert_eq!(typical_request_duration(&samples), Some(Duration::from_secs(30)));
+
+        let one_sample = VecDeque::from([Duration::from_secs(20)]);
+        assert_eq!(typical_request_duration(&one_sample), None);
+    }
+
+    #[test]
+    fn progress_duration_labels_remain_readable_at_different_scales() {
+        assert_eq!(format_duration(Duration::from_millis(1250)), "1.2s");
+        assert_eq!(format_duration(Duration::from_secs(12)), "12s");
+        assert_eq!(format_duration(Duration::from_secs(125)), "2m 05s");
+    }
 
     #[test]
     fn user_avatar_sits_immediately_right_of_right_aligned_message() {
