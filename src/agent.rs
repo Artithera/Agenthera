@@ -1002,7 +1002,12 @@ fn run(
         if let Some(n) = completion.usage { let _ = tx.send(Event::Tokens(n)); }
         if let Some(n) = completion.completion_tokens { let _ = tx.send(Event::CompletionTokens(n)); }
         if let Some(stats) = completion.stats { let _ = tx.send(Event::GenerationStats(stats)); }
-        if let Some(total) = completion.usage {
+        if let Some(input) = metrics.input {
+            let generated = metrics.generated.unwrap_or(0);
+            let total = input.saturating_add(generated);
+            context.observe(prompt, total, Some(generated));
+            let _ = tx.send(Event::Context { used: total, capacity: capacity as u64, estimated: false, compactions: context.count() });
+        } else if let Some(total) = completion.usage {
             context.observe(prompt, total, completion.completion_tokens);
             let _ = tx.send(Event::Context { used: total, capacity: capacity as u64, estimated: false, compactions: context.count() });
         }

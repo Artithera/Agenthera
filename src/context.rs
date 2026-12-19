@@ -227,7 +227,7 @@ mod tests {
         ];
         let mut context = Context::new(32768, &messages, None);
         let before = context.tokens(60_000);
-        context.observe(16_000, 10_800, Some(100));
+        context.observe(before, 10_800, Some(100));
         let after = context.tokens(60_000);
         assert!(after < before);
         assert!(after.abs_diff(10_700) < 100);
