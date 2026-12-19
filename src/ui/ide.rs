@@ -1560,6 +1560,28 @@ mod tests {
     }
 
     #[test]
+    fn workspace_editor_opens_full_size_screenshot_artifacts() {
+        let preview = crate::screenshot::Preview::from_rgb_native(
+            image::RgbImage::from_pixel(1280, 800, image::Rgb([36, 48, 64])),
+        );
+        let image = preview.artifact().unwrap().color_image().unwrap();
+        let mut editor = Editor::default();
+
+        editor.open_image(42, "Screenshot 42.png".into(), image);
+
+        assert_eq!(editor.tab_count(), 1);
+        assert_eq!(editor.selected_path(), None);
+        assert!(!editor.dirty());
+        assert!(matches!(
+            &editor.tabs[editor.selected.unwrap()],
+            Tab::Image(tab)
+                if tab.id == 42
+                    && tab.title == "Screenshot 42.png"
+                    && tab.image.resolution() == [1280, 800]
+        ));
+    }
+
+    #[test]
     fn computer_monitor_images_replace_one_center_preview_as_a_group() {
         let mut editor = Editor::default();
         let first = egui::ColorImage::new([2, 3], vec![Color32::WHITE; 6]);
