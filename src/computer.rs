@@ -4410,10 +4410,11 @@ mod tests {
             gate: Arc::new(Mutex::new(())),
             held: Arc::new(Mutex::new(Vec::new())),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
-        viewports: Arc::new(Mutex::new(ViewportState::default())),
-        selected_window: Arc::new(Mutex::new(None)),
-        window_refresh_required: Arc::new(Mutex::new(false)),
-        monitor_inventory_required: Arc::new(Mutex::new(false)),
+            observation: Arc::new(Mutex::new(None)),
+            viewports: Arc::new(Mutex::new(ViewportState::default())),
+            selected_window: Arc::new(Mutex::new(None)),
+            window_refresh_required: Arc::new(Mutex::new(false)),
+            monitor_inventory_required: Arc::new(Mutex::new(false)),
         };
         emergency(&shared);
         assert!(!shared.active.load(Ordering::Acquire));
@@ -4430,10 +4431,11 @@ mod tests {
             gate: Arc::new(Mutex::new(())),
             held: Arc::new(Mutex::new(vec![Held::Key(42), Held::Button(1)])),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
-        viewports: Arc::new(Mutex::new(ViewportState::default())),
-        selected_window: Arc::new(Mutex::new(None)),
-        window_refresh_required: Arc::new(Mutex::new(false)),
-        monitor_inventory_required: Arc::new(Mutex::new(false)),
+            observation: Arc::new(Mutex::new(None)),
+            viewports: Arc::new(Mutex::new(ViewportState::default())),
+            selected_window: Arc::new(Mutex::new(None)),
+            window_refresh_required: Arc::new(Mutex::new(false)),
+            monitor_inventory_required: Arc::new(Mutex::new(false)),
         };
         let held = drain_held(&shared);
         assert_eq!(held.len(), 2);
@@ -4551,10 +4553,11 @@ mod tests {
             gate: Arc::new(Mutex::new(())),
             held: Arc::new(Mutex::new(Vec::new())),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
-        viewports: Arc::new(Mutex::new(ViewportState::default())),
-        selected_window: Arc::new(Mutex::new(None)),
-        window_refresh_required: Arc::new(Mutex::new(false)),
-        monitor_inventory_required: Arc::new(Mutex::new(false)),
+            observation: Arc::new(Mutex::new(None)),
+            viewports: Arc::new(Mutex::new(ViewportState::default())),
+            selected_window: Arc::new(Mutex::new(None)),
+            window_refresh_required: Arc::new(Mutex::new(false)),
+            monitor_inventory_required: Arc::new(Mutex::new(false)),
         };
         let cancel_thread = {
             let task_cancel = task_cancel.clone();
