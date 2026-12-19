@@ -1314,7 +1314,7 @@ mod tests {
         ];
         let (embedding, server) = mock_embedding_server(1);
         let mut context = Context::new_for_chat_with_embedding(
-            4096,
+            32768,
             &messages,
             None,
             Some(&root),
