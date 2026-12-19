@@ -71,18 +71,11 @@ fn manual_patch_review_rejects_and_rechecks_the_disk() {
             ..Default::default()
         };
         let (tx, rx) = mpsc::sync_channel(64);
+        let cancel = AtomicBool::new(false);
+        let gate = Mutex::new(());
         let worker = thread::spawn(move || {
-            execute(
-                &root,
-                "apply_anchored",
-                &args,
-                &config,
-                "",
-                &tx,
-                &AtomicBool::new(false),
-                20,
-                &Mutex::new(()),
-            )
+            ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate)
+                .execute("apply_anchored", &args, 20)
         });
         let mut ready = false;
         let mut ended = None;
