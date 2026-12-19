@@ -1677,7 +1677,7 @@ fn accessibility_window_handle(window: Option<&NativeWindow>) -> Result<usize, S
             .next()
             .ok_or("Selected window has an invalid native ID.")?;
         return usize::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16)
-            .map_err(|_| "Selected window has an invalid native handle.");
+            .map_err(|_| "Selected window has an invalid native handle.".to_owned());
     }
     let handle = unsafe { GetForegroundWindow() };
     if handle.is_null() {
