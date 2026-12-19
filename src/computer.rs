@@ -1627,9 +1627,7 @@ fn enumerate_accessible_targets(
         return Err("Unsupported Windows UI Automation action.".into());
     }
     let value = STANDARD.encode(target_value.unwrap_or("").as_bytes());
-    let encode_identity = |field: Option<&str>| {
-        STANDARD.encode(field.unwrap_or("").as_bytes())
-    };
+    let encode_identity = |field: Option<&str>| STANDARD.encode(field.unwrap_or("").as_bytes());
     let expected_role = encode_identity(expected_identity.map(|target| target.role.as_str()));
     let expected_name = encode_identity(expected_identity.map(|target| target.name.as_str()));
     let expected_automation_id =
@@ -1882,18 +1880,15 @@ fn resolve_accessible_target(
     if requested_hwnd != current_hwnd {
         return Err("This target_id belongs to a different window. Refresh action=targets for the selected window and use a new ID.".into());
     }
-    let matches = enumerate_accessible_targets(
-        shared,
-        current_hwnd,
-        Some(runtime_id),
-        None,
-        None,
-        None,
-    )?;
+    let matches =
+        enumerate_accessible_targets(shared, current_hwnd, Some(runtime_id), None, None, None)?;
     if matches.len() != 1 {
         return Err("The UI element no longer exists or its accessibility ID changed. Refresh action=targets, then choose a current target_id.".into());
     }
-    let verified = matches.into_iter().next().ok_or("The UI Automation target disappeared.")?;
+    let verified = matches
+        .into_iter()
+        .next()
+        .ok_or("The UI Automation target disappeared.")?;
     let signature_matches = |target: &AccessibleTarget| {
         let current_signature = blake3::hash(
             format!("{}\0{}\0{}", target.role, target.name, target.automation_id).as_bytes(),
@@ -1921,7 +1916,10 @@ fn resolve_accessible_target(
     // The native action may itself change the element's accessible name or
     // state (for example, TogglePattern); the pre-action identity check is the
     // safety boundary, so do not misreport a successful action as stale after it.
-    let target = matches.into_iter().next().ok_or("The UI Automation target disappeared before its action.")?;
+    let target = matches
+        .into_iter()
+        .next()
+        .ok_or("The UI Automation target disappeared before its action.")?;
     Ok(target)
 }
 
@@ -2000,7 +1998,11 @@ fn accessible_target_action(
         target.role,
         crate::context::excerpt(&target.name, 100),
         crate::context::excerpt(&target.automation_id, 100),
-        if target.action_method.is_empty() { "focused native element" } else { &target.action_method },
+        if target.action_method.is_empty() {
+            "focused native element"
+        } else {
+            &target.action_method
+        },
     ))
 }
 
@@ -2994,7 +2996,10 @@ mod tests {
             "$ExpectedAutomationId",
             "$element.SetFocus()",
         ] {
-            assert!(script.contains(pattern), "missing UI Automation behavior: {pattern}");
+            assert!(
+                script.contains(pattern),
+                "missing UI Automation behavior: {pattern}"
+            );
         }
     }
 
