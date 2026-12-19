@@ -999,6 +999,7 @@ struct TurnWork {
     command_outputs: std::collections::VecDeque<(u64, String)>,
     web_pages: std::collections::VecDeque<(u64, String)>,
     invalid_commands: std::collections::HashMap<String, String>,
+    invalid_computer_actions: std::collections::HashMap<String, String>,
     missing_paths: std::collections::HashSet<String>,
     recovery: String,
     stalled: usize,
@@ -1078,6 +1079,14 @@ impl TurnWork {
             &normalized
         } else { args };
         Some(blake3::hash(format!("{}\0{args}", job.name).as_bytes()).to_hex().to_string())
+    }
+
+    fn repeated_computer_failure(&self, job: &ToolJob) -> Option<String> {
+        if job.name != "computer" { return None; }
+        let key = Self::key(job)?;
+        self.invalid_computer_actions.get(&key).map(|prior| format!(
+            "Repeated failed desktop action was not executed. Earlier diagnostic: {prior}. Do not repeat identical arguments. Inspect a fresh screenshot or corrected monitor information, then choose a new action with coordinates derived from that evidence."
+        ))
     }
 
     fn reuse_read(root: &Path, job: &ToolJob, config: &Config, messages: &[Value]) -> Option<String> {
@@ -1229,6 +1238,8 @@ impl TurnWork {
                 } else if job.name == "run_command" && Self::key(job).is_some_and(|key| self.invalid_commands.contains_key(&key)) {
                     let prior = Self::key(job).and_then(|key| self.invalid_commands.get(&key)).unwrap();
                     Some((format!("Repeated invalid command not executed. Earlier diagnostic: {prior}"), false))
+                } else if let Some(repeated) = self.repeated_computer_failure(job) {
+                    Some((repeated, false))
                 } else if job.name == "web_find" {
                     let result=job.args.as_ref().map_err(Clone::clone).and_then(|args|{
                         if !config.web_browsing || config.semantic.is_some(){return Err("Web browsing disabled.".into());}
@@ -1272,13 +1283,25 @@ impl TurnWork {
         for (job, result) in jobs.iter().zip(results) {
             let Some(key) = Self::key(job) else { continue };
             let output = result.message["content"].as_str().unwrap_or("");
+            if job.name == "computer" {
+                if output.starts_with("Repeated failed desktop action") {
+                    recovery = Some("A prior desktop action failed. Do not retry its unchanged arguments. Use a fresh screenshot, verify the selected monitor and screenshot pixel dimensions, then issue a materially corrected action.".into());
+                    continue;
+                }
+                if result.success {
+                    self.invalid_computer_actions.clear();
+                } else {
+                    self.invalid_computer_actions.insert(key.clone(), crate::context::excerpt(output, 420));
+                    recovery = Some("A Computer Use action failed. Do not repeat the same action with identical arguments. Inspect the latest screenshot and monitor report, use screenshot pixel coordinates rather than native display coordinates, or request a fresh screenshot if the display changed.".into());
+                }
+            }
             if let Some(hint) = file_tool_recovery(&job.name, result.success, output) {
                 recovery = Some(hint.to_owned());
             }
             if output == "Error: User denied approval." || output == "Error: Approval dismissed." || output.starts_with("Error: Independent reviewer denied command.") {
                 self.denied.insert(key.clone());
             }
-            if output.starts_with("Reused unchanged source") || output.starts_with("Repeated denied action") || output.starts_with("Repeated invalid command") || output.starts_with("Repeated missing path") {
+            if output.starts_with("Reused unchanged source") || output.starts_with("Repeated denied action") || output.starts_with("Repeated invalid command") || output.starts_with("Repeated missing path") || output.starts_with("Repeated failed desktop action") {
                 if output.starts_with("Repeated invalid command") && !self.recovery.is_empty() { recovery = Some(self.recovery.clone()); }
                 continue;
             }
@@ -5040,7 +5063,30 @@ mod tests {
         assert!(description.contains("fresh screenshot returned by that same action"));
         assert!(description.contains("moves the pointer and clicks atomically"));
         assert!(description.contains("Use move only when repositioning the pointer without clicking."));
-        assert!(!description.contains("before any coordinate action"));
+        assert!(description.contains("call action=start first"));
+        assert!(description.contains("only then call action=monitors"));
+        assert!(description.contains("not native display pixels or global desktop coordinates"));
+        assert!(description.contains("inspect the other listed monitor indices"));
+        assert!(description.contains("never repeat identical failed arguments"));
+    }
+
+    #[test]
+    fn repeated_failed_computer_action_is_blocked_until_new_evidence() {
+        let job = ToolJob { id: "failed-click".into(), name: "computer".into(),
+            args: Ok(json!({"action":"click","monitor":0,"x":25,"y":970})), activity_id: 1 };
+        let mut work = TurnWork::default();
+        work.invalid_computer_actions.insert(TurnWork::key(&job).unwrap(),
+            "outside screenshot bounds 1024x576".into());
+        let repeated = work.repeated_computer_failure(&job).unwrap();
+        assert!(repeated.contains("Repeated failed desktop action was not executed"));
+        assert!(repeated.contains("1024x576"));
+        let corrected = ToolJob { args: Ok(json!({"action":"click","monitor":0,"x":25,"y":575})), ..job.clone() };
+        assert!(work.repeated_computer_failure(&corrected).is_none());
+        let screenshot = ToolJob { id: "fresh".into(), name: "computer".into(),
+            args: Ok(json!({"action":"screenshot","monitor":0})), activity_id: 2 };
+        let result = JobResult { message: json!({"content":"Captured monitor 0 (1920x1080 native; 1024x576 screenshot)."}), success: true, image: None };
+        work.observe(std::slice::from_ref(&screenshot), std::slice::from_ref(&result));
+        assert!(work.invalid_computer_actions.is_empty());
     }
 
     #[test]
