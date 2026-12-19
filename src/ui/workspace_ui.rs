@@ -86,11 +86,11 @@ fn agent_tools_header_rect(bounds: egui::Rect, open: bool) -> egui::Rect {
     )
 }
 
-fn agent_tools_top_spacer(available_height: f32, item_spacing: f32, open: bool) -> f32 {
+fn agent_tools_top_spacer(available_height: f32, open: bool) -> f32 {
     if open {
         0.0
     } else {
-        (available_height - AGENT_TOOLS_HEADER_HEIGHT - item_spacing).max(0.0)
+        (available_height - AGENT_TOOLS_HEADER_HEIGHT).max(0.0)
     }
 }
 
@@ -409,11 +409,7 @@ impl Agenthera {
             section.toggle(ui);
         }
 
-        let top_spacer = agent_tools_top_spacer(
-            bounds.height(),
-            ui.spacing().item_spacing.y,
-            section.is_open(),
-        );
+        let top_spacer = agent_tools_top_spacer(bounds.height(), section.is_open());
         if top_spacer > 0.0 {
             ui.add_space(top_spacer);
         }
@@ -968,7 +964,7 @@ mod interaction_tests {
         open: bool,
     ) -> (egui::Rect, egui::Rect, Option<egui::Rect>) {
         let bounds = ui.available_rect_before_wrap();
-        let spacer = agent_tools_top_spacer(bounds.height(), ui.spacing().item_spacing.y, open);
+        let spacer = agent_tools_top_spacer(bounds.height(), open);
         if spacer > 0.0 {
             ui.add_space(spacer);
         }
