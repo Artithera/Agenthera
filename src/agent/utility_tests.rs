@@ -17,7 +17,8 @@ fn utilities_run_in_normal_turns_and_expand_only_when_requested() {
         with_approved_file_edits(|tx| {
             ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate)
                 .execute(name, &args, 1)
-        }).0
+        })
+        .0
     };
     assert_eq!(
         run("calculator", json!({"expression":"6 * 7"})).unwrap(),
@@ -250,13 +251,14 @@ fn new_file_draft_can_call_utilities_before_writing() {
     assert!(events.iter().any(|event| matches!(event, Event::LiveChange { id: u64::MAX, .. })));
     assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: u64::MAX, .. })));
     assert!(with_approved_file_edits(|tx| {
-        ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate)
-            .execute(
-                "write_file",
-                &json!({"path":"invalid.txt","content":"x","instruction":"y"}),
-                u64::MAX,
-            )
-    }).0.is_err());
+        ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate).execute(
+            "write_file",
+            &json!({"path":"invalid.txt","content":"x","instruction":"y"}),
+            u64::MAX,
+        )
+    })
+    .0
+    .is_err());
     assert!(!root.join("invalid.txt").exists());
     fs::remove_dir_all(dir).unwrap();
 }
