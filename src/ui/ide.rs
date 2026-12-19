@@ -1141,17 +1141,19 @@ impl Editor {
                                 .corner_radius(6)
                                 .inner_margin(8)
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(&screen.label).size(12.0).color(MUTED));
-                                    let original = Vec2::new(width as f32, height as f32);
-                                    let scale = (per_screen_width / original.x.max(1.0))
-                                        .min(max_height / original.y.max(1.0))
-                                        .min(1.0);
-                                    ui.image((texture.id(), original * scale));
-                                    ui.label(
-                                        RichText::new(format!("{width} × {height}"))
-                                            .size(11.0)
-                                            .color(MUTED),
-                                    );
+                                    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                        ui.label(RichText::new(&screen.label).size(12.0).color(MUTED));
+                                        let original = Vec2::new(width as f32, height as f32);
+                                        let scale = (per_screen_width / original.x.max(1.0))
+                                            .min(max_height / original.y.max(1.0))
+                                            .min(1.0);
+                                        ui.image((texture.id(), original * scale));
+                                        ui.label(
+                                            RichText::new(format!("{width} × {height}"))
+                                                .size(11.0)
+                                                .color(MUTED),
+                                        );
+                                    });
                                 });
                         }
                     });
