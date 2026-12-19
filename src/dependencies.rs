@@ -235,6 +235,8 @@ mod tests{
         ]});
         let assets=parse_assets("example/tool",&body.to_string()).unwrap();
         assert_eq!(assets.len(),2);
+        assert_eq!(assets[0].name,"tool-win.zip");
+        assert_eq!(assets[1].name,"other.exe");
         assert_eq!(assets[0].size,1024);
         assert_eq!(assets[0].tag,"v1.2.3");
         assert!(assets[0].url.starts_with("https://github.com/example/tool/"));

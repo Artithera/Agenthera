@@ -972,6 +972,7 @@ mod tests {
     fn opening_a_project_does_not_recreate_wiped_metadata() {
         let root = std::env::temp_dir().join(format!("agenthera-semantic-lazy-{}", crate::history::new_id()));
         fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let store = Store::open(root.clone()).unwrap();
         assert!(!root.join(".agenthera").exists());
         assert!(store.load_rules().unwrap().rules.is_empty());
