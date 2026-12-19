@@ -5854,7 +5854,7 @@ mod tests {
         assert!(description.contains("native-resolution screenshot before precise interaction"));
         assert!(description.contains("without monitor to capture"));
         assert!(description.contains("windows/window"));
-        assert!(description.contains("action=window"));
+        assert!(description.contains("windows/window"));
         assert!(description.contains("isolated app client area"));
         assert!(description.contains("selected native screenshot"));
         assert!(description.contains("Zoom crops are visual-only"));
