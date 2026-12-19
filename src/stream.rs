@@ -400,7 +400,9 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
 }
 
 pub fn read(
-    reader: impl Read, event_stream: bool, cancel: &AtomicBool,
+    reader: impl Read,
+    event_stream: bool,
+    cancel: &AtomicBool,
     publish: impl FnMut(bool, &str),
 ) -> Result<Completion, String> {
     read_with_tools(reader, event_stream, cancel, publish, |_, _, _| {})
@@ -419,7 +421,8 @@ pub fn read_agent(
     event_stream: bool,
     cancel: &AtomicBool,
     sequential_writes: bool,
-    publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
+    publish: impl FnMut(bool, &str),
+    tool_delta: impl FnMut(usize, &str, &str),
 ) -> Result<Completion, String> {
     read_agent_checked(reader, event_stream, cancel, sequential_writes, publish, tool_delta, |_, _, _| Ok(()))
 }
