@@ -137,16 +137,33 @@ pub(crate) struct Plan {
 fn explicitly_requests_full_rewrite(instruction: &str) -> bool {
     let instruction = instruction.to_ascii_lowercase();
     let rewrite_action = [
-        "rewrite", "replace", "rebuild", "redesign", "recreate", "start over",
+        "rewrite",
+        "replace",
+        "rebuild",
+        "redesign",
+        "recreate",
+        "start over",
     ]
     .iter()
     .any(|action| instruction.contains(action));
     let whole_file_scope = [
-        "entire file", "whole file", "entire document", "whole document",
-        "entire source", "whole source", "entire stylesheet", "whole stylesheet",
-        "entire script", "whole script", "entire page", "whole page",
-        "all file contents", "all document contents", "all source contents",
-        "all of the file", "all of the document",
+        "entire file",
+        "whole file",
+        "entire document",
+        "whole document",
+        "entire source",
+        "whole source",
+        "entire stylesheet",
+        "whole stylesheet",
+        "entire script",
+        "whole script",
+        "entire page",
+        "whole page",
+        "all file contents",
+        "all document contents",
+        "all source contents",
+        "all of the file",
+        "all of the document",
     ]
     .iter()
     .any(|scope| instruction.contains(scope));
@@ -1283,12 +1300,27 @@ mod tests {
     #[test]
     fn full_requires_an_explicit_small_unbounded_whole_file_rewrite() {
         let small = "x".repeat(FULL_REWRITE_MAX_BYTES);
-        let full = Plan::new(&small, "full", 8192, "Rewrite the entire document", None, None).unwrap();
+        let full = Plan::new(
+            &small,
+            "full",
+            8192,
+            "Rewrite the entire document",
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(full.strategy, Strategy::Full);
 
         let too_large = "x".repeat(FULL_REWRITE_MAX_BYTES + 1);
-        let error = Plan::new(&too_large, "full", 8192, "Rewrite the entire document", None, None)
-            .unwrap_err();
+        let error = Plan::new(
+            &too_large,
+            "full",
+            8192,
+            "Rewrite the entire document",
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("no larger than 2400 bytes"));
 
         let localized = Plan::new(
@@ -1313,7 +1345,15 @@ mod tests {
         .unwrap_err();
         assert!(partial_instruction.contains("explicitly request rewriting the entire file"));
 
-        let auto = Plan::new(&small, "auto", 8192, "Rewrite the entire document", None, None).unwrap();
+        let auto = Plan::new(
+            &small,
+            "auto",
+            8192,
+            "Rewrite the entire document",
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(auto.strategy, Strategy::Incremental);
     }
 
