@@ -824,7 +824,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
 
     wait_for_settle(&shared, settle_ms)?;
     check(&shared)?;
-    let preview = if action == "overview" {
+    let mut preview = if action == "overview" {
         capture_overview()?
     } else {
         capture(&monitor, frame.region, desktop_origin)?
@@ -835,6 +835,23 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             .set(monitor.clone(), frame);
         shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?
             .record(monitor.clone(), frame.region);
+    }
+
+    let pointer_pixel = if action == "overview" {
+        None
+    } else {
+        cursor_position().ok().and_then(|position| {
+            map_input_point_to_image(
+                &monitor,
+                frame.region,
+                frame.image_size,
+                desktop_origin,
+                position,
+            )
+        })
+    };
+    if let Some((x, y)) = pointer_pixel {
+        preview.mark_pointer(x, y);
     }
 
     let coordinate_frame = if action == "overview" {
@@ -850,7 +867,16 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             frame.region.x, frame.region.y, frame.region.width, frame.region.height
         )
     };
-    let report = format!("{report}{coordinate_frame}");
+    let pointer_note = if action == "overview" {
+        String::new()
+    } else if let Some((x, y)) = pointer_pixel {
+        format!(
+            "\nOS-verified pointer position: screenshot pixel ({x}, {y}). A bright crosshair marks the actual pointer location in the attached image; use it as a coordinate anchor for subsequent actions."
+        )
+    } else {
+        "\nThe OS pointer is outside this target viewport or its position could not be read; no pointer marker is shown.".into()
+    };
+    let report = format!("{report}{coordinate_frame}{pointer_note}");
     let report = if settle_ms > 0 {
         format!("{report}\nWaited {settle_ms} ms for the interface to settle before capturing the post action screenshot.")
     } else {
@@ -1037,6 +1063,35 @@ fn map_view_image_point(
         i32::try_from(desktop_y - i64::from(desktop_origin.1))
             .map_err(|_| "Desktop y coordinate is outside the supported range.")?,
     ))
+}
+
+fn map_input_point_to_image(
+    monitor: &Monitor,
+    region: CaptureRegion,
+    image_size: (u32, u32),
+    desktop_origin: (i32, i32),
+    pointer: (i32, i32),
+) -> Option<(u32, u32)> {
+    if image_size.0 == 0 || image_size.1 == 0 || region.width == 0 || region.height == 0 {
+        return None;
+    }
+    let origin_x = i64::from(monitor.x) + i64::from(region.x) - i64::from(desktop_origin.0);
+    let origin_y = i64::from(monitor.y) + i64::from(region.y) - i64::from(desktop_origin.1);
+    let local_x = i64::from(pointer.0) - origin_x;
+    let local_y = i64::from(pointer.1) - origin_y;
+    if local_x < 0 || local_y < 0
+        || local_x >= i64::from(region.width)
+        || local_y >= i64::from(region.height)
+    {
+        return None;
+    }
+
+    // Invert map_view_image_point's pixel-center transform.
+    let x = ((local_x * 2 + 1) * i64::from(image_size.0)
+        / (2 * i64::from(region.width))) as u32;
+    let y = ((local_y * 2 + 1) * i64::from(image_size.1)
+        / (2 * i64::from(region.height))) as u32;
+    Some((x.min(image_size.0 - 1), y.min(image_size.1 - 1)))
 }
 
 #[cfg(any(windows, test))]
@@ -1464,10 +1519,47 @@ fn capture(
 }
 
 #[cfg(windows)]
+fn cursor_position() -> Result<(i32, i32), String> {
+    let mut point = CursorPoint::default();
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        Err("Reading the Windows pointer position failed.".into())
+    } else {
+        Ok((point.x, point.y))
+    }
+}
+
+#[cfg(windows)]
 fn move_to(x:i32,y:i32)->Result<(),String>{
     let (dx,dy)=absolute_mouse_coordinates(x,y)?;
     mouse(dx,dy,0,0x0001|0x8000|0x4000)
 }
+#[cfg(target_os = "linux")]
+fn cursor_position() -> Result<(i32, i32), String> {
+    unsafe {
+        let display = open_x11()?;
+        let root = XDefaultRootWindow(display);
+        let (mut root_return, mut child_return) = (0, 0);
+        let (mut root_x, mut root_y, mut window_x, mut window_y, mut mask) = (0, 0, 0, 0, 0);
+        let available = XQueryPointer(
+            display,
+            root,
+            &mut root_return,
+            &mut child_return,
+            &mut root_x,
+            &mut root_y,
+            &mut window_x,
+            &mut window_y,
+            &mut mask,
+        ) != 0;
+        XCloseDisplay(display);
+        if available {
+            Ok((root_x, root_y))
+        } else {
+            Err("Reading the X11 pointer position failed.".into())
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn move_to(x:i32,y:i32)->Result<(),String>{unsafe{let d=open_x11()?;let r=XTestFakeMotionEvent(d,XDefaultScreen(d),x,y,0);XFlush(d);XCloseDisplay(d);if r==0{Err("X11 pointer movement rejected.".into())}else{Ok(())}}}
 
@@ -1522,10 +1614,19 @@ struct MonitorInfoExW { size: u32, monitor: WinRect, work: WinRect, flags: u32, 
 #[repr(C)] struct BitmapInfo{header:BitmapInfoHeader,colors:[RgbQuad;1]}
 
 #[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct CursorPoint {
+    x: c_int,
+    y: c_int,
+}
+
+#[cfg(windows)]
 #[link(name="user32")]
 extern "system"{
     fn GetAsyncKeyState(key:c_int)->i16;
     fn GetSystemMetrics(index:c_int)->c_int;
+    fn GetCursorPos(point:*mut CursorPoint)->i32;
     fn GetDC(window:*mut c_void)->*mut c_void;
     fn ReleaseDC(window:*mut c_void,dc:*mut c_void)->c_int;
     fn SendInput(count:u32,inputs:*const Input,size:c_int)->u32;
@@ -1552,6 +1653,7 @@ extern "C"{
     fn XGetImage(d:*mut c_void,dr:c_ulong,x:c_int,y:c_int,w:u32,h:u32,mask:c_ulong,format:c_int)->*mut c_void;
     fn XGetPixel(i:*mut c_void,x:c_int,y:c_int)->c_ulong;
     fn XDestroyImage(i:*mut c_void)->c_int;
+    fn XQueryPointer(d:*mut c_void,w:c_ulong,root:*mut c_ulong,child:*mut c_ulong,root_x:*mut c_int,root_y:*mut c_int,window_x:*mut c_int,window_y:*mut c_int,mask:*mut u32)->c_int;
     fn XQueryKeymap(d:*mut c_void,keys:*mut c_char)->c_int;
     fn XStringToKeysym(s:*const c_char)->c_ulong;
     fn XKeysymToKeycode(d:*mut c_void,s:c_ulong)->u8;
