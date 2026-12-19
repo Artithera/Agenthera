@@ -193,10 +193,10 @@ impl Preview {
             }
         };
 
-        // Keep the control center unobstructed; the short broken arms show the
-        // pointer location without covering a small icon beneath the hotspot.
-        for offset in -9i32..=9 {
-            if offset.abs() < 4 {
+        // Keep the control center unobstructed. The five-pixel broken arms are
+        // sized for the quarter-resolution Computer Use previews.
+        for offset in -2i32..=2 {
+            if offset.abs() < 1 {
                 continue;
             }
             paint(x as i32 - 1, y as i32 + offset, [0, 0, 0]);
@@ -1130,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_marker_is_drawn_at_the_requested_image_pixel_without_resizing() {
+    fn pointer_marker_is_compact_for_quarter_resolution_screenshots() {
         let mut preview = Preview::from_rgb_native(RgbImage::from_pixel(
             40,
             30,
@@ -1139,8 +1139,8 @@ mod tests {
         preview.mark_pointer(20, 15);
         assert_eq!(preview.dimensions(), (40, 30));
         assert_eq!(preview.0.get_pixel(20, 15).0, [40, 40, 40]);
-        assert_eq!(preview.0.get_pixel(20, 8).0, [0, 255, 255]);
-        assert_eq!(preview.0.get_pixel(13, 15).0, [0, 255, 255]);
+        assert_eq!(preview.0.get_pixel(20, 13).0, [0, 255, 255]);
+        assert_eq!(preview.0.get_pixel(18, 15).0, [0, 255, 255]);
     }
 
     #[test]
