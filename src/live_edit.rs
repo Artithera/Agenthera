@@ -399,19 +399,42 @@ impl Buffer {
         Ok((start, end, position))
     }
 
-    fn trim_repeated_closing_tags(&self, start: usize, end: usize, text: &str) -> Result<String, String> {
+    fn trim_repeated_closing_tags(
+        &self,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) -> Result<String, String> {
         if text.is_empty() || !markup_source(&self.begin.path) {
             return Ok(text.to_owned());
         }
-        let start_line = self.index.binary_search(&start).map_err(|_| "Edit start is not an original line boundary.")?;
-        let end_line = self.index.binary_search(&end).map_err(|_| "Edit end is not an original line boundary.")?;
+        let start_line = self
+            .index
+            .binary_search(&start)
+            .map_err(|_| "Edit start is not an original line boundary.")?;
+        let end_line = self
+            .index
+            .binary_search(&end)
+            .map_err(|_| "Edit end is not an original line boundary.")?;
         let original: Vec<_> = self.begin.original.split_inclusive('\n').collect();
         let inserted: Vec<_> = text.split_inclusive('\n').collect();
         let repeats_before = start_line > 0
-            && inserted.first().zip(original.get(start_line - 1))
-                .is_some_and(|(new, old)| closing_markup_tag(new).is_some_and(|tag| closing_markup_tag(old).is_some_and(|prior| prior == tag)));
-        let repeats_after = inserted.last().zip(original.get(end_line))
-            .is_some_and(|(new, old)| closing_markup_tag(new).is_some_and(|tag| closing_markup_tag(old).is_some_and(|next| next == tag)));
+            && inserted
+                .first()
+                .zip(original.get(start_line - 1))
+                .is_some_and(|(new, old)| {
+                    closing_markup_tag(new).is_some_and(|tag| {
+                        closing_markup_tag(old).is_some_and(|prior| prior == tag)
+                    })
+                });
+        let repeats_after =
+            inserted
+                .last()
+                .zip(original.get(end_line))
+                .is_some_and(|(new, old)| {
+                    closing_markup_tag(new)
+                        .is_some_and(|tag| closing_markup_tag(old).is_some_and(|next| next == tag))
+                });
         let first = usize::from(repeats_before);
         let last = inserted.len().saturating_sub(usize::from(repeats_after));
         Ok(inserted.get(first..last).unwrap_or_default().concat())
@@ -558,8 +581,14 @@ impl Buffer {
 }
 
 fn markup_source(path: &Path) -> bool {
-    matches!(path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-        "html" | "htm" | "xhtml" | "xml" | "vue" | "svelte")
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "html" | "htm" | "xhtml" | "xml" | "vue" | "svelte"
+    )
 }
 
 fn code_source(path: &Path) -> bool {
@@ -611,7 +640,9 @@ fn has_new_duplicate_declaration_block(original: &str, working: &str) -> bool {
 
 fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), String> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    if markup_source(path) { validate_markup_closing_tags(original, working)?; }
+    if markup_source(path) {
+        validate_markup_closing_tags(original, working)?;
+    }
     match extension.as_str() {
         "rs" => {
             syn::parse_file(working)
@@ -637,7 +668,11 @@ fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), 
 
 fn closing_markup_tag(line: &str) -> Option<&str> {
     let tag = line.trim().strip_prefix("</")?.strip_suffix('>')?.trim();
-    (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))).then_some(tag)
+    (!tag.is_empty()
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.')))
+    .then_some(tag)
 }
 
 fn validate_markup_closing_tags(original: &str, working: &str) -> Result<(), String> {
@@ -647,21 +682,34 @@ fn validate_markup_closing_tags(original: &str, working: &str) -> Result<(), Str
         while let Some(relative) = source[cursor..].find('<') {
             let start = cursor + relative;
             if source[start..].starts_with("<!--") {
-                cursor = source[start + 4..].find("-->").map_or(source.len(), |end| start + 4 + end + 3);
+                cursor = source[start + 4..]
+                    .find("-->")
+                    .map_or(source.len(), |end| start + 4 + end + 3);
                 continue;
             }
             let mut name_start = start + 1;
             let closing = source[name_start..].starts_with('/');
-            if closing { name_start += 1; }
-            let Some(first) = source[name_start..].chars().next() else { break; };
-            if !first.is_ascii_alphabetic() && first != '_' { cursor = name_start; continue; }
-            let name_end = source[name_start..].find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.')))
+            if closing {
+                name_start += 1;
+            }
+            let Some(first) = source[name_start..].chars().next() else {
+                break;
+            };
+            if !first.is_ascii_alphabetic() && first != '_' {
+                cursor = name_start;
+                continue;
+            }
+            let name_end = source[name_start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.')))
                 .map_or(source.len(), |end| name_start + end);
             let name = &source[name_start..name_end];
-            let Some(tag_end_rel) = source[name_end..].find('>') else { break; };
+            let Some(tag_end_rel) = source[name_end..].find('>') else {
+                break;
+            };
             let tag_end = name_end + tag_end_rel;
-            if closing { result.entry(name.to_owned()).or_insert((0, 0)).1 += 1; }
-            else if !source[name_end..tag_end].trim_end().ends_with('/') {
+            if closing {
+                result.entry(name.to_owned()).or_insert((0, 0)).1 += 1;
+            } else if !source[name_end..tag_end].trim_end().ends_with('/') {
                 result.entry(name.to_owned()).or_insert((0, 0)).0 += 1;
             }
             cursor = tag_end + 1;
@@ -1110,18 +1158,27 @@ mod tests {
         let original = "<section>\n  <p>Old</p>\n</section>\n";
         let mut invalid = buffer(original, "full");
         invalid.begin.path = PathBuf::from("index.html");
-        invalid.append("<section>\n  <p>New</p>\n</section>\n</section>\n").unwrap();
+        invalid
+            .append("<section>\n  <p>New</p>\n</section>\n</section>\n")
+            .unwrap();
         let error = invalid.finish().unwrap_err();
         assert!(error.contains("unmatched closing tag </section>"));
         assert_eq!(invalid.begin.original.as_ref(), original);
         let mut unclosed = buffer(original, "full");
         unclosed.begin.path = PathBuf::from("index.html");
-        unclosed.append("<section>\n  <p>New</p>\n</section>\n<aside>New\n").unwrap();
-        assert!(unclosed.finish().unwrap_err().contains("unmatched opening tag <aside>"));
+        unclosed
+            .append("<section>\n  <p>New</p>\n</section>\n<aside>New\n")
+            .unwrap();
+        assert!(unclosed
+            .finish()
+            .unwrap_err()
+            .contains("unmatched opening tag <aside>"));
 
         let mut balanced = buffer(original, "full");
         balanced.begin.path = PathBuf::from("index.html");
-        balanced.append("<section>\n  <p>New</p>\n</section>\n<aside>New</aside>\n").unwrap();
+        balanced
+            .append("<section>\n  <p>New</p>\n</section>\n<aside>New</aside>\n")
+            .unwrap();
         balanced.finish().unwrap();
     }
 
