@@ -63,142 +63,6 @@ impl Monitor {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StitchedFrame {
-    desktop_origin: (i32, i32),
-    native_size: (u32, u32),
-    image_size: (u32, u32),
-}
-fn stitched_frame(monitors: &[Monitor]) -> Result<StitchedFrame, String> {
-    if monitors.is_empty() {
-        return Err("No active display monitors were detected.".into());
-    }
-    let left = monitors.iter().map(|m| i64::from(m.x)).min().unwrap_or(0);
-    let top = monitors.iter().map(|m| i64::from(m.y)).min().unwrap_or(0);
-    let right = monitors
-        .iter()
-        .map(|m| i64::from(m.x) + i64::from(m.width))
-        .max()
-        .unwrap_or(left);
-    let bottom = monitors
-        .iter()
-        .map(|m| i64::from(m.y) + i64::from(m.height))
-        .max()
-        .unwrap_or(top);
-    let width = u32::try_from(right - left)
-        .map_err(|_| "Virtual desktop width is outside supported bounds.")?;
-    let height = u32::try_from(bottom - top)
-        .map_err(|_| "Virtual desktop height is outside supported bounds.")?;
-    if width == 0 || height == 0 {
-        return Err("Virtual desktop dimensions are invalid.".into());
-    }
-    Ok(StitchedFrame {
-        desktop_origin: (
-            i32::try_from(left)
-                .map_err(|_| "Virtual desktop x origin is outside supported bounds.")?,
-            i32::try_from(top)
-                .map_err(|_| "Virtual desktop y origin is outside supported bounds.")?,
-        ),
-        native_size: (width, height),
-        image_size: Preview::stitched_resolution(width, height),
-    })
-}
-fn stitched_monitor_image_rect(frame: StitchedFrame, monitor: &Monitor) -> (i32, i32, i32, i32) {
-    let sx = f64::from(frame.image_size.0) / f64::from(frame.native_size.0);
-    let sy = f64::from(frame.image_size.1) / f64::from(frame.native_size.1);
-    let left = (f64::from(monitor.x - frame.desktop_origin.0) * sx).round() as i32;
-    let top = (f64::from(monitor.y - frame.desktop_origin.1) * sy).round() as i32;
-    let right = (f64::from(monitor.x - frame.desktop_origin.0 + monitor.width) * sx).round() as i32;
-    let bottom =
-        (f64::from(monitor.y - frame.desktop_origin.1 + monitor.height) * sy).round() as i32;
-    (left, top, right - left, bottom - top)
-}
-fn stitched_rect_to_monitor(
-    frame: StitchedFrame,
-    monitor: &Monitor,
-    x: i64,
-    y: i64,
-    width: i64,
-    height: i64,
-) -> Result<(u32, u32, u32, u32), String> {
-    if x < 0
-        || y < 0
-        || width < 8
-        || height < 8
-        || x.checked_add(width)
-            .is_none_or(|right| right > i64::from(frame.image_size.0))
-        || y.checked_add(height)
-            .is_none_or(|bottom| bottom > i64::from(frame.image_size.1))
-    {
-        return Err(format!(
-            "Stitched crop must be at least 8x8 pixels and fully inside the {}x{} composite.",
-            frame.image_size.0, frame.image_size.1
-        ));
-    }
-    let scale_left = x * i64::from(frame.native_size.0) / i64::from(frame.image_size.0);
-    let scale_top = y * i64::from(frame.native_size.1) / i64::from(frame.image_size.1);
-    let right_pixel = x + width;
-    let bottom_pixel = y + height;
-    let scale_right =
-        (right_pixel * i64::from(frame.native_size.0) + i64::from(frame.image_size.0) - 1)
-            / i64::from(frame.image_size.0);
-    let scale_bottom =
-        (bottom_pixel * i64::from(frame.native_size.1) + i64::from(frame.image_size.1) - 1)
-            / i64::from(frame.image_size.1);
-    let desktop_left = i64::from(frame.desktop_origin.0) + scale_left;
-    let desktop_top = i64::from(frame.desktop_origin.1) + scale_top;
-    let desktop_right = i64::from(frame.desktop_origin.0) + scale_right;
-    let desktop_bottom = i64::from(frame.desktop_origin.1) + scale_bottom;
-    if desktop_left < i64::from(monitor.x)
-        || desktop_top < i64::from(monitor.y)
-        || desktop_right > i64::from(monitor.x) + i64::from(monitor.width)
-        || desktop_bottom > i64::from(monitor.y) + i64::from(monitor.height)
-    {
-        return Err(format!(
-            "The stitched crop intersects a monitor edge or desktop gap. Select only pixels inside monitor {}'s listed stitched rectangle.",
-            monitor.index
-        ));
-    }
-    Ok((
-        u32::try_from(desktop_left - i64::from(monitor.x))
-            .map_err(|_| "Stitched crop x is outside the monitor.")?,
-        u32::try_from(desktop_top - i64::from(monitor.y))
-            .map_err(|_| "Stitched crop y is outside the monitor.")?,
-        u32::try_from(desktop_right - desktop_left)
-            .map_err(|_| "Stitched crop width is outside the monitor.")?,
-        u32::try_from(desktop_bottom - desktop_top)
-            .map_err(|_| "Stitched crop height is outside the monitor.")?,
-    ))
-}
-
-fn stitched_point_to_monitor(
-    frame: StitchedFrame,
-    monitor: &Monitor,
-    x: i32,
-    y: i32,
-) -> Result<(i32, i32), String> {
-    if x < 0 || y < 0 || x as u32 >= frame.image_size.0 || y as u32 >= frame.image_size.1 {
-        return Err(format!(
-            "Stitched screenshot coordinates ({x}, {y}) are outside bounds {}x{}.",
-            frame.image_size.0, frame.image_size.1
-        ));
-    }
-    let native_x = ((i64::from(x) * 2 + 1) * i64::from(frame.native_size.0)
-        / (2 * i64::from(frame.image_size.0))) as i32;
-    let native_y = ((i64::from(y) * 2 + 1) * i64::from(frame.native_size.1)
-        / (2 * i64::from(frame.image_size.1))) as i32;
-    let desktop_x = frame.desktop_origin.0.saturating_add(native_x);
-    let desktop_y = frame.desktop_origin.1.saturating_add(native_y);
-    if desktop_x < monitor.x
-        || desktop_y < monitor.y
-        || desktop_x >= monitor.x.saturating_add(monitor.width)
-        || desktop_y >= monitor.y.saturating_add(monitor.height)
-    {
-        return Err(format!("Stitched screenshot point ({x}, {y}) is not on selected monitor {}. Select the monitor whose stitched rectangle contains the target.", monitor.index));
-    }
-    Ok((desktop_x - monitor.x, desktop_y - monitor.y))
-}
-
 #[derive(Clone, Copy)]
 enum Held { Button(u32), Key(u32) }
 
@@ -258,7 +122,6 @@ struct Shared {
     selected_window: Arc<Mutex<Option<String>>>,
     window_refresh_required: Arc<Mutex<bool>>,
     monitor_inventory_required: Arc<Mutex<bool>>,
-    stitched_frame_available: Arc<Mutex<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -555,7 +418,6 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
         monitor_inventory_required: Arc::new(Mutex::new(true)),
-        stitched_frame_available: Arc::new(Mutex::new(false)),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -566,9 +428,23 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
             *slot().lock().map_err(|_| "Computer control state unavailable.")? =
                 Some(Session { shared, watcher: Some(watcher) });
             #[cfg(windows)]
-            if let Err(error) = show_control_overlay(&enumerate_monitors()?) {
-                revoke();
-                return Err(error);
+            {
+                let overlay = enumerate_monitors().and_then(|monitors| {
+                    if active() {
+                        show_control_overlay(&monitors)
+                    } else {
+                        Err("Computer control was revoked during startup.".into())
+                    }
+                });
+                if let Err(error) = overlay {
+                    revoke();
+                    return Err(error);
+                }
+                if !active() {
+                    hide_control_overlay();
+                    revoke();
+                    return Err("Computer control was revoked during startup.".into());
+                }
             }
             Ok(())
         }
@@ -702,7 +578,7 @@ fn stale_application_window_error(error: &str) -> bool {
 
 fn require_initial_monitor_inventory(action: &str, required: bool) -> Result<(), String> {
     if required && action != "monitors" {
-        Err("A display inventory and full-screen screenshot are required at the start of every Computer Use session. The next action must be computer(action=\"monitors\") without a monitor argument. This captures every active display and stitches them into one virtual-desktop image. Inspect the entire stitched desktop before choosing an application window.".into())
+        Err("A display inventory and full-screen screenshots are required at the start of every Computer Use session. The next action must be computer(action=\"monitors\") without a monitor argument. This captures every active display as a separate native-resolution image in one capture set. Inspect every display before choosing an application window.".into())
     } else {
         Ok(())
     }
@@ -751,12 +627,12 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     let requested_window = args.get("window_id").and_then(Value::as_str);
     if action == "monitors" && monitor_inventory_required {
         if !capture_all_monitors_by_default(args) {
-            return Err("The first monitors action must omit monitor so Agenthera can capture and stitch every active display into the startup desktop image. Select an individual monitor only after this initial capture.".into());
+            return Err("The first monitors action must omit monitor so Agenthera can capture every active display as separate native-resolution images in one capture set. Select an individual monitor only after this initial capture.".into());
         }
         if requested_window.is_some() {
             return Err("Do not pass window_id for a desktop-wide action.".into());
         }
-        return capture_stitched_monitors(&shared, &monitors, desktop_origin, args);
+        return capture_all_monitors(&shared, &monitors, desktop_origin);
     }
     if action == "windows" {
         if requested_window.is_some() || args.get("monitor").is_some_and(|value| !value.is_null()) {
@@ -895,8 +771,8 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     let mut view_rectangle = None;
     let report = match action {
         "monitors" => format!(
-            "Detected {} active display monitor(s). The attached image is a full native-resolution screenshot of monitor {}. Inspect the entire screen before choosing an application window. The primary display is selected by default; on multi-display systems, pass monitor: N explicitly on every subsequent screenshot and input action. Call action=monitors with a different monitor index to inspect another display. Coordinates are exact pixels in the attached screenshot, not global desktop coordinates.\n{}",
-            monitors.len(), monitor.index, monitor_report(&monitors)
+            "Captured monitor {} at full native resolution. This image replaces the previous Computer Use capture set. Inspect the entire screen before choosing a target. On multi-display systems, pass monitor: N explicitly on subsequent screenshot, view and input actions to keep targeting the intended display. Call action=monitors with a different monitor index to inspect another display. Coordinates are exact pixels in this image, not global desktop coordinates.\n{}",
+            monitor.index, monitor_report(&monitors)
         ),
         "overview" => {
             let (width, height) = virtual_desktop_size()?;
@@ -923,7 +799,6 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             }
             let reset = args["reset"].as_bool().unwrap_or(false);
             let base = frame;
-            let coordinate_space = args.get("coordinate_space").and_then(Value::as_str).unwrap_or("monitor");
             let (crop_x, crop_y, crop_width, crop_height) = if reset {
                 (0, 0, base.image_size.0, base.image_size.1)
             } else {
@@ -935,26 +810,12 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
                 let y = parse("y")?;
                 let width = parse("width")?;
                 let height = parse("height")?;
-                let rectangle = if coordinate_space == "stitched" {
-                    if !*shared.stitched_frame_available.lock().map_err(|_| "Stitched screenshot state unavailable.")? {
-                        return Err("Stitched view coordinates are only valid while the initial all-monitor composite is still the latest screenshot.".into());
-                    }
-                    if base.region != CaptureRegion::full(&monitor)?
-                        || base.image_size != (monitor.width as u32, monitor.height as u32) {
-                        return Err("Stitched view coordinates are only valid against the initial stitched monitors image.".into());
-                    }
-                    stitched_rect_to_monitor(stitched_frame(&monitors)?, &monitor, x, y, width, height)?
-                } else if coordinate_space == "monitor" {
-                    (
-                        u32::try_from(x).map_err(|_| "Crop x is outside the screenshot coordinate range.")?,
-                        u32::try_from(y).map_err(|_| "Crop y is outside the screenshot coordinate range.")?,
-                        u32::try_from(width).map_err(|_| "Crop width is outside the screenshot coordinate range.")?,
-                        u32::try_from(height).map_err(|_| "Crop height is outside the screenshot coordinate range.")?,
-                    )
-                } else {
-                    return Err("coordinate_space must be monitor or stitched.".into());
-                };
-                rectangle
+                (
+                    u32::try_from(x).map_err(|_| "Crop x is outside the screenshot coordinate range.")?,
+                    u32::try_from(y).map_err(|_| "Crop y is outside the screenshot coordinate range.")?,
+                    u32::try_from(width).map_err(|_| "Crop width is outside the screenshot coordinate range.")?,
+                    u32::try_from(height).map_err(|_| "Crop height is outside the screenshot coordinate range.")?,
+                )
             };
             let region = if reset {
                 CaptureRegion::full(&monitor)?
@@ -990,7 +851,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         }
         "targets" => format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame)?,
         "move" => {
-            let mapped = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             format!(
@@ -1000,7 +861,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "click" | "double_click" | "right_click" => {
-            let mapped = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             let button = if action == "right_click" {
@@ -1032,26 +893,39 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         "click_target" => {
             let target_id = args["target_id"].as_str()
                 .ok_or("computer.target_id is required for action=click_target.")?;
-            let (mapped, target_description) = accessible_click_point(
-                &shared, target_id, window_target.as_ref(), &monitor, frame, desktop_origin
-            )?;
-            expected_pointer_pixel = Some(mapped.screenshot);
-            move_pointer_slerp(&shared, mapped.desktop)?;
             let button = match args["button"].as_str().unwrap_or("left") {
                 "left" => 1, "middle" => 2, "right" => 3,
                 _ => return Err("button must be left, middle or right.".into()),
             };
-            let input = Held::Button(button);
-            hold(&shared, input)?;
-            thread::sleep(Duration::from_millis(35));
-            release(&shared, input);
-            format!("Clicked UI Automation target with {} button.\n{}\n{}",
-                if button == 1 { "left" } else if button == 2 { "middle" } else { "right" },
-                target_description, coordinate_diagnostic(&monitor, mapped)?)
+            let (mapped, target_description) = accessible_click_point(
+                &shared,
+                target_id,
+                window_target.as_ref(),
+                &monitor,
+                frame,
+                desktop_origin,
+                button == 1,
+            )?;
+            if let Some(mapped) = mapped {
+                expected_pointer_pixel = Some(mapped.screenshot);
+                move_pointer_slerp(&shared, mapped.desktop)?;
+                let input = Held::Button(button);
+                hold(&shared, input)?;
+                thread::sleep(Duration::from_millis(35));
+                release(&shared, input);
+                format!(
+                    "Used UI Automation to identify and focus the target, then used a {} pixel click fallback.\n{}\n{}",
+                    if button == 1 { "left" } else if button == 2 { "middle" } else { "right" },
+                    target_description,
+                    coordinate_diagnostic(&monitor, mapped)?
+                )
+            } else {
+                format!("Executed the target's native UI Automation action directly.\n{target_description}")
+            }
         }
         "drag" => {
-            let start = point(args, "from_x", "from_y", &monitor, &monitors, frame, desktop_origin, &shared)?;
-            let end = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
+            let start = point(args, "from_x", "from_y", &monitor, frame, desktop_origin, &shared)?;
+            let end = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(end.screenshot);
             let input = Held::Button(1);
             move_pointer_slerp(&shared, start.desktop)?;
@@ -1068,7 +942,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "scroll" => {
-            let mapped = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             let direction = args["direction"].as_str().unwrap_or("down");
@@ -1085,13 +959,41 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             if text.is_empty() || text.len() > 4096 || text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
                 return Err("Text must be 1-4096 bytes and contain no control characters except newline and tab.".into());
             }
-            type_text(&shared, text)?;
-            format!("Entered {} character(s).", text.chars().count())
+            let target_report = if let Some(target_id) = args.get("target_id").and_then(Value::as_str) {
+                let report = accessible_target_action(
+                    &shared,
+                    target_id,
+                    window_target.as_ref(),
+                    "SetValue",
+                    Some(text),
+                )?;
+                if !report.contains("ValuePattern.SetValue") {
+                    type_text(&shared, text)?;
+                    format!("{report} Keyboard text entry was used because the target has no writable ValuePattern.")
+                } else {
+                    report
+                }
+            } else {
+                type_text(&shared, text)?;
+                "Typed into the currently focused control.".into()
+            };
+            format!("Entered {} character(s).\n{target_report}", text.chars().count())
         }
         "keypress" => {
             let combo = args["key"].as_str().ok_or("computer.key is required.")?;
+            let target_report = if let Some(target_id) = args.get("target_id").and_then(Value::as_str) {
+                accessible_target_action(
+                    &shared,
+                    target_id,
+                    window_target.as_ref(),
+                    "Focus",
+                    None,
+                )?
+            } else {
+                "Used the currently focused control.".into()
+            };
             press_combo(&shared, combo)?;
-            format!("Pressed {combo}.")
+            format!("Pressed {combo}.\n{target_report}")
         }
         "wait" => {
             let milliseconds = args["duration_ms"].as_u64().unwrap_or(500);
@@ -1227,10 +1129,6 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             "\nThe OS pointer is outside this target viewport or its position could not be read; no pointer marker is shown.".into()
         }
     };
-    *shared
-        .stitched_frame_available
-        .lock()
-        .map_err(|_| "Stitched screenshot state unavailable.")? = false;
     let report = format!("{report}{coordinate_frame}{pointer_note}");
     let report = if settle_ms > 0 {
         format!("{report}\nWaited {settle_ms} ms for the interface to settle before capturing the post action screenshot.")
@@ -1239,24 +1137,28 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     };
     Ok((report, vec![(target_label, preview)]))
 }
-fn capture_stitched_monitors(
+fn capture_all_monitors(
     shared: &Shared,
     monitors: &[Monitor],
     desktop_origin: (i32, i32),
-    args: &Value,
 ) -> Result<(String, Vec<(String, Preview)>), String> {
-    const MAX_TOTAL_MONITOR_PIXELS: u64 = 80_000_000;
-    let total_pixels = monitors.iter().try_fold(0u64, |total, monitor| {
-        let pixels = u64::from(monitor.width as u32).checked_mul(u64::from(monitor.height as u32))
-            .ok_or("Monitor dimensions overflow the screenshot budget.")?;
-        total.checked_add(pixels).ok_or("Combined monitor dimensions overflow the screenshot budget.")
-    })?;
-    if total_pixels > MAX_TOTAL_MONITOR_PIXELS {
-        return Err(format!("Capturing all {} monitors requires {total_pixels} source pixels, exceeding the {MAX_TOTAL_MONITOR_PIXELS} pixel safety budget.", monitors.len()));
+    if monitors.is_empty() {
+        return Err("No active display monitors were detected.".into());
     }
-    let stitched = stitched_frame(monitors)?;
-    wait_for_settle(shared, settle_delay_ms("monitors", args)?)?;
-    check(shared)?;
+    let total_pixels = monitors.iter().try_fold(0u64, |total, monitor| {
+        let width = u64::try_from(monitor.width)
+            .map_err(|_| "A monitor has an invalid width.")?;
+        let height = u64::try_from(monitor.height)
+            .map_err(|_| "A monitor has an invalid height.")?;
+        total
+            .checked_add(width.checked_mul(height).ok_or("Monitor pixel count overflowed.")?)
+            .ok_or("Aggregate monitor pixel count overflowed.")
+    })?;
+    if total_pixels > 80_000_000 {
+        return Err(format!(
+            "Initial capture set exceeds the 80 million pixel budget ({total_pixels} pixels). Capture one monitor at a time."
+        ));
+    }
     *shared
         .selected_window
         .lock()
@@ -1282,35 +1184,37 @@ fn capture_stitched_monitors(
     for monitor in monitors {
         check(shared)?;
         let region = CaptureRegion::full(monitor)?;
-        let preview = capture(monitor, region, desktop_origin)?;
-        let frame = ViewportFrame { region, image_size: preview.dimensions() };
-        shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?.set(monitor.clone(), frame);
-        shared.capture_history.lock().map_err(|_| "Computer screenshot history unavailable.")?.record(monitor.clone(), region);
-        let (x, y, width, height) = stitched_monitor_image_rect(stitched, monitor);
-        details.push(format!("Monitor {} ({}) -> stitched image rectangle x={} y={} width={} height={}; desktop position ({}, {}), native resolution {}x{}{}.",
-            monitor.index, monitor.name, x, y, width, height, monitor.x, monitor.y, monitor.width, monitor.height,
-            if monitor.primary { " (primary)" } else { "" }));
-        captures.push((monitor.clone(), preview));
-    }
-    let sources = captures
-        .iter()
-        .map(|(monitor, image)| (image, monitor.x, monitor.y))
-        .collect::<Vec<_>>();
-    let mut preview = Preview::stitch(&sources, stitched.desktop_origin, stitched.native_size)?;
-    if let Some((cursor_x, cursor_y)) = cursor {
-        let local_x = cursor_x - stitched.desktop_origin.0;
-        let local_y = cursor_y - stitched.desktop_origin.1;
-        if local_x >= 0
-            && local_y >= 0
-            && local_x < stitched.native_size.0 as i32
-            && local_y < stitched.native_size.1 as i32
-        {
-            let x = ((i64::from(local_x) * 2 + 1) * i64::from(stitched.image_size.0)
-                / (2 * i64::from(stitched.native_size.0))) as u32;
-            let y = ((i64::from(local_y) * 2 + 1) * i64::from(stitched.image_size.1)
-                / (2 * i64::from(stitched.native_size.1))) as u32;
-            preview.mark_pointer(x, y);
+        let mut preview = capture(monitor, region, desktop_origin)?;
+        let frame = ViewportFrame {
+            region,
+            image_size: preview.dimensions(),
+        };
+        shared
+            .viewports
+            .lock()
+            .map_err(|_| "Computer viewport state unavailable.")?
+            .set(monitor.clone(), frame);
+        shared
+            .capture_history
+            .lock()
+            .map_err(|_| "Computer screenshot history unavailable.")?
+            .record(monitor.clone(), region);
+        if let Some((cursor_x, cursor_y)) = cursor {
+            let local_x = cursor_x - monitor.x;
+            let local_y = cursor_y - monitor.y;
+            if local_x >= 0
+                && local_y >= 0
+                && local_x < monitor.width
+                && local_y < monitor.height
+            {
+                preview.mark_pointer(local_x as u32, local_y as u32);
+            }
         }
+        details.push(monitor.description());
+        captures.push((
+            format!("Monitor {} · {}", monitor.index, monitor.name),
+            preview,
+        ));
     }
     *shared
         .monitor_inventory_required
@@ -1320,17 +1224,13 @@ fn capture_stitched_monitors(
         .window_refresh_required
         .lock()
         .map_err(|_| "Computer window recovery state unavailable.")? = false;
-    let report = format!("Detected {} active displays and stitched them into ONE virtual-desktop screenshot ({}x{} image pixels; native desktop origin=({}, {}), size={}x{}). Each monitor's rectangle in the stitched image is listed below. Gaps between displays are dark empty space. To click from this initial stitched image, pass the target monitor index and coordinate_space=\"stitched\"; Agenthera converts composite coordinates to that monitor's native coordinates. The first subsequent action that captures a monitor replaces this composite with that monitor's ordinary screenshot.\n{}",
-        monitors.len(), stitched.image_size.0, stitched.image_size.1, stitched.desktop_origin.0, stitched.desktop_origin.1,
-        stitched.native_size.0, stitched.native_size.1, details.join("\n"));
-    *shared
-        .stitched_frame_available
-        .lock()
-        .map_err(|_| "Stitched screenshot state unavailable.")? = true;
-    Ok((
-        report,
-        vec![("Stitched desktop · all monitors".into(), preview)],
-    ))
+    let report = format!(
+        "Detected {} active display(s). Attached {} separate native-resolution screenshots as one desktop capture set. Each image remains independent and is labeled with its zero-based monitor index; coordinates are local to the selected monitor, never global desktop coordinates. Inspect all attached displays before choosing a target. For every subsequent screenshot, zoom or input action on a multi-display system, pass the matching monitor index. A new capture replaces the entire previous capture set in model context and the single Computer Use preview.\n{}",
+        monitors.len(),
+        captures.len(),
+        details.join("\n")
+    );
+    Ok((report, captures))
 }
 
 const MAX_SETTLE_MS: u64 = 5_000;
@@ -1672,6 +1572,8 @@ struct AccessibleTarget {
     name: String,
     role: String,
     automation_id: String,
+    #[serde(default)]
+    action_method: String,
     x: f64,
     y: f64,
     width: f64,
@@ -1705,19 +1607,39 @@ fn enumerate_accessible_targets(
     shared: &Shared,
     hwnd: usize,
     target_id: Option<&str>,
+    target_action: Option<&str>,
+    target_value: Option<&str>,
+    expected_identity: Option<&AccessibleTarget>,
 ) -> Result<Vec<AccessibleTarget>, String> {
     check(shared)?;
     if let Some(id) = target_id {
-        if id.is_empty() || id.len() > 256 || !id.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
-        {
+        let valid_runtime_id = !id.is_empty()
+            && id.len() <= 256
+            && id.split('.').all(|part| !part.is_empty() && part.parse::<i32>().is_ok());
+        if !valid_runtime_id {
             return Err(
                 "target_id is invalid. Refresh action=targets and use an exact returned ID.".into(),
             );
         }
     }
+    let action = target_action.unwrap_or("");
+    if !matches!(action, "" | "Click" | "SetValue" | "Focus") {
+        return Err("Unsupported Windows UI Automation action.".into());
+    }
+    let value = STANDARD.encode(target_value.unwrap_or("").as_bytes());
+    let encode_identity = |field: Option<&str>| STANDARD.encode(field.unwrap_or("").as_bytes());
+    let expected_role = encode_identity(expected_identity.map(|target| target.role.as_str()));
+    let expected_name = encode_identity(expected_identity.map(|target| target.name.as_str()));
+    let expected_automation_id =
+        encode_identity(expected_identity.map(|target| target.automation_id.as_str()));
     let command = format!(
-        "$WindowHandle = [Int64]{hwnd}\n$TargetId = '{}'\n$Maximum = 180\n{}",
+        "$WindowHandle = [Int64]{hwnd}\n$TargetId = '{}'\n$Maximum = 180\n$TargetAction = '{}'\n$TargetValue = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n$ExpectedRole = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n$ExpectedName = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n$ExpectedAutomationId = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n{}",
         target_id.unwrap_or(""),
+        action,
+        value,
+        expected_role,
+        expected_name,
+        expected_automation_id,
         include_str!("computer_accessibility.ps1")
     );
     let wide: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -1892,7 +1814,7 @@ fn format_accessible_targets(
     frame: ViewportFrame,
 ) -> Result<String, String> {
     let hwnd = accessibility_window_handle(window)?;
-    let targets = enumerate_accessible_targets(shared, hwnd, None)?;
+    let targets = enumerate_accessible_targets(shared, hwnd, None, None, None, None)?;
     let mut lines = Vec::new();
     for target in &targets {
         let Some(rect) = accessible_target_rect(target) else {
@@ -1917,8 +1839,13 @@ fn format_accessible_targets(
             target.name.replace('\r', " ").replace('\n', " ")
         };
         lines.push(format!(
-            "target_id={id} | role={} | name={:?} | bounds=({x},{y}) {width}x{height} | center=({},{})",
-            target.role, crate::context::excerpt(&name, 100), x+width/2, y+height/2
+            "target_id={id} | role={} | name={:?} | AutomationId={:?} | bounds=({x},{y}) {width}x{height} | center=({},{}) | direct_action={}",
+            target.role,
+            crate::context::excerpt(&name, 100),
+            crate::context::excerpt(&target.automation_id, 100),
+            x + width / 2,
+            y + height / 2,
+            if target.action_method.is_empty() { "query actions with click_target" } else { &target.action_method }
         ));
     }
     if lines.is_empty() {
@@ -1928,20 +1855,19 @@ fn format_accessible_targets(
         ));
     }
     Ok(format!(
-        "Windows UI Automation found {} visible interactive control(s). Each target_id is scoped to this window. Use action=click_target; Agenthera re-resolves the element and current bounds immediately before clicking. IDs become stale when the UI or target window changes.\n{}",
+        "Windows UI Automation found {} visible interactive control(s). Each target_id is scoped to this window. Prefer action=click_target to invoke the native UI Automation action pattern (Invoke, SelectionItem, Toggle, ExpandCollapse or LegacyIAccessible) directly by element ID. Use target_id with type for ValuePattern.SetValue and with keypress to focus the element. Pixel clicks are only a fallback when no native action pattern is exposed; the current visible bounds are revalidated before fallback. Refresh IDs after navigation or UI changes.\n{}",
         lines.len(), lines.join("\n")
     ))
 }
 
 #[cfg(windows)]
-fn accessible_click_point(
+fn resolve_accessible_target(
     shared: &Shared,
     target_id: &str,
     window: Option<&NativeWindow>,
-    monitor: &Monitor,
-    frame: ViewportFrame,
-    desktop_origin: (i32, i32),
-) -> Result<(MappedPoint, String), String> {
+    action: &str,
+    value: Option<&str>,
+) -> Result<AccessibleTarget, String> {
     let (hwnd_text, rest) = target_id
         .split_once('|')
         .ok_or("target_id must be copied exactly from the latest action=targets result.")?;
@@ -1954,19 +1880,79 @@ fn accessible_click_point(
     if requested_hwnd != current_hwnd {
         return Err("This target_id belongs to a different window. Refresh action=targets for the selected window and use a new ID.".into());
     }
-    let matches = enumerate_accessible_targets(shared, current_hwnd, Some(runtime_id))?;
+    let matches =
+        enumerate_accessible_targets(shared, current_hwnd, Some(runtime_id), None, None, None)?;
     if matches.len() != 1 {
         return Err("The UI element no longer exists or its accessibility ID changed. Refresh action=targets, then choose a current target_id.".into());
     }
-    let target = &matches[0];
-    let current_signature = blake3::hash(
-        format!("{}\0{}\0{}", target.role, target.name, target.automation_id).as_bytes(),
-    )
-    .to_hex();
-    if signature != &current_signature.as_str()[..16] {
-        return Err("The UI element identity changed since action=targets. Refresh the target list before clicking.".into());
+    let verified = matches
+        .into_iter()
+        .next()
+        .ok_or("The UI Automation target disappeared.")?;
+    let signature_matches = |target: &AccessibleTarget| {
+        let current_signature = blake3::hash(
+            format!("{}\0{}\0{}", target.role, target.name, target.automation_id).as_bytes(),
+        )
+        .to_hex();
+        signature == &current_signature.as_str()[..16]
+    };
+    if !signature_matches(&verified) {
+        return Err("The UI element identity changed since action=targets. Refresh the target list before acting.".into());
     }
-    let rect = accessible_target_rect(target).ok_or(
+
+    // Requery and compare the identity inside PowerShell immediately before
+    // invoking the pattern, preventing a recycled RuntimeId from hitting a new control.
+    let matches = enumerate_accessible_targets(
+        shared,
+        current_hwnd,
+        Some(runtime_id),
+        Some(action),
+        value,
+        Some(&verified),
+    )?;
+    if matches.len() != 1 {
+        return Err("The selected UI element changed before its native action. Refresh action=targets and select it again.".into());
+    }
+    // The native action may itself change the element's accessible name or
+    // state (for example, TogglePattern); the pre-action identity check is the
+    // safety boundary, so do not misreport a successful action as stale after it.
+    let target = matches
+        .into_iter()
+        .next()
+        .ok_or("The UI Automation target disappeared before its action.")?;
+    Ok(target)
+}
+
+#[cfg(windows)]
+fn accessible_click_point(
+    shared: &Shared,
+    target_id: &str,
+    window: Option<&NativeWindow>,
+    monitor: &Monitor,
+    frame: ViewportFrame,
+    desktop_origin: (i32, i32),
+    allow_direct: bool,
+) -> Result<(Option<MappedPoint>, String), String> {
+    let target = resolve_accessible_target(
+        shared,
+        target_id,
+        window,
+        if allow_direct { "Click" } else { "Focus" },
+        None,
+    )?;
+    if allow_direct && !target.action_method.is_empty() && target.action_method != "SetFocus" {
+        return Ok((
+            None,
+            format!(
+                "Revalidated UI Automation target role={} name={:?} AutomationId={:?}; executed {} directly on the native element. No pixel coordinates or pointer click were used.",
+                target.role,
+                crate::context::excerpt(&target.name, 100),
+                crate::context::excerpt(&target.automation_id, 100),
+                target.action_method,
+            ),
+        ));
+    }
+    let rect = accessible_target_rect(&target).ok_or(
         "The selected UI element no longer has usable visible bounds. Refresh action=targets.",
     )?;
     let (desktop_rect, _) = clip_desktop_rect_to_viewport(monitor, frame, rect)
@@ -1983,9 +1969,40 @@ fn accessible_click_point(
     )
     .ok_or("The selected UI element center could not be mapped into the current screenshot.")?;
     Ok((
-        MappedPoint { screenshot: (screenshot.0 as i32, screenshot.1 as i32), desktop },
-        format!("Revalidated UI Automation target role={} name={:?} bounds=({x},{y}) {width}x{height}; clicking its current center ({},{}).",
-            target.role, crate::context::excerpt(&target.name, 100), center.0, center.1)
+        Some(MappedPoint {
+            screenshot: (screenshot.0 as i32, screenshot.1 as i32),
+            desktop,
+        }),
+        format!(
+            "Revalidated UI Automation target role={} name={:?}; no native action pattern was available ({}). Focused it and will use its current visible bounds center ({},{}).",
+            target.role,
+            crate::context::excerpt(&target.name, 100),
+            if target.action_method.is_empty() { "no direct action" } else { &target.action_method },
+            center.0,
+            center.1,
+        ),
+    ))
+}
+
+#[cfg(windows)]
+fn accessible_target_action(
+    shared: &Shared,
+    target_id: &str,
+    window: Option<&NativeWindow>,
+    action: &str,
+    value: Option<&str>,
+) -> Result<String, String> {
+    let target = resolve_accessible_target(shared, target_id, window, action, value)?;
+    Ok(format!(
+        "Revalidated UI Automation target role={} name={:?} AutomationId={:?}; {}.",
+        target.role,
+        crate::context::excerpt(&target.name, 100),
+        crate::context::excerpt(&target.automation_id, 100),
+        if target.action_method.is_empty() {
+            "focused native element"
+        } else {
+            &target.action_method
+        },
     ))
 }
 
@@ -2007,8 +2024,20 @@ fn accessible_click_point(
     _monitor: &Monitor,
     _frame: ViewportFrame,
     _desktop_origin: (i32, i32),
-) -> Result<(MappedPoint, String), String> {
+    _allow_direct: bool,
+) -> Result<(Option<MappedPoint>, String), String> {
     Err("click_target requires Windows UI Automation. Use a screenshot bounding rectangle with action=click instead.".into())
+}
+
+#[cfg(not(windows))]
+fn accessible_target_action(
+    _shared: &Shared,
+    _target_id: &str,
+    _window: Option<&NativeWindow>,
+    _action: &str,
+    _value: Option<&str>,
+) -> Result<String, String> {
+    Err("target_id based actions require Windows UI Automation. Use visual coordinates on this platform.".into())
 }
 
 fn screenshot_bounds_center(bounds: &Value, image_size: (u32, u32)) -> Result<(i32, i32), String> {
@@ -2047,7 +2076,6 @@ fn point(
     x: &str,
     y: &str,
     monitor: &Monitor,
-    monitors: &[Monitor],
     frame: ViewportFrame,
     desktop_origin: (i32, i32),
     shared: &Shared,
@@ -2057,41 +2085,16 @@ fn point(
         i32::try_from(n).map_err(|_| format!("{key} is outside the coordinate range."))
     };
     check(shared)?;
-    let coordinate_space = args
-        .get("coordinate_space")
-        .and_then(Value::as_str)
-        .unwrap_or("monitor");
-    let screenshot_size = match coordinate_space {
-        "monitor" => frame.image_size,
-        "stitched" => stitched_frame(monitors)?.image_size,
-        _ => return Err("coordinate_space must be monitor or stitched.".into()),
-    };
     let requested = if x == "x" && y == "y" {
         if let Some(bounds) = args.get("bounds") {
-            screenshot_bounds_center(bounds, screenshot_size)?
+            screenshot_bounds_center(bounds, frame.image_size)?
         } else {
             (parse(x)?, parse(y)?)
         }
     } else {
         (parse(x)?, parse(y)?)
     };
-    let screenshot = if coordinate_space == "stitched" {
-        if !*shared
-            .stitched_frame_available
-            .lock()
-            .map_err(|_| "Stitched screenshot state unavailable.")?
-        {
-            return Err("Stitched coordinates are only valid while the initial all-monitor composite is still the latest screenshot. Use the current monitor screenshot coordinates.".into());
-        }
-        if frame.region != CaptureRegion::full(monitor)?
-            || frame.image_size != (monitor.width as u32, monitor.height as u32)
-        {
-            return Err("Stitched coordinates are only valid against the initial stitched monitors image. Use the latest monitor screenshot coordinates or recapture monitors.".into());
-        }
-        stitched_point_to_monitor(stitched_frame(monitors)?, monitor, requested.0, requested.1)?
-    } else {
-        requested
-    };
+    let screenshot = requested;
     let desktop = map_view_image_point(
         monitor,
         frame.region,
@@ -2396,24 +2399,30 @@ fn create_control_overlay_windows(monitors: &[Monitor]) -> Result<(), String> {
         let buffer =
             unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels as usize * 4) };
         buffer.fill(0);
-        const GLOW_WIDTH: i32 = 18;
+        const HALO_WIDTH: i32 = 144;
         for y in 0..height {
             for x in 0..width {
                 let distance = x.min(y).min(width - 1 - x).min(height - 1 - y);
-                if distance >= GLOW_WIDTH {
+                if distance >= HALO_WIDTH {
                     continue;
                 }
-                let falloff = 1.0 - f64::from(distance) / f64::from(GLOW_WIDTH);
-                let alpha = (18.0 * falloff * falloff).round() as u8;
+                let falloff = 1.0 - f64::from(distance) / f64::from(HALO_WIDTH);
+                let diffuse = 80.0 * falloff * falloff;
+                let rim = if distance < 3 {
+                    16.0 * (1.0 - f64::from(distance) / 3.0)
+                } else {
+                    0.0
+                };
+                let alpha = (diffuse + rim).round().clamp(0.0, 96.0) as u8;
                 if alpha == 0 {
                     continue;
                 }
                 let premultiply =
                     |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
                 let offset = (y as usize * width as usize + x as usize) * 4;
-                buffer[offset] = premultiply(255);
+                buffer[offset] = premultiply(185);
                 buffer[offset + 1] = premultiply(105);
-                buffer[offset + 2] = premultiply(170);
+                buffer[offset + 2] = premultiply(255);
                 buffer[offset + 3] = alpha;
             }
         }
@@ -2954,6 +2963,52 @@ fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null())
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_accessibility_script_has_valid_powershell_syntax() {
+        let encoded = STANDARD.encode(include_str!("computer_accessibility.ps1").as_bytes());
+        let command = format!(
+            "$source = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}')); [void][System.Management.Automation.ScriptBlock]::Create($source)"
+        );
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &command,
+            ])
+            .output()
+            .expect("Windows PowerShell must be available for UI Automation tests");
+        assert!(
+            output.status.success(),
+            "PowerShell UI Automation script did not parse: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn windows_accessibility_script_uses_native_element_actions_before_pixel_fallback() {
+        let script = include_str!("computer_accessibility.ps1");
+        for pattern in [
+            "InvokePattern",
+            "SelectionItemPattern",
+            "TogglePattern",
+            "ExpandCollapsePattern",
+            "LegacyIAccessiblePattern",
+            "ValuePattern",
+            "$ExpectedRole",
+            "$ExpectedName",
+            "$ExpectedAutomationId",
+            "$element.SetFocus()",
+        ] {
+            assert!(
+                script.contains(pattern),
+                "missing UI Automation behavior: {pattern}"
+            );
+        }
+    }
+
     #[test]
     fn screenshot_bounds_calculate_centers_and_reject_invalid_rectangles() {
         assert_eq!(
@@ -3016,66 +3071,6 @@ mod tests {
             clip_desktop_rect_to_viewport(&monitor, frame, (10, 10, 20, 20)),
             None
         );
-    }
-
-    #[test]
-    fn stitched_desktop_mapping_preserves_monitor_offsets_and_rejects_gaps() {
-        let monitors = order_monitors(vec![
-            Monitor {
-                index: 0,
-                name: "primary".into(),
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                primary: true,
-            },
-            Monitor {
-                index: 1,
-                name: "left".into(),
-                x: -1280,
-                y: 0,
-                width: 1280,
-                height: 1024,
-                primary: false,
-            },
-            Monitor {
-                index: 2,
-                name: "above".into(),
-                x: 0,
-                y: -720,
-                width: 1280,
-                height: 720,
-                primary: false,
-            },
-        ])
-        .unwrap();
-        let frame = stitched_frame(&monitors).unwrap();
-        assert_eq!(frame.desktop_origin, (-1280, -720));
-        assert_eq!(frame.native_size, (3200, 1800));
-        let left = monitors
-            .iter()
-            .find(|monitor| monitor.name == "left")
-            .unwrap();
-        let (lx, ly, lw, lh) = stitched_monitor_image_rect(frame, left);
-        assert_eq!((lx, ly, lw, lh), (0, 720, 1280, 1024));
-        assert_eq!(
-            stitched_point_to_monitor(frame, left, lx + 640, ly + 512).unwrap(),
-            (640, 512)
-        );
-        let primary = monitors.iter().find(|monitor| monitor.primary).unwrap();
-        let (px, py, pw, ph) = stitched_monitor_image_rect(frame, primary);
-        assert_eq!((px, py, pw, ph), (1280, 720, 1920, 1080));
-        assert_eq!(
-            stitched_point_to_monitor(frame, primary, px + 960, py + 540).unwrap(),
-            (960, 540)
-        );
-        assert!(stitched_point_to_monitor(frame, primary, 100, 100).is_err());
-        assert_eq!(
-            stitched_rect_to_monitor(frame, primary, 1280, 720, 100, 100).unwrap(),
-            (0, 0, 100, 100)
-        );
-        assert!(stitched_rect_to_monitor(frame, primary, 100, 100, 100, 100).is_err());
     }
 
     #[test]
@@ -3802,7 +3797,6 @@ mod tests {
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
         monitor_inventory_required: Arc::new(Mutex::new(false)),
-        stitched_frame_available: Arc::new(Mutex::new(false)),
         };
         emergency(&shared);
         assert!(!shared.active.load(Ordering::Acquire));
@@ -3823,7 +3817,6 @@ mod tests {
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
         monitor_inventory_required: Arc::new(Mutex::new(false)),
-        stitched_frame_available: Arc::new(Mutex::new(false)),
         };
         let held = drain_held(&shared);
         assert_eq!(held.len(), 2);
@@ -3941,7 +3934,6 @@ mod tests {
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
         monitor_inventory_required: Arc::new(Mutex::new(false)),
-        stitched_frame_available: Arc::new(Mutex::new(false)),
         };
         let cancel_thread = {
             let task_cancel = task_cancel.clone();
