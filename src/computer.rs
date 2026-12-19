@@ -870,7 +870,10 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     let settle_ms = settle_delay_ms(action, args)?;
 
     if action == "targets" {
-        return Ok((format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame)?, Vec::new()));
+        return Ok((
+            format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame)?,
+            Vec::new(),
+        ));
     }
 
     if action == "screenshot" {
