@@ -1561,9 +1561,11 @@ mod tests {
 
     #[test]
     fn workspace_editor_opens_full_size_screenshot_artifacts() {
-        let preview = crate::screenshot::Preview::from_rgb_native(
-            image::RgbImage::from_pixel(1280, 800, image::Rgb([36, 48, 64])),
-        );
+        let preview = crate::screenshot::Preview::from_rgb_native(image::RgbImage::from_pixel(
+            1280,
+            800,
+            image::Rgb([36, 48, 64]),
+        ));
         let image = preview.artifact().unwrap().color_image().unwrap();
         let mut editor = Editor::default();
 
