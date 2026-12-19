@@ -258,8 +258,7 @@ impl Preview {
 // Bound editor previews to the largest screenshot dimensions accepted by the capture tool.
 const MAX_EDITOR_SCREENSHOT_WIDTH: u32 = 2560;
 const MAX_EDITOR_SCREENSHOT_HEIGHT: u32 = 4096;
-const MAX_EDITOR_SCREENSHOT_PIXELS: u64 =
-    u64::from(MAX_EDITOR_SCREENSHOT_WIDTH) * u64::from(MAX_EDITOR_SCREENSHOT_HEIGHT);
+const MAX_EDITOR_SCREENSHOT_PIXELS: u64 = 2560 * 4096;
 const MAX_EDITOR_SCREENSHOT_ENCODED_BYTES: usize = 24 * 1024 * 1024;
 const MAX_EDITOR_SCREENSHOT_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
