@@ -17,3 +17,5 @@
 # Agent task checkpoints are local and can contain private objectives.
 **/.agenthera/agent-memory.json
 **/.agenthera/agent-memory.lock
+# Durable chat archives and vector indexes contain private conversation/tool history.
+**/.agenthera/contexts/
