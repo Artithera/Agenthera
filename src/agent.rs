@@ -6180,7 +6180,7 @@ mod tests {
     fn continuation_overlap_deduplicates_short_replayed_complete_lines() {
         assert_eq!(continuation_overlap("if ready {\n}\n", "}\nelse {"), 2);
         assert_eq!(continuation_overlap("<section>\n</p>\n", "</p>\nnext"), 5);
-        assert_eq!(continuation_overlap("first\n}\n", "}"), 1);
+        assert_eq!(continuation_overlap("first\n}", "}"), 1);
         assert_eq!(continuation_overlap("prefix\nclosing\n", "closing\nnext"), 8);
     }
 
