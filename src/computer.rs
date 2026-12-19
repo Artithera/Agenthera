@@ -1686,7 +1686,7 @@ mod tests {
         };
         assert_eq!(
             map_view_image_point(&m, r, (1280, 720), 512, 288, (-1920, -180)).unwrap(),
-            (1280, 720)
+            (1152, 648)
         );
         assert_eq!(
             map_view_image_point(&m, r, (1280, 720), 0, 0, (-1920, -180)).unwrap(),
@@ -1872,9 +1872,9 @@ mod tests {
     fn screenshot_pixel_centers_scale_to_native_monitor_pixels() {
         let monitor = Monitor { index: 1, name: "left".into(), x: -1920, y: -180, width: 2560, height: 1440, primary: false };
         assert_eq!(map_image_point(&monitor, (1280, 720), 0, 0).unwrap(), (-1919, -179));
-        assert_eq!(map_image_point(&monitor, (1280, 720), 512, 288).unwrap(), (-639, 541));
-        let bottom_right = map_image_point(&monitor, (1280, 720), 1023, 575).unwrap();
-        assert_eq!(bottom_right, (638, 1258));
+        assert_eq!(map_image_point(&monitor, (1280, 720), 512, 288).unwrap(), (-895, 397));
+        let bottom_right = map_image_point(&monitor, (1280, 720), 1279, 719).unwrap();
+        assert_eq!(bottom_right, (639, 1259));
         assert!(bottom_right.0 < monitor.x + monitor.width);
         assert!(bottom_right.1 < monitor.y + monitor.height);
     }
@@ -1891,8 +1891,8 @@ mod tests {
             primary: true,
         };
         let error = map_image_point(&monitor, (1280, 720), 25, 970).unwrap_err();
-        assert!(error.contains("screenshot bounds 1024x576"));
-        assert!(error.contains("valid x=0..1023, y=0..575"));
+        assert!(error.contains("screenshot bounds 1280x720"));
+        assert!(error.contains("valid x=0..1279, y=0..719"));
         assert!(error.contains("Native target size is 1920x1080"));
         assert!(error.contains("No desktop input was sent"));
     }
@@ -1925,7 +1925,7 @@ mod tests {
         assert_eq!(secondary.name, "secondary");
         assert_eq!(
             map_image_point(&secondary, (1280, 720), 512, 288).unwrap(),
-            (2880, 540)
+            (2688, 432)
         );
     }
 
@@ -1933,9 +1933,9 @@ mod tests {
     fn screenshot_pixel_center_mapping_handles_fractional_and_rounded_resolutions() {
         let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
         assert_eq!(map_image_point(&monitor, (1280, 720), 1, 1).unwrap(), (2, 2));
-        assert_eq!(map_image_point(&monitor, (1280, 720), 511, 287).unwrap(), (959, 539));
+        assert_eq!(map_image_point(&monitor, (1280, 720), 511, 287).unwrap(), (767, 431));
         let non_integer_scale = Monitor { width: 2560, height: 1600, ..monitor.clone() };
-        assert_eq!(map_image_point(&non_integer_scale, (1024, 640), 512, 320).unwrap(), (1281, 801));
+        assert_eq!(map_image_point(&non_integer_scale, (1152, 720), 576, 360).unwrap(), (1281, 801));
     }
 
     #[test]
@@ -1953,8 +1953,8 @@ mod tests {
     fn screenshot_coordinates_reject_out_of_bounds_points() {
         let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
         assert!(map_image_point(&monitor, (1280, 720), -1, 0).is_err());
-        assert!(map_image_point(&monitor, (1280, 720), 1024, 0).is_err());
-        assert!(map_image_point(&monitor, (1280, 720), 0, 576).is_err());
+        assert!(map_image_point(&monitor, (1280, 720), 1280, 0).is_err());
+        assert!(map_image_point(&monitor, (1280, 720), 0, 720).is_err());
     }
 
     #[test]
