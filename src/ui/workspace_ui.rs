@@ -919,18 +919,16 @@ mod interaction_tests {
     }
 
     #[test]
-    fn tool_title_and_description_accept_clicks() {
+    fn compact_tool_tile_accepts_clicks() {
         let ctx = egui::Context::default();
         ctx.set_fonts(app_fonts());
         let draw = |ui: &mut egui::Ui| {
             ui.set_width(260.0);
-            tool_row(ui, "Read File", "View file contents", Glyph::File, true)
+            tool_row(ui, "Read File", Glyph::File, true)
         };
         let rect = frame(&ctx, vec![], draw).rect;
-        for y in [rect.top() + 7.0, rect.bottom() - 6.0] {
-            let text = egui::pos2(rect.left() + 65.0, y);
-            assert!(!frame(&ctx, pointer_button(text, true), draw).clicked());
-            assert!(frame(&ctx, pointer_button(text, false), draw).clicked());
-        }
+        let center = rect.center();
+        assert!(!frame(&ctx, pointer_button(center, true), draw).clicked());
+        assert!(frame(&ctx, pointer_button(center, false), draw).clicked());
     }
 }
