@@ -875,6 +875,16 @@ impl Agenthera {
                             if required_flash {
                                 muted(ui, "If model loading fails with this V cache type, select f16 or use a compatible runtime.");
                             }
+                            ui.separator();
+                            ui.label("Vector embedding endpoint");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_endpoint)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the chat endpoint"));
+                            ui.label("Vector embedding model");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.context_embedding_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Blank uses the active model"));
+                            muted(ui, "Use an OpenAI compatible /embeddings service. Set AGENTHERA_EMBEDDING_API_KEY if authentication is required.");
                         });
                     });
                 }
