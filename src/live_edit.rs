@@ -400,7 +400,9 @@ impl Buffer {
     }
 
     fn trim_repeated_closing_tags(&self, start: usize, end: usize, text: &str) -> Result<String, String> {
-        if text.is_empty() { return Ok(String::new()); }
+        if text.is_empty() || !markup_source(&self.begin.path) {
+            return Ok(text.to_owned());
+        }
         let start_line = self.index.binary_search(&start).map_err(|_| "Edit start is not an original line boundary.")?;
         let end_line = self.index.binary_search(&end).map_err(|_| "Edit end is not an original line boundary.")?;
         let original: Vec<_> = self.begin.original.split_inclusive('\n').collect();
@@ -669,7 +671,12 @@ fn validate_markup_closing_tags(original: &str, working: &str) -> Result<(), Str
     let before = counts(original);
     for (tag, (opened, closed)) in counts(working) {
         let old = before.get(&tag).copied().unwrap_or_default();
-        if closed.saturating_sub(opened) > old.1.saturating_sub(old.0) {
+        let old_unmatched_open = old.0.saturating_sub(old.1);
+        let old_unmatched_close = old.1.saturating_sub(old.0);
+        if opened.saturating_sub(closed) > old_unmatched_open {
+            return Err(format!("Generated markup adds an unmatched opening tag <{tag}>. No changes saved. Preserve its matching closing tag."));
+        }
+        if closed.saturating_sub(opened) > old_unmatched_close {
             return Err(format!("Generated markup adds an unmatched closing tag </{tag}>. No changes saved. Keep the existing boundary tag outside the edited range instead of duplicating it."));
         }
     }
@@ -983,10 +990,12 @@ mod tests {
     fn incremental_edits_trim_a_closing_tag_repeated_at_the_unchanged_boundary() {
         let source = "<section>\n  <p>Old</p>\n</section>\n<footer>\n";
         let mut b = buffer(source, "incremental");
+        b.begin.path = PathBuf::from("index.html");
         let change = b.edit(edit(2, 3, "  <p>New</p>\n</section>\n")).unwrap();
         assert_eq!(change.text, "  <p>New</p>\n");
         assert_eq!(b.working, "<section>\n  <p>New</p>\n</section>\n<footer>\n");
         let mut crlf = buffer("<section>\r\n  <p>Old</p>\r\n</section>\r\n", "incremental");
+        crlf.begin.path = PathBuf::from("index.html");
         crlf.edit(edit(2, 3, "  <p>New</p>\n</section>\n")).unwrap();
         assert_eq!(crlf.working, "<section>\r\n  <p>New</p>\r\n</section>\r\n");
     }
@@ -1105,6 +1114,11 @@ mod tests {
         let error = invalid.finish().unwrap_err();
         assert!(error.contains("unmatched closing tag </section>"));
         assert_eq!(invalid.begin.original.as_ref(), original);
+        let mut unclosed = buffer(original, "full");
+        unclosed.begin.path = PathBuf::from("index.html");
+        unclosed.append("<section>\n  <p>New</p>\n</section>\n<aside>New\n").unwrap();
+        assert!(unclosed.finish().unwrap_err().contains("unmatched opening tag <aside>"));
+
         let mut balanced = buffer(original, "full");
         balanced.begin.path = PathBuf::from("index.html");
         balanced.append("<section>\n  <p>New</p>\n</section>\n<aside>New</aside>\n").unwrap();
