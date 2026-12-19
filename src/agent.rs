@@ -1292,7 +1292,7 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
                 }
                 length_retries += 1;
                 if completion.length_limited {
-                    context.request_compaction();
+                    context.request_archive();
                     if let Some(current_budget) = budget { budget = Some(current_budget.saturating_mul(2).min(32768)); }
                 }
                 status(tx, format!("{reason} Preserving {preserved} completed write(s); recovery attempt {length_retries}/3."));
