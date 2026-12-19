@@ -2463,7 +2463,11 @@ fn partial_value(input: &str, depth: usize) -> Option<(PreviewValue, usize, bool
     let end = rest.find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace()).unwrap_or(rest.len());
     if end == 0 { return None; }
     let scalar = serde_json::from_str::<serde_json::Value>(&rest[..end]).ok()?;
-    let value = if scalar.is_number() { PreviewValue::Number } else { PreviewValue::Other };
+    let value = if scalar.is_number() {
+        PreviewValue::Number
+    } else {
+        PreviewValue::Other
+    };
     Some((value, leading + end, true))
 }
 
