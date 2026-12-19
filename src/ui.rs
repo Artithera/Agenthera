@@ -1270,7 +1270,7 @@ impl Agenthera {
                     self.context_used = used; self.context_capacity = capacity;
                     self.context_estimated = estimated; self.compactions = compactions;
                 },
-                Event::ContextArchived { archive: _ } => {
+                Event::ContextArchived => {
                     let session = &mut self.sessions[self.selected];
                     session.archived_through = session.messages.len();
                     self.mark_history(self.selected, true);
