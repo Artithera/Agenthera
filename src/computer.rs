@@ -4347,7 +4347,7 @@ mod tests {
         ).unwrap();
         assert_eq!(
             map_input_point_to_image(&target, region, image_size, desktop_origin, desktop),
-            Some(screenshot_point)
+            Some((screenshot_point.0 as u32, screenshot_point.1 as u32))
         );
     }
 
