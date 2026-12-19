@@ -964,7 +964,6 @@ fn file_tool_recovery(name: &str, success: bool, output: &str) -> Option<&'stati
 
 // Turn-local progress tracking. Never reuse command execution or sensitive
 // reads, and never infer a source revision from file timestamps.
-#[derive(Default)]
 struct TurnContext<'a> {
     root: &'a Path,
     config: &'a Config,
@@ -991,6 +990,7 @@ impl<'a> TurnContext<'a> {
     }
 }
 
+#[derive(Default)]
 struct TurnWork {
     seen: std::collections::HashSet<String>,
     denied: std::collections::HashSet<String>,
@@ -1625,7 +1625,7 @@ fn execute_job(
             capture.report
         }
         Ok(args) => execute(
-            &ToolExecutionContext { root, config, objective, tx, cancel, approval_gate },
+            &ToolExecutionContext::new(root, config, objective, tx, cancel, approval_gate),
             name,
             args,
             job.activity_id,
@@ -2671,6 +2671,23 @@ struct ToolExecutionContext<'a> {
     tx: &'a mpsc::SyncSender<Event>,
     cancel: &'a AtomicBool,
     approval_gate: &'a Mutex<()>,
+}
+
+impl<'a> ToolExecutionContext<'a> {
+    fn new(
+        root: &'a Path,
+        config: &'a Config,
+        objective: &'a str,
+        tx: &'a mpsc::SyncSender<Event>,
+        cancel: &'a AtomicBool,
+        approval_gate: &'a Mutex<()>,
+    ) -> Self {
+        Self { root, config, objective, tx, cancel, approval_gate }
+    }
+
+    fn execute(&self, name: &str, args: &Value, activity_id: u64) -> Result<String, String> {
+        execute(self, name, args, activity_id)
+    }
 }
 
 fn execute(
@@ -4383,7 +4400,7 @@ mod tests {
         let mut config = Config { auto_approve_workspace: false, ..Default::default() };
         // First deny the manual approval. No directories may be created.
         thread::scope(|scope| {
-            let worker = scope.spawn(|| execute(&root, "write_file", &args, &config, "", &tx, &cancel, 1, &gate));
+            let worker = scope.spawn(|| ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate).execute("write_file", &args, 1));
             while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
                 if let Event::Approval { reply, .. } = event { reply.send(false).unwrap(); break; }
             }
@@ -4392,7 +4409,7 @@ mod tests {
         assert!(!root.join("css").exists());
         config.review.enabled = true;
         config.review.workspace_edits = true;
-        let (result, events) = with_approved_file_edits(|tx| execute(&root, "write_file", &args, &config, "", tx, &cancel, 2, &gate));
+        let (result, events) = with_approved_file_edits(|tx| ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate).execute("write_file", &args, 2));
         assert!(result.is_ok());
         assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: 2, .. })));
         assert_eq!(fs::read_to_string(&target).unwrap(), "body { color: white; }");
@@ -4786,17 +4803,17 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let gate = Mutex::new(());
         let config = Config::default();
-        let read = execute(&root, "read_file", &json!({"path":"a.rs","whole_file":true}), &config, "", &tx, &cancel, 1, &gate).unwrap();
+        let read = ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate).execute("read_file", &json!({"path":"a.rs","whole_file":true}), 1).unwrap();
         assert!(read.ends_with("[End of file]"));
         let rev = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
         let args = json!({"path":"a.rs","revision":rev,"start":2,"old_text":"same","text":"changed"});
-        let (result, events) = with_approved_file_edits(|tx| execute(&root, "apply_anchored", &args, &config, "", tx, &cancel, 2, &gate));
+        let (result, events) = with_approved_file_edits(|tx| ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate).execute("apply_anchored", &args, 2));
         let result = result.unwrap();
         assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: 2, .. })));
         assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
         assert!(result.contains("Updated source anchors"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "same\nchanged\nkeep\n");
-        assert!(execute(&root, "apply_anchored", &args, &config, "", &tx, &cancel, 3, &gate).is_err());
+        assert!(ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate).execute("apply_anchored", &args, 3).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "same\nchanged\nkeep\n");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -4910,20 +4927,20 @@ mod tests {
         let config = Config::default();
         assert!(config.auto_approve_workspace);
         let cancel = AtomicBool::new(false); let gate = Mutex::new(());
-        let (write, writes) = with_approved_file_edits(|tx| execute(&root, "write_file", &json!({"path":"package.json","content":"{}"}), &config, "", tx, &cancel, 1, &gate));
+        let (write, writes) = with_approved_file_edits(|tx| ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate).execute("write_file", &json!({"path":"package.json","content":"{}"}), 1));
         assert!(write.is_ok());
         assert!(writes.iter().any(|event| matches!(event, Event::LiveReady { id: 1, .. })));
         assert!(!writes.iter().any(|event| matches!(event, Event::Approval { .. })));
-        let read = execute(&root, "read_file", &json!({"path":"package.json"}), &config, "", &tx, &cancel, 2, &gate).unwrap();
+        let read = ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate).execute("read_file", &json!({"path":"package.json"}), 2).unwrap();
         let revision = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
         let anchor: usize = read.lines().nth(1).unwrap().split('|').next().unwrap().parse().unwrap();
-        let (patch, patches) = with_approved_file_edits(|tx| execute(&root, "apply_anchored", &json!({"path":"package.json","revision":revision,"ranges":[{"start":anchor}],"texts":["{\"name\":\"test\"}"]}), &config, "", tx, &cancel, 3, &gate));
+        let (patch, patches) = with_approved_file_edits(|tx| ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate).execute("apply_anchored", &json!({"path":"package.json","revision":revision,"ranges":[{"start":anchor}],"texts":["{\"name\":\"test\"}"]}), 3));
         assert!(patch.is_ok());
         assert!(patches.iter().any(|event| matches!(event, Event::LiveReady { id: 3, .. })));
         assert!(!patches.iter().any(|event| matches!(event, Event::Approval { .. })));
-        assert!(execute(&root, "write_file", &json!({"path":"package.json","content":"{}","overwrite":true}), &config, "", &tx, &cancel, 4, &gate).is_err());
+        assert!(ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate).execute("write_file", &json!({"path":"package.json","content":"{}","overwrite":true}), 4).is_err());
         assert_eq!(fs::read_to_string(root.join("package.json")).unwrap(), "{\"name\":\"test\"}");
-        assert!(execute(&root, "write_file", &json!({"path":"../outside.json","content":"{}"}), &config, "", &tx, &cancel, 4, &gate).is_err());
+        assert!(ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate).execute("write_file", &json!({"path":"../outside.json","content":"{}"}), 4).is_err());
         assert!(!rx.try_iter().any(|event| matches!(event, Event::Approval { .. })));
         assert!(!dir.join("outside.json").exists());
         fs::remove_dir_all(dir).unwrap();
