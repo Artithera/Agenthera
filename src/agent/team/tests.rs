@@ -59,6 +59,39 @@ fn request(server: &TcpListener) -> (TcpStream, Value) {
     (socket, serde_json::from_slice(&body).unwrap())
 }
 
+fn mock_embeddings() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut length = 0usize;
+        for line in reader.by_ref().lines() {
+            let header = line.unwrap();
+            if header.is_empty() { break; }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = value.parse().unwrap();
+            }
+        }
+        let mut payload = vec![0; length];
+        reader.read_exact(&mut payload).unwrap();
+        drop(reader);
+        let request: Value = serde_json::from_slice(&payload).unwrap();
+        let inputs = request["input"].as_array().unwrap();
+        let data: Vec<_> = inputs.iter().enumerate().map(|(index, _)| json!({
+            "index": index,
+            "embedding": [1.0f32, 0.0, 0.0, 0.0]
+        })).collect();
+        let body = json!({"data":data}).to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{body}",
+            body.len()
+        ).unwrap();
+    });
+    (endpoint, worker)
+}
+
 fn reply(socket: TcpStream, message: Value) {
     reply_with_reason(socket, message, "stop");
 }
@@ -596,7 +629,12 @@ fn long_history_keeps_the_current_task_and_drops_old_payloads() {
     fs::create_dir(&dir).unwrap();
     config.workspace = dir.display().to_string();
     config.workspace_memory = false;
-    config.context_capacity = 65536;
+    config.context_capacity = 16384;
+    config.active_chat_id = Some(crate::history::new_id());
+    config.active_chat_title = Some("Long Team Test".into());
+    let (embedding_endpoint, embedding_worker) = mock_embeddings();
+    config.context_embedding_endpoint = embedding_endpoint;
+    config.context_embedding_model = "mock-embedding".into();
     let (tx, rx) = mpsc::sync_channel(256);
     agent::launch(config,vec![
         json!({"role":"user","content":"Old request"}),
@@ -611,6 +649,7 @@ fn long_history_keeps_the_current_task_and_drops_old_payloads() {
         reply(socket,json!({"content":answer}));
     }
     assert!(matches!(rx.iter().last(),Some(Event::Done(Ok(_)))));
+    embedding_worker.join().unwrap();
     fs::remove_dir(dir).unwrap();
 }
 
