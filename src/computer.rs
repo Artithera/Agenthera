@@ -109,6 +109,10 @@ struct ControlOverlaySession {
 static CONTROL_OVERLAY_SESSION: OnceLock<Mutex<Option<ControlOverlaySession>>> = OnceLock::new();
 #[cfg(windows)]
 const CONTROL_OVERLAY_STOP: u32 = 0x8001;
+#[cfg(windows)]
+const CONTROL_OVERLAY_HALO_WIDTH: i32 = 112;
+#[cfg(windows)]
+const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 
 #[derive(Clone)]
 struct Shared {
@@ -2336,6 +2340,20 @@ fn create_control_overlay_windows(monitors: &[Monitor]) -> Result<(), String> {
             }
             return Err("Could not create the desktop control indicator window.".into());
         }
+        if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } == 0 {
+            unsafe {
+                DestroyWindow(hwnd);
+                ReleaseDC(ptr::null_mut(), screen);
+            }
+            for old in created.drain(..) {
+                unsafe {
+                    DestroyWindow(old);
+                }
+            }
+            return Err(
+                "Could not exclude the desktop control glow from screen captures. Computer Use requires Windows 10 version 2004 or newer with Desktop Window Manager composition enabled.".into(),
+            );
+        }
         let memory = unsafe { CreateCompatibleDC(screen) };
         if memory.is_null() {
             unsafe {
@@ -2389,14 +2407,14 @@ fn create_control_overlay_windows(monitors: &[Monitor]) -> Result<(), String> {
         let buffer =
             unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels as usize * 4) };
         buffer.fill(0);
-        const HALO_WIDTH: i32 = 144;
         for y in 0..height {
             for x in 0..width {
                 let distance = x.min(y).min(width - 1 - x).min(height - 1 - y);
-                if distance >= HALO_WIDTH {
+                if distance >= CONTROL_OVERLAY_HALO_WIDTH {
                     continue;
                 }
-                let falloff = 1.0 - f64::from(distance) / f64::from(HALO_WIDTH);
+                let falloff =
+                    1.0 - f64::from(distance) / f64::from(CONTROL_OVERLAY_HALO_WIDTH);
                 let diffuse = 80.0 * falloff * falloff;
                 let rim = if distance < 3 {
                     16.0 * (1.0 - f64::from(distance) / 3.0)
@@ -2820,6 +2838,7 @@ extern "system" {
     fn GetSystemMetrics(index: c_int) -> c_int;
     fn GetPhysicalCursorPos(point: *mut CursorPoint) -> i32;
     fn SetPhysicalCursorPos(x: c_int, y: c_int) -> i32;
+    fn SetWindowDisplayAffinity(window: *mut c_void, affinity: u32) -> i32;
     fn GetForegroundWindow() -> *mut c_void;
     fn CreateWindowExW(
         ex_style: u32,
