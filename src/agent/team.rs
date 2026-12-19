@@ -286,7 +286,12 @@ impl Team<'_> {
         Context::new(self.capacity, messages, fallback)
     }
 
-    pub fn consult(&mut self, messages: &mut [Value], fallback: &mut Option<String>, tools: &[Value]) -> Result<(), String> {
+    pub fn consult(
+        &mut self,
+        messages: &mut [Value],
+        fallback: &mut Option<String>,
+        tools: &[Value],
+    ) -> Result<(), String> {
         check_cancel(self.cancel)?;
         let settings = self.config.team_settings;
         if settings.opening == Opening::OnDemand {
