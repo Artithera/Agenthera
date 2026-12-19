@@ -1086,8 +1086,8 @@ impl Agenthera {
                         self.activities.push(format!("Screenshot attachment {id} could not be matched to its active tool card."));
                     }
                 }
-                Event::ComputerScreenshot { image, .. } => {
-                    self.ide.editor.open_computer_image(image);
+                Event::ComputerScreenshot { images } => {
+                    self.ide.editor.open_computer_images(images);
                 }
                 Event::ScreenshotVision { id, detail } => {
                     if let Some(card) = self.sessions[self.selected].messages.iter_mut().rev().filter_map(|m| m.tool.as_mut()).find(|t| t.id == id && (t.screenshot_artifact.is_some() || t.name == "computer")) {
