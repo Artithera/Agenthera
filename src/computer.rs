@@ -655,6 +655,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         }
     }
 
+    let mut expected_pointer_pixel = None;
     let report = match action {
         "monitors" => format!(
             "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
@@ -716,6 +717,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         }
         "move" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            expected_pointer_pixel = Some(mapped.screenshot);
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             format!(
                 "Moved pointer to screenshot coordinate ({}, {}) in {target_label}.\n{}",
@@ -725,6 +727,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         }
         "click" | "double_click" | "right_click" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            expected_pointer_pixel = Some(mapped.screenshot);
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             let button = if action == "right_click" {
                 3
@@ -755,6 +758,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         "drag" => {
             let start = point(args, "from_x", "from_y", &monitor, frame, desktop_origin, &shared)?;
             let end = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            expected_pointer_pixel = Some(end.screenshot);
             let input = Held::Button(1);
             move_to(start.desktop.0, start.desktop.1)?;
             hold(&shared, input)?;
@@ -784,6 +788,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         }
         "scroll" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            expected_pointer_pixel = Some(mapped.screenshot);
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             let direction = args["direction"].as_str().unwrap_or("down");
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1, 20) as u32;
@@ -867,14 +872,24 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             frame.region.x, frame.region.y, frame.region.width, frame.region.height
         )
     };
-    let pointer_note = if action == "overview" {
-        String::new()
-    } else if let Some((x, y)) = pointer_pixel {
-        format!(
+    let pointer_note = match (action == "overview", expected_pointer_pixel, pointer_pixel) {
+        (true, _, _) => String::new(),
+        (false, Some((expected_x, expected_y)), Some((actual_x, actual_y))) => {
+            let dx = i64::from(actual_x) - i64::from(expected_x);
+            let dy = i64::from(actual_y) - i64::from(expected_y);
+            format!(
+                "\nRequested pointer target: screenshot pixel ({expected_x}, {expected_y}). OS-verified cursor: screenshot pixel ({actual_x}, {actual_y}); displacement dx={dx}, dy={dy}. The bright crosshair marks the actual cursor. Use the measured displacement to distinguish visual estimation error from coordinate mapping error."
+            )
+        }
+        (false, None, Some((x, y))) => format!(
             "\nOS-verified pointer position: screenshot pixel ({x}, {y}). A bright crosshair marks the actual pointer location in the attached image; use it as a coordinate anchor for subsequent actions."
-        )
-    } else {
-        "\nThe OS pointer is outside this target viewport or its position could not be read; no pointer marker is shown.".into()
+        ),
+        (false, Some((expected_x, expected_y)), None) => format!(
+            "\nRequested pointer target: screenshot pixel ({expected_x}, {expected_y}), but the OS cursor is outside this viewport or unavailable; no cursor marker is shown."
+        ),
+        (false, None, None) => {
+            "\nThe OS pointer is outside this target viewport or its position could not be read; no pointer marker is shown.".into()
+        }
     };
     let report = format!("{report}{coordinate_frame}{pointer_note}");
     let report = if settle_ms > 0 {
