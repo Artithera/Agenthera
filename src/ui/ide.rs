@@ -400,11 +400,24 @@ enum Tab {
     File(File),
     Live(LiveFile),
     Image(ImageTab),
+    ComputerPreview(ComputerPreviewTab),
 }
 
 struct ImageTab {
     id: u64,
     title: String,
+    image: egui::ColorImage,
+    texture: Option<egui::TextureHandle>,
+}
+
+struct ComputerPreviewTab {
+    id: u64,
+    title: String,
+    screens: Vec<ComputerPreviewImage>,
+}
+
+struct ComputerPreviewImage {
+    label: String,
     image: egui::ColorImage,
     texture: Option<egui::TextureHandle>,
 }
@@ -639,7 +652,7 @@ impl Tab {
         match self {
             Self::File(file) => Some(&file.path),
             Self::Live(live) => Some(&live.file.path),
-            Self::Image(_) => None,
+            Self::Image(_) | Self::ComputerPreview(_) => None,
         }
     }
 
@@ -648,6 +661,7 @@ impl Tab {
             Self::File(file) => file.path.file_name().and_then(|name| name.to_str()).unwrap_or("File"),
             Self::Live(live) => live.file.path.file_name().and_then(|name| name.to_str()).unwrap_or("File"),
             Self::Image(image) => &image.title,
+            Self::ComputerPreview(preview) => &preview.title,
         }
     }
 
@@ -658,7 +672,7 @@ impl Tab {
     fn live_id(&self) -> Option<u64> {
         match self {
             Self::Live(live) => Some(live.id),
-            Self::File(_) | Self::Image(_) => None,
+            Self::File(_) | Self::Image(_) | Self::ComputerPreview(_) => None,
         }
     }
 }
@@ -739,8 +753,37 @@ impl Editor {
     }
 
     pub fn open_computer_image(&mut self, image: egui::ColorImage) {
-        // Reuse one stable image tab so each desktop capture replaces the last.
-        self.open_image(u64::MAX, "Computer Use · Latest".into(), image);
+        self.open_computer_images(vec![("Desktop".into(), image)]);
+    }
+
+    pub fn open_computer_images(&mut self, images: Vec<(String, egui::ColorImage)>) {
+        if images.is_empty() {
+            return;
+        }
+        let screens = images
+            .into_iter()
+            .map(|(label, image)| ComputerPreviewImage {
+                label,
+                image,
+                texture: None,
+            })
+            .collect();
+        let preview = ComputerPreviewTab {
+            id: u64::MAX,
+            title: "Computer Use · Latest".into(),
+            screens,
+        };
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            matches!(tab, Tab::ComputerPreview(existing) if existing.id == u64::MAX)
+                || matches!(tab, Tab::Image(existing) if existing.id == u64::MAX)
+        }) {
+            self.tabs[index] = Tab::ComputerPreview(preview);
+            self.selected = Some(index);
+        } else {
+            self.tabs.push(Tab::ComputerPreview(preview));
+            self.selected = Some(self.tabs.len() - 1);
+        }
+        self.notice.clear();
     }
 
     pub fn open_image(&mut self, id: u64, title: String, image: egui::ColorImage) {
@@ -922,7 +965,7 @@ impl Editor {
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             let glyph = match tab {
-                                                Tab::Image(_) => Glyph::Layers,
+                                                Tab::Image(_) | Tab::ComputerPreview(_) => Glyph::Layers,
                                                 Tab::File(file) if file.path.extension().is_some_and(|e| e == "rs") => Glyph::Rust,
                                                 Tab::Live(live) if live.file.path.extension().is_some_and(|e| e == "rs") => Glyph::Rust,
                                                 _ => Glyph::File,
@@ -1051,6 +1094,64 @@ impl Editor {
                 }
             });
         }
+        if let Tab::ComputerPreview(preview) = &mut self.tabs[index] {
+            let count = preview.screens.len();
+            ui.horizontal(|ui| {
+                icon(ui, Glyph::Layers, 15.0, MUTED);
+                ui.label(RichText::new(&preview.title).size(13.0).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{count} separate display image(s) · Read only"))
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                });
+            });
+            ui.separator();
+            let viewport = ui.available_size();
+            let per_screen_width = (viewport.x / count as f32).clamp(320.0, 1600.0);
+            let max_height = (viewport.y - 24.0).max(1.0);
+            egui::ScrollArea::both()
+                .id_salt(("computer-preview", preview.id))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        for (index, screen) in preview.screens.iter_mut().enumerate() {
+                            let [width, height] = screen.image.resolution();
+                            let texture = screen.texture.get_or_insert_with(|| {
+                                ui.ctx().load_texture(
+                                    format!("computer-preview-{}-{index}", preview.id),
+                                    screen.image.clone(),
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
+                            Frame::default()
+                                .fill(BG)
+                                .stroke(Stroke::new(1.0, BORDER))
+                                .corner_radius(6)
+                                .inner_margin(8)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&screen.label)
+                                            .size(12.0)
+                                            .color(MUTED),
+                                    );
+                                    let original = Vec2::new(width as f32, height as f32);
+                                    let scale = (per_screen_width / original.x.max(1.0))
+                                        .min(max_height / original.y.max(1.0))
+                                        .min(1.0);
+                                    ui.image((texture.id(), original * scale));
+                                    ui.label(
+                                        RichText::new(format!("{width} × {height}"))
+                                            .size(11.0)
+                                            .color(MUTED),
+                                    );
+                                });
+                        }
+                    });
+                });
+            return None;
+        }
         if let Tab::Image(image) = &mut self.tabs[index] {
             let [width, height] = image.image.resolution();
             ui.horizontal(|ui| {
@@ -1092,7 +1193,7 @@ impl Editor {
                     (&mut live.file, Some(id), Some(status), Some(detail), invalid, Some(progress), Some(counts), Some(&mut live.follow), Some(&mut live.follow_reanchor), Some(&mut live.follow_offset))
                 }
                 Tab::File(file) => (file, None, None, None, false, None, None, None, None, None),
-                Tab::Image(_) => unreachable!("image tabs return before file rendering"),
+                Tab::Image(_) | Tab::ComputerPreview(_) => unreachable!("image tabs return before file rendering"),
             };
         let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let mut save = false;
@@ -1463,24 +1564,31 @@ mod tests {
     }
 
     #[test]
-    fn computer_screenshots_replace_one_center_preview_tab() {
+    fn computer_monitor_images_replace_one_center_preview_as_a_group() {
         let mut editor = Editor::default();
         let first = egui::ColorImage::new([2, 3], vec![Color32::WHITE; 6]);
-        editor.open_computer_image(first);
+        let second = egui::ColorImage::new([4, 2], vec![Color32::BLACK; 8]);
+        editor.open_computer_images(vec![
+            ("Monitor 0 · Primary".into(), first),
+            ("Monitor 1 · Portrait".into(), second),
+        ]);
         let count = editor.tab_count();
         assert_eq!(count, 1);
-        assert!(
-            matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
-            if tab.id == u64::MAX && tab.title == "Computer Use · Latest" && tab.image.resolution() == [2, 3])
-        );
+        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::ComputerPreview(tab)
+            if tab.id == u64::MAX
+                && tab.title == "Computer Use · Latest"
+                && tab.screens.len() == 2
+                && tab.screens[0].image.resolution() == [2, 3]
+                && tab.screens[1].image.resolution() == [4, 2]));
 
-        let replacement = egui::ColorImage::new([4, 2], vec![Color32::BLACK; 8]);
-        editor.open_computer_image(replacement);
+        let replacement = egui::ColorImage::new([8, 5], vec![Color32::GRAY; 40]);
+        editor.open_computer_images(vec![("Monitor 1 · Portrait".into(), replacement)]);
         assert_eq!(editor.tab_count(), count);
-        assert!(
-            matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
-            if tab.id == u64::MAX && tab.image.resolution() == [4, 2] && tab.texture.is_none())
-        );
+        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::ComputerPreview(tab)
+            if tab.id == u64::MAX
+                && tab.screens.len() == 1
+                && tab.screens[0].image.resolution() == [8, 5]
+                && tab.screens[0].texture.is_none()));
     }
 
     #[test]
