@@ -738,6 +738,11 @@ impl Editor {
         }
     }
 
+    pub fn open_computer_image(&mut self, image: egui::ColorImage) {
+        // Reuse one stable image tab so each desktop capture replaces the last.
+        self.open_image(u64::MAX, "Computer Use · Latest".into(), image);
+    }
+
     pub fn open_image(&mut self, id: u64, title: String, image: egui::ColorImage) {
         if let Some(index) = self.tabs.iter().position(|tab| matches!(tab, Tab::Image(existing) if existing.id == id)) {
             if let Tab::Image(existing) = &mut self.tabs[index] {
@@ -1455,6 +1460,27 @@ mod tests {
         assert_eq!(editor.tab_count(), initial_count + 1);
         assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
             if tab.id == 41 && tab.image.resolution() == [4, 2] && tab.texture.is_none()));
+    }
+
+    #[test]
+    fn computer_screenshots_replace_one_center_preview_tab() {
+        let mut editor = Editor::default();
+        let first = egui::ColorImage::new([2, 3], vec![Color32::WHITE; 6]);
+        editor.open_computer_image(first);
+        let count = editor.tab_count();
+        assert_eq!(count, 1);
+        assert!(
+            matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
+            if tab.id == u64::MAX && tab.title == "Computer Use · Latest" && tab.image.resolution() == [2, 3])
+        );
+
+        let replacement = egui::ColorImage::new([4, 2], vec![Color32::BLACK; 8]);
+        editor.open_computer_image(replacement);
+        assert_eq!(editor.tab_count(), count);
+        assert!(
+            matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
+            if tab.id == u64::MAX && tab.image.resolution() == [4, 2] && tab.texture.is_none())
+        );
     }
 
     #[test]
