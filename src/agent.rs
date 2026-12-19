@@ -5408,8 +5408,10 @@ mod tests {
 
         fs::create_dir(root.join(".agenthera")).unwrap();
         fs::write(root.join(".agenthera/semantic-state.json"), "{\"workspace\":\"local\"}").unwrap();
-        let mut restricted_config = Config::default();
-        restricted_config.auto_approve_workspace = false;
+        let restricted_config = Config {
+            auto_approve_workspace: false,
+            ..Config::default()
+        };
         let agenthera_read = ToolExecutionContext::new(&root, &restricted_config, "", &tx, &cancel, &gate)
             .execute("read_file", &json!({"path":".agenthera/semantic-state.json"}), 5)
             .unwrap();
