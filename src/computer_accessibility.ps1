@@ -34,6 +34,13 @@ try {
             if ($null -eq $runtimeId -or $runtimeId.Length -eq 0) { continue }
             $id = ($runtimeId -join '.')
             if (-not [string]::IsNullOrWhiteSpace($TargetId) -and $id -cne $TargetId) { continue }
+            if (-not [string]::IsNullOrWhiteSpace($TargetAction)) {
+                if ($current.ControlType.ProgrammaticName -cne $ExpectedRole -or
+                    [string]$current.Name -cne $ExpectedName -or
+                    [string]$current.AutomationId -cne $ExpectedAutomationId) {
+                    continue
+                }
+            }
             $name = $current.Name
             if ($null -eq $name) { $name = '' }
             $automationId = $current.AutomationId
