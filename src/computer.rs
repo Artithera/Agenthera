@@ -1581,6 +1581,7 @@ fn enumerate_accessible_targets(
     target_id: Option<&str>,
     target_action: Option<&str>,
     target_value: Option<&str>,
+    expected_identity: Option<&AccessibleTarget>,
 ) -> Result<Vec<AccessibleTarget>, String> {
     check(shared)?;
     if let Some(id) = target_id {
@@ -1596,11 +1597,21 @@ fn enumerate_accessible_targets(
         return Err("Unsupported Windows UI Automation action.".into());
     }
     let value = STANDARD.encode(target_value.unwrap_or("").as_bytes());
+    let encode_identity = |field: Option<&str>| {
+        STANDARD.encode(field.unwrap_or("").as_bytes())
+    };
+    let expected_role = encode_identity(expected_identity.map(|target| target.role.as_str()));
+    let expected_name = encode_identity(expected_identity.map(|target| target.name.as_str()));
+    let expected_automation_id =
+        encode_identity(expected_identity.map(|target| target.automation_id.as_str()));
     let command = format!(
-        "$WindowHandle = [Int64]{hwnd}\n$TargetId = '{}'\n$Maximum = 180\n$TargetAction = '{}'\n$TargetValue = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n{}",
+        "$WindowHandle = [Int64]{hwnd}\n$TargetId = '{}'\n$Maximum = 180\n$TargetAction = '{}'\n$TargetValue = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n$ExpectedRole = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n$ExpectedName = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n$ExpectedAutomationId = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))\n{}",
         target_id.unwrap_or(""),
         action,
         value,
+        expected_role,
+        expected_name,
+        expected_automation_id,
         include_str!("computer_accessibility.ps1")
     );
     let wide: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -1775,7 +1786,7 @@ fn format_accessible_targets(
     frame: ViewportFrame,
 ) -> Result<String, String> {
     let hwnd = accessibility_window_handle(window)?;
-    let targets = enumerate_accessible_targets(shared, hwnd, None, None, None)?;
+    let targets = enumerate_accessible_targets(shared, hwnd, None, None, None, None)?;
     let mut lines = Vec::new();
     for target in &targets {
         let Some(rect) = accessible_target_rect(target) else {
@@ -1845,19 +1856,41 @@ fn resolve_accessible_target(
         shared,
         current_hwnd,
         Some(runtime_id),
-        Some(action),
-        value,
+        None,
+        None,
+        None,
     )?;
     if matches.len() != 1 {
         return Err("The UI element no longer exists or its accessibility ID changed. Refresh action=targets, then choose a current target_id.".into());
     }
-    let target = matches.into_iter().next().ok_or("The UI Automation target disappeared.")?;
-    let current_signature = blake3::hash(
-        format!("{}\0{}\0{}", target.role, target.name, target.automation_id).as_bytes(),
-    )
-    .to_hex();
-    if signature != &current_signature.as_str()[..16] {
+    let verified = matches.into_iter().next().ok_or("The UI Automation target disappeared.")?;
+    let signature_matches = |target: &AccessibleTarget| {
+        let current_signature = blake3::hash(
+            format!("{}\0{}\0{}", target.role, target.name, target.automation_id).as_bytes(),
+        )
+        .to_hex();
+        signature == &current_signature.as_str()[..16]
+    };
+    if !signature_matches(&verified) {
         return Err("The UI element identity changed since action=targets. Refresh the target list before acting.".into());
+    }
+
+    // Requery and compare the identity inside PowerShell immediately before
+    // invoking the pattern, preventing a recycled RuntimeId from hitting a new control.
+    let matches = enumerate_accessible_targets(
+        shared,
+        current_hwnd,
+        Some(runtime_id),
+        Some(action),
+        value,
+        Some(&verified),
+    )?;
+    if matches.len() != 1 {
+        return Err("The selected UI element changed before its native action. Refresh action=targets and select it again.".into());
+    }
+    let target = matches.into_iter().next().ok_or("The UI Automation target disappeared before its action.")?;
+    if !signature_matches(&target) {
+        return Err("The selected UI element identity changed during its native action. Refresh action=targets.".into());
     }
     Ok(target)
 }
