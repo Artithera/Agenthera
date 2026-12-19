@@ -1162,9 +1162,9 @@ mod tests {
             held: Arc::new(Mutex::new(vec![Held::Key(42), Held::Button(1)])),
             capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
         };
-        let held=drain_held(&s);
-        assert_eq!(held.len(),2);
-        assert!(s.held.lock().unwrap().is_empty());
+        let held = drain_held(&shared);
+        assert_eq!(held.len(), 2);
+        assert!(shared.held.lock().unwrap().is_empty());
     }
     #[cfg(target_os = "linux")]
     #[test] fn x11_text_mapper_handles_space_and_punctuation(){
