@@ -344,8 +344,14 @@ fn save_archive(
     let snapshot = blake3::hash(&snapshot_bytes).to_hex().to_string();
     if let Some(latest) = files.last() {
         let previous = read_archive(&latest.path)?;
-        if previous.lines().any(|line| line == format!("- Snapshot: {snapshot}")) {
-            return Ok(format!(".agenthera/contexts/{}/{}", identity.chat_id, latest.name));
+        if previous
+            .lines()
+            .any(|line| line == format!("- Snapshot: {snapshot}"))
+        {
+            return Ok(format!(
+                ".agenthera/contexts/{}/{}",
+                identity.chat_id, latest.name
+            ));
         }
     }
     if files.len() >= MAX_ARCHIVES {
@@ -1253,7 +1259,9 @@ mod tests {
         let first = save_archive(&root, &id, &messages).unwrap();
         let second = save_archive(&root, &id, &messages).unwrap();
         assert_eq!(first, second);
-        let directory = context_directory(&root, &id.chat_id, false).unwrap().unwrap();
+        let directory = context_directory(&root, &id.chat_id, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(archive_files(&directory).unwrap().len(), 1);
         let archive = fs::read_to_string(root.join(first)).unwrap();
         assert!(archive.lines().any(|line| line.starts_with("- Snapshot: ")));
