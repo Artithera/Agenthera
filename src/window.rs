@@ -139,12 +139,7 @@ mod platform {
             }
             let mut buffer = vec![0u16; 32_768];
             let mut length = buffer.len() as u32;
-            let success = QueryFullProcessImageNameW(
-                process,
-                0,
-                buffer.as_mut_ptr(),
-                &mut length,
-            );
+            let success = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length);
             CloseHandle(process);
             if success == 0 || length == 0 {
                 return format!("PID {process_id}");
@@ -271,8 +266,7 @@ mod platform {
     use super::{native_id, NativeWindow};
     use std::{
         ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString},
-        ptr,
-        slice,
+        ptr, slice,
     };
 
     #[link(name = "X11")]
@@ -280,11 +274,8 @@ mod platform {
         fn XOpenDisplay(name: *const c_char) -> *mut c_void;
         fn XCloseDisplay(display: *mut c_void) -> c_int;
         fn XDefaultRootWindow(display: *mut c_void) -> c_ulong;
-        fn XInternAtom(
-            display: *mut c_void,
-            name: *const c_char,
-            only_if_exists: c_int,
-        ) -> c_ulong;
+        fn XInternAtom(display: *mut c_void, name: *const c_char, only_if_exists: c_int)
+            -> c_ulong;
         fn XGetWindowProperty(
             display: *mut c_void,
             window: c_ulong,
@@ -449,7 +440,10 @@ mod platform {
         }
         let executable = std::fs::read_link(format!("/proc/{process_id}/exe"))
             .ok()
-            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()));
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
         executable
             .filter(|name| !name.is_empty())
             .or_else(|| {
@@ -461,24 +455,21 @@ mod platform {
             .unwrap_or_else(|| format!("PID {process_id}"))
     }
 
-    pub(super) fn enumerate_x11(
-        desktop_origin: (i32, i32),
-    ) -> Result<Vec<NativeWindow>, String> {
+    pub(super) fn enumerate_x11(desktop_origin: (i32, i32)) -> Result<Vec<NativeWindow>, String> {
         unsafe {
             let display = XOpenDisplay(ptr::null());
             if display.is_null() {
                 return Err("Could not connect to X11 to enumerate application windows.".into());
             }
             let root = XDefaultRootWindow(display);
-            let Some(mut ids) = property_longs(
-                display,
-                root,
-                "_NET_CLIENT_LIST_STACKING",
-                4096,
-            )
-            .or_else(|| property_longs(display, root, "_NET_CLIENT_LIST", 4096)) else {
+            let Some(mut ids) = property_longs(display, root, "_NET_CLIENT_LIST_STACKING", 4096)
+                .or_else(|| property_longs(display, root, "_NET_CLIENT_LIST", 4096))
+            else {
                 XCloseDisplay(display);
-                return Err("The X11 window manager does not expose the EWMH application window list.".into());
+                return Err(
+                    "The X11 window manager does not expose the EWMH application window list."
+                        .into(),
+                );
             };
             ids.reverse();
             let mut result = Vec::new();
@@ -505,7 +496,10 @@ mod platform {
                     &mut height,
                     &mut border,
                     &mut depth,
-                ) == 0 || width < 32 || height < 24 {
+                ) == 0
+                    || width < 32
+                    || height < 24
+                {
                     continue;
                 }
                 let mut root_x = 0;
@@ -520,7 +514,8 @@ mod platform {
                     &mut root_x,
                     &mut root_y,
                     &mut child,
-                ) == 0 {
+                ) == 0
+                {
                     continue;
                 }
                 let pid = process_id(display, id);
