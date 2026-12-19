@@ -523,7 +523,7 @@ fn tools() -> Vec<Value> {
 fn computer_tool() -> Value {
     tool(
         "computer",
-        r##"Requires explicit user approval. Start, then call action=monitors without monitor for one orientation composite of all active displays. Each display is captured natively but its attached preview is 25% of native width and height. The composite is for inspection only; never use composite coordinates for input. Select monitor:N for a single-display screenshot, also attached at 25% of native width and height, and keep that monitor on every later screenshot, targets, view and input action.
+        r##"Requires explicit user approval. Start, then call action=monitors without monitor for one orientation composite of all active displays. Each display is captured natively but its attached preview is 25% of native width and height. The composite is for inspection only; never use composite coordinates for input. Select monitor:N for a single-display screenshot, also attached at 25% of native width and height, and keep that monitor on every later screenshot, targets, view and input action. Omit monitor only for the initial all-display orientation composite and documented read-only orientation actions.
 
 All visual x/y/width/height/bounds values are pixels in the latest attached screenshot, not native desktop coordinates. Do not multiply by four. The runtime maps screenshot pixels to native physical screen pixels once. For a 1920x1080 display, use the attached 480x270 coordinate frame. Application-window screenshots and zoom crops are also attached at 25% of native dimensions.
 
@@ -638,7 +638,7 @@ mod computer_tool_tests {
             .as_str()
             .unwrap()
             .contains("With a click rectangle, y is its top-left edge"));
-        assert!(instructions.contains("inspect it and use the new ID before the next action"));
+        assert!(instructions.contains("inspect it and use its new ID before the next action"));
         assert!(instructions.contains("screenshot_id"));
         assert!(instructions.contains("expires after 30 seconds"));
         assert!(instructions.contains("confidence >= 0.65"));
