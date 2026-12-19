@@ -320,7 +320,9 @@ fn live_edit_cancels_while_waiting_for_model_headers() {
                 {
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(error) => panic!("mock model did not receive the cancellation test request: {error}"),
+                Err(error) => panic!(
+                    "mock model did not receive the cancellation test request: {error}"
+                ),
             }
         };
         accepted.send(()).unwrap();
