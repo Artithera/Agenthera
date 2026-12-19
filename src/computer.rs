@@ -2043,9 +2043,6 @@ fn show_control_overlay(monitors: &[Monitor]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn hide_control_overlay() {}
-
 #[cfg(windows)]
 fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
     let mut monitors = Vec::<Monitor>::new();
