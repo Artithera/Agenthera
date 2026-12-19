@@ -527,7 +527,7 @@ mod platform {
                 let minimized = property_longs(display, id, "_NET_WM_STATE", 64)
                     .is_some_and(|states| states.contains(&hidden_atom));
                 result.push(NativeWindow {
-                    id: native_id(id as u64, pid),
+                    id: native_id(id, pid),
                     title,
                     process,
                     pid,
