@@ -4,31 +4,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
-mod agent_memory;
-mod composer;
-mod computer;
-mod context;
-#[cfg(any(windows, test))]
-mod dependencies;
-mod editing;
-mod history;
-mod live_commit;
-mod live_draft;
-mod live_edit;
-mod profile;
+mod runtime;
 mod review;
 mod review_agent;
-mod runtime;
-mod sandbox;
-mod screenshot;
-mod semantic;
-mod source;
 mod stream;
 mod ui;
-mod utilities;
-mod web_browse;
-mod window;
+mod composer;
 mod workspace_tree;
+mod semantic;
+mod history;
+mod sandbox;
+#[cfg(any(windows, test))]
+mod dependencies;
+mod profile;
+mod context;
+mod agent_memory;
+mod editing;
+mod live_edit;
+mod live_draft;
+mod live_commit;
+mod source;
+mod screenshot;
+mod computer;
+mod window;
+mod web_browse;
+mod utilities;
 
 fn main() -> eframe::Result<()> {
     if !computer::initialize() {
