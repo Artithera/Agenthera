@@ -5730,7 +5730,7 @@ mod tests {
         assert!(description.contains("action=monitors"));
         assert!(description.contains("reduces each screenshot to 25% of its original width and height"));
         assert!(description.contains("composes them into one desktop-wide image"));
-        assert!(description.contains("native-resolution screenshot of the selected monitor"));
+        assert!(description.contains("capture the chosen display at native resolution"));
         assert!(description.contains("without a monitor argument"));
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
