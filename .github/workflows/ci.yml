@@ -72,7 +72,7 @@ jobs:
 
           base, head = sys.argv[1:3]
           diff = subprocess.run(
-              ["git", "diff", "--unified=0", "--no-color", f"{base}...{head}", "--", ":(glob)**/*.rs"],
+              ["git", "diff", "--unified=0", "--no-color", base, head, "--", ":(glob)**/*.rs"],
               check=True, capture_output=True, text=True,
           ).stdout
           file = None
@@ -91,7 +91,7 @@ jobs:
           PY
           )"
 
-          mapfile -d '' files < <(git diff --name-only -z "$BASE_SHA...$HEAD_SHA" -- ':(glob)**/*.rs')
+          mapfile -d '' files < <(git diff --name-only -z "$BASE_SHA" "$HEAD_SHA" -- ':(glob)**/*.rs')
           if (( ${#files[@]} == 0 )); then
             echo "No Rust source files changed; formatting check passed."
             exit 0
