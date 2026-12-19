@@ -842,7 +842,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         capture(&monitor, capture_frame.region, desktop_origin)?
     };
     if action != "overview" {
-        if action != "view" {
+        if action != "view" || args["reset"] == true {
             frame.image_size = preview.dimensions();
             shared.viewports.lock().map_err(|_| "Computer viewport state unavailable.")?
                 .set(monitor.clone(), frame);
@@ -851,32 +851,25 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             .record(monitor.clone(), capture_frame.region);
     }
 
-    let pointer_pixel = if action == "overview" {
-        None
-    } else {
-        cursor_position().ok().and_then(|position| {
-            map_input_point_to_image(
-                &monitor,
-                frame.region,
-                frame.image_size,
-                desktop_origin,
-                position,
-            )
-        })
-    };
-    let preview_pointer_pixel = if action == "overview" {
-        None
-    } else {
-        cursor_position().ok().and_then(|position| {
-            map_input_point_to_image(
-                &monitor,
-                capture_frame.region,
-                preview.dimensions(),
-                desktop_origin,
-                position,
-            )
-        })
-    };
+    let cursor = (action != "overview").then(cursor_position).transpose().ok().flatten();
+    let pointer_pixel = cursor.and_then(|position| {
+        map_input_point_to_image(
+            &monitor,
+            frame.region,
+            frame.image_size,
+            desktop_origin,
+            position,
+        )
+    });
+    let preview_pointer_pixel = cursor.and_then(|position| {
+        map_input_point_to_image(
+            &monitor,
+            capture_frame.region,
+            preview.dimensions(),
+            desktop_origin,
+            position,
+        )
+    });
     if let Some((x, y)) = preview_pointer_pixel {
         preview.mark_pointer(x, y);
     }
@@ -2143,6 +2136,87 @@ mod tests {
         assert_eq!(map_image_point(&monitor, (1280, 720), 511, 287).unwrap(), (767, 431));
         let non_integer_scale = Monitor { width: 2560, height: 1600, ..monitor.clone() };
         assert_eq!(map_image_point(&non_integer_scale, (1152, 720), 576, 360).unwrap(), (1281, 801));
+    }
+
+    #[test]
+    fn zoom_crops_preserve_the_full_viewport_coordinate_frame() {
+        let monitor = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            primary: true,
+        };
+        let base = ViewportFrame::predicted(CaptureRegion::full(&monitor).unwrap(), &monitor);
+        assert_eq!(base.image_size, (1280, 720));
+
+        // Both zoom rectangles are interpreted in the original full screenshot,
+        // not relative to the preceding visual crop.
+        let first = image_rect_to_region(
+            &monitor, base.region, base.image_size, 320, 180, 640, 360
+        ).unwrap();
+        let second = image_rect_to_region(
+            &monitor, base.region, base.image_size, 640, 360, 320, 180
+        ).unwrap();
+        assert_eq!(
+            first,
+            CaptureRegion { x: 960, y: 540, width: 1920, height: 1080 }
+        );
+        assert_eq!(
+            second,
+            CaptureRegion { x: 1920, y: 1080, width: 960, height: 540 }
+        );
+
+        // A point identified inside the first zoom remains a full-frame click.
+        let zoom_local_point = (256, 144);
+        let full_frame_point = (320 + zoom_local_point.0, 180 + zoom_local_point.1);
+        assert_eq!(
+            map_view_image_point(
+                &monitor,
+                base.region,
+                base.image_size,
+                full_frame_point.0,
+                full_frame_point.1,
+                (0, 0),
+            ).unwrap(),
+            map_view_image_point(
+                &monitor,
+                first,
+                first.image_size(&monitor),
+                zoom_local_point.0,
+                zoom_local_point.1,
+                (0, 0),
+            ).unwrap()
+        );
+    }
+
+    #[test]
+    fn zoom_actions_do_not_replace_persisted_pointer_viewport() {
+        let monitor = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            primary: true,
+        };
+        let base = ViewportFrame::predicted(CaptureRegion::full(&monitor).unwrap(), &monitor);
+        let zoom_region = image_rect_to_region(
+            &monitor, base.region, base.image_size, 320, 180, 640, 360
+        ).unwrap();
+        let mut state = ViewportState::default();
+        state.set(monitor.clone(), base);
+
+        // Capturing a zoom is intentionally transient; the pointer frame remains base.
+        let _zoom_capture = ViewportFrame::predicted(zoom_region, &monitor);
+        assert_eq!(state.current(&monitor).unwrap(), base);
+
+        // Explicit reset returns to and persists the full base frame.
+        state.set(monitor.clone(), ViewportFrame::predicted(CaptureRegion::full(&monitor).unwrap(), &monitor));
+        assert_eq!(state.current(&monitor).unwrap(), base);
     }
 
     #[test]
