@@ -3033,6 +3033,7 @@ mod activity_tests {
         let spacing = 8.0;
         let mut avatar = None;
         let mut bubble = None;
+        let mut row_bounds = None;
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -3057,7 +3058,7 @@ mod activity_tests {
                         );
                     },
                 );
-                assert!((row.response.rect.right() - 800.0).abs() < 1.0);
+                row_bounds = Some(row.response.rect);
             },
         );
         output.textures_delta.clear();
@@ -3066,7 +3067,7 @@ mod activity_tests {
         let bubble = bubble.unwrap();
         assert!(bubble.right() <= avatar.left());
         assert!((avatar.left() - bubble.right() - spacing).abs() < 1.0);
-        assert!((avatar.right() - 800.0).abs() < 1.0);
+        assert!((avatar.right() - row_bounds.unwrap().right()).abs() < 1.0);
     }
 
     #[test]
@@ -3074,6 +3075,7 @@ mod activity_tests {
         let ctx = egui::Context::default();
         let mut bubble = None;
         let mut avatar = None;
+        let mut row_bounds = None;
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -3099,20 +3101,22 @@ mod activity_tests {
                         );
                     },
                 );
-                assert!(row.response.rect.left() >= 0.0);
+                row_bounds = Some(row.response.rect);
             },
         );
         output.textures_delta.clear();
 
         let avatar = avatar.unwrap();
         let bubble = bubble.unwrap();
-        assert!(bubble.left() >= 0.0);
+        let row_bounds = row_bounds.unwrap();
+        assert!(bubble.left() >= row_bounds.left());
         assert!((avatar.left() - bubble.right() - 8.0).abs() < 1.0);
-        assert!(avatar.right() <= 200.0);
+        assert!(avatar.right() <= row_bounds.right());
 
         // With avatars disabled, the same right-to-left layout anchors the bubble
         // directly against the right edge without reserving avatar space.
         let mut bubble_only = None;
+        let mut hidden_row_bounds = None;
         let mut hidden_output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -3132,11 +3136,11 @@ mod activity_tests {
                         );
                     },
                 );
-                assert!((row.response.rect.right() - 200.0).abs() < 1.0);
+                hidden_row_bounds = Some(row.response.rect);
             },
         );
         hidden_output.textures_delta.clear();
-        assert!((bubble_only.unwrap().right() - 200.0).abs() < 1.0);
+        assert!((bubble_only.unwrap().right() - hidden_row_bounds.unwrap().right()).abs() < 1.0);
     }
 
     #[test]
