@@ -678,8 +678,20 @@ fn closing_markup_tag(line: &str) -> Option<&str> {
 fn is_void_markup_element(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
-            | "link" | "meta" | "param" | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -717,7 +729,9 @@ fn validate_markup_closing_tags(original: &str, working: &str) -> Result<(), Str
             let tag_end = name_end + tag_end_rel;
             if closing {
                 result.entry(name.to_owned()).or_insert((0, 0)).1 += 1;
-            } else if !source[name_end..tag_end].trim_end().ends_with('/') && !is_void_markup_element(name) {
+            } else if !source[name_end..tag_end].trim_end().ends_with('/')
+                && !is_void_markup_element(name)
+            {
                 result.entry(name.to_owned()).or_insert((0, 0)).0 += 1;
             }
             cursor = tag_end + 1;
@@ -1056,7 +1070,9 @@ mod tests {
         assert_eq!(crlf.working, "<section>\r\n  <p>New</p>\r\n</section>\r\n");
 
         let mut plain_text = buffer(source, "incremental");
-        let unchanged_tag = plain_text.edit(edit(2, 3, "  <p>New</p>\n</section>\n")).unwrap();
+        let unchanged_tag = plain_text
+            .edit(edit(2, 3, "  <p>New</p>\n</section>\n"))
+            .unwrap();
         assert!(unchanged_tag.text.ends_with("</section>\n"));
     }
 
@@ -1195,8 +1211,12 @@ mod tests {
 
         let mut jsx = buffer(original, "full");
         jsx.begin.path = PathBuf::from("component.tsx");
-        jsx.append("<section>\n  <p>New</p>\n</section>\n</section>\n").unwrap();
-        assert!(jsx.finish().unwrap_err().contains("unmatched closing tag </section>"));
+        jsx.append("<section>\n  <p>New</p>\n</section>\n</section>\n")
+            .unwrap();
+        assert!(jsx
+            .finish()
+            .unwrap_err()
+            .contains("unmatched closing tag </section>"));
     }
 
     #[test]
