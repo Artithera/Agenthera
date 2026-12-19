@@ -434,7 +434,20 @@ pub struct Connection {
     pub endpoint: String, pub model: String, pub key: String, pub context: u32, pub vision: bool, pub mtp: bool,
     pub(crate) automatic: Option<Automatic>,
 }
-enum Event { Ready(Connection), Finished(Result<(), String>) }
+const LOADING_PHASES: usize = 8;
+
+#[derive(Clone)]
+struct LoadingProgress {
+    step: usize,
+    total: usize,
+    detail: String,
+}
+
+enum Event {
+    Ready(Connection),
+    Progress(LoadingProgress),
+    Finished(Result<(), String>),
+}
 
 pub struct Runtime {
     stop: Option<mpsc::Sender<()>>,
@@ -444,12 +457,14 @@ pub struct Runtime {
     pub connection: Option<Connection>,
     pub status: String,
     pub logs: Vec<String>,
+    loading: Option<LoadingProgress>,
+    loading_started: Option<Instant>,
 }
 
 impl Default for Runtime {
     fn default() -> Self {
         Self { stop: None, events: None, worker: None, log_rx: None, connection: None,
-            status: "No model loaded".into(), logs: Vec::new() }
+            status: "No model loaded".into(), logs: Vec::new(), loading: None, loading_started: None }
     }
 }
 
@@ -466,6 +481,12 @@ impl Runtime {
         self.log_rx = Some(log_rx);
         self.logs.clear();
         self.connection = None;
+        self.loading_started = Some(Instant::now());
+        self.loading = Some(LoadingProgress {
+            step: 1,
+            total: LOADING_PHASES,
+            detail: "Resolving the selected GGUF file and validating the local runtime executable.".into(),
+        });
         self.status = "Loading model…".into();
         self.worker = Some(thread::spawn(move || {
             let result = serve(settings, &stop_rx, &events, logs);
@@ -474,6 +495,8 @@ impl Runtime {
     }
     pub fn unload(&mut self) {
         self.connection = None;
+        self.loading = None;
+        self.loading_started = None;
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
             self.status = "Unloading model…".into();
@@ -486,13 +509,20 @@ impl Runtime {
         }
         loop {
             match self.events.as_ref().map(|r| r.try_recv()) {
+                Some(Ok(Event::Progress(progress))) => {
+                    self.loading = Some(progress);
+                }
                 Some(Ok(Event::Ready(connection))) => {
                     if self.stop.is_some() {
+                        self.loading = None;
+                        self.loading_started = None;
                         self.status = format!("Model ready · Vision {} · MTP {}", if connection.vision {"on"} else {"off"}, if connection.mtp {"on"} else {"off"});
                         self.connection = Some(connection);
                     }
                 }
                 Some(Ok(Event::Finished(result))) => {
+                    self.loading = None;
+                    self.loading_started = None;
                     self.connection = None;
                     self.stop = None;
                     self.events = None;
@@ -501,6 +531,8 @@ impl Runtime {
                     break;
                 }
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    self.loading = None;
+                    self.loading_started = None;
                     self.connection = None;
                     self.stop = None;
                     self.events = None;
@@ -511,7 +543,43 @@ impl Runtime {
                 _ => break,
             }
         }
+        if let Some(status) = self.loading_status() {
+            self.status = status;
+        }
     }
+
+    fn loading_status(&self) -> Option<String> {
+        let progress = self.loading.as_ref()?;
+        let percent = progress.step.saturating_mul(100)
+            .checked_div(progress.total.max(1)).unwrap_or(0).min(99);
+        let elapsed = self.loading_started.map_or(0, |started| started.elapsed().as_secs());
+        let elapsed = if elapsed >= 3600 {
+            format!("{}h {:02}m {:02}s", elapsed / 3600, (elapsed / 60) % 60, elapsed % 60)
+        } else {
+            format!("{:02}:{:02}", elapsed / 60, elapsed % 60)
+        };
+        let mut status = format!(
+            "Loading local model · Phase {}/{} · about {}% of startup phases\n{}\nElapsed: {}\nProgress is phase based; llama.cpp does not expose a reliable tensor byte percentage.",
+            progress.step, progress.total, percent, progress.detail, elapsed
+        );
+        if progress.step >= 7 {
+            if let Some(line) = self.logs.iter().rev().find(|line| is_loading_log(line)) {
+                let mut chars = line.chars();
+                let mut detail: String = chars.by_ref().take(180).collect();
+                if chars.next().is_some() { detail.push('…'); }
+                status.push_str(&format!("\nLatest runtime detail: {detail}"));
+            }
+        }
+        Some(status)
+    }
+}
+
+fn is_loading_log(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "load_tensors", "loading model", "model loader", "offload",
+        "buffer size", "kv cache", "llama_context", "ggml_backend",
+    ].iter().any(|needle| lower.contains(needle))
 }
 
 impl Drop for Runtime {
@@ -625,7 +693,16 @@ fn server_command(exe: &Path) -> Command {
     cmd
 }
 
+fn report_progress(events: &mpsc::Sender<Event>, step: usize, detail: &str) {
+    let _ = events.send(Event::Progress(LoadingProgress {
+        step,
+        total: LOADING_PHASES,
+        detail: detail.into(),
+    }));
+}
+
 fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sender<Event>, logs: mpsc::SyncSender<String>) -> Result<(), String> {
+    report_progress(events, 1, "Resolving the selected GGUF file and validating the local runtime executable.");
     let model_path = resolve(&settings.model_path);
     let model = fs::canonicalize(&model_path).map_err(|e| format!("GGUF model {}: {e}", model_path.display()))?;
     if !model.is_file() || !model.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
@@ -640,8 +717,10 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
     let exe_path = resolve(&settings.executable);
     let exe = fs::canonicalize(&exe_path).map_err(|e| format!(
         "llama-server not found at {}: {e}. Install the runtime into the root runtime directory.", exe_path.display()))?;
+    report_progress(events, 2, "Reading GGUF metadata for architecture, dimensions, quantization, expert layout and model capabilities.");
     let info = gguf_info(&model)?;
     if info.projector { return Err("Select the language model GGUF, not its vision projector.".into()); }
+    report_progress(events, 3, "Checking the optional vision projector and validating that its dimensions match the language model.");
     let projector = if !settings.projector_path.trim().is_empty() {
         let path = resolve(&settings.projector_path).canonicalize().map_err(|e| format!("Vision projector: {e}"))?;
         let proj = gguf_info(&path)?;
@@ -656,6 +735,7 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
     let ids = selected_devices(&device_input)?;
     let cpu_only = ids.as_slice() == ["none"];
     let _ = logs.try_send(format!("Runtime executable: {}", exe.display()));
+    report_progress(events, 4, "Querying the selected llama.cpp backend for GPU devices and free VRAM, then validating configured device IDs.");
     let devices = match automatic::probe_devices(&exe, stop) {
         Ok(Some(devices)) => Some(devices),
         Ok(None) => return Ok(()), // cancelled during discovery
@@ -674,6 +754,7 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
         }
     }
     let free = devices.as_ref().and_then(|devices| automatic::selected_memory(devices, &ids));
+    report_progress(events, 5, "Planning inference settings and CPU/GPU placement, including layers, experts, KV cache and batch sizes.");
     let automatic = if settings.auto_inference {
         let bytes = model.metadata().map_err(|e| e.to_string())?.len();
         Some(Automatic::local(&mut settings, &info, bytes, free, vision)?)
@@ -685,6 +766,7 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
         settings.cpu_kv = true;
         settings.projector_cpu = true;
     }
+    report_progress(events, 6, "Preparing the local inference server, selected device placement, context, cache and attention settings.");
     let mut cmd = server_command(&exe);
     configure_devices(&mut cmd, &ids);
     let _ = logs.try_send(format!("Device selection: {}", if ids.is_empty() { "runtime automatic".into() } else { ids.join(",") }));
@@ -712,11 +794,13 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
     drop(socket);
     if stopped(stop) { return Ok(()); }
     let mut process = Process(cmd.spawn().map_err(|e| format!("Cannot start llama-server: {e}"))?);
+    report_progress(events, 7, "llama.cpp is loading model tensors and allocating CPU/GPU buffers. This phase depends on model size, storage speed and available memory.");
     if let Some(pipe) = process.0.stdout.take() { capture(pipe, logs.clone(), key.clone()); }
     if let Some(pipe) = process.0.stderr.take() { capture(pipe, logs, key.clone()); }
     let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).redirects(0).build();
     let start = Instant::now();
     let mut ready = false;
+    let mut verifying_model = false;
     while !stopped(stop) {
         if let Some(code) = process.0.try_wait().map_err(|e| e.to_string())? {
             let hint = if mtp && !ready { " If the runtime does not support draft-mtp, update llama.cpp or disable MTP in Inference." } else { "" };
@@ -725,6 +809,10 @@ fn serve(mut settings: Settings, stop: &mpsc::Receiver<()>, events: &mpsc::Sende
         if !ready {
             if start.elapsed() > Duration::from_secs(300) { return Err("Model load timed out. See runtime logs.".into()); }
             if http.get(&format!("{base}/health")).call().is_ok() {
+                if !verifying_model {
+                    report_progress(events, 8, "The server is responding. Checking its authenticated model endpoint and confirming the selected model is ready for requests.");
+                    verifying_model = true;
+                }
                 // Check that the server requires our key before trusting the ephemeral port.
                 let denied = matches!(http.get(&format!("{base}/v1/models")).call(), Err(ureq::Error::Status(401 | 403, _)));
                 if denied {
