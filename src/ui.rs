@@ -22,8 +22,7 @@ pub(crate) const CARD: Color32 = Color32::from_rgb(34, 38, 47);
 const TEXT_BLOCK: Color32 = Color32::from_rgb(19, 20, 25);
 const ACTIVITY_MAX_HEIGHT: f32 = 1200.0;
 const WRITE_ACTIVITY_MAX_HEIGHT: f32 = 300.0;
-const READ_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
-const CLI_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
+const TOOL_OUTPUT_MAX_HEIGHT: f32 = 600.0;
 const REASONING_ACTIVITY_MAX_HEIGHT: f32 = 200.0;
 const BORDER: Color32 = Color32::from_rgb(48, 52, 63);
 const TEXT: Color32 = Color32::from_rgb(229, 231, 238);
@@ -1563,10 +1562,10 @@ impl Agenthera {
                                                 }
                                                 if cached && writing { preview = write_preview(&message.text); }
                                                 if cached && editing { edit_args = partial_edit_preview(&message.text); }
+                                                // Give every tool result a generous, bounded viewport instead of
+                                                // restricting file reads and command output to only a few lines.
                                                 let height = if editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
-                                                    else if tool.name == "read_file" || tool.title.starts_with("Read ") { Some(READ_ACTIVITY_MAX_HEIGHT) }
-                                                    else if tool.name == "run_command" || ["Run ", "Test with ", "Smoke check with ", "Verify with "].iter().any(|prefix| tool.title.starts_with(*prefix)) { Some(CLI_ACTIVITY_MAX_HEIGHT) }
-                                                    else { None };
+                                                    else { Some(TOOL_OUTPUT_MAX_HEIGHT) };
                                                 activity_body_sized(ui, height, |ui| {
                                                     if let Some(review) = tool.standalone_review() {
                                                         muted(ui, "Review");
@@ -2944,6 +2943,9 @@ impl eframe::App for Agenthera {
         self.drain();
         self.checkpoint_history();
         self.runtime.poll();
+        if matches!(self.pending_send, Some(PendingSend::Loading)) {
+            self.status = self.runtime.status.clone();
+        }
         self.poll_pending_send();
         self.files.poll();
         self.ide.poll_branch(Path::new(&self.config.workspace));
