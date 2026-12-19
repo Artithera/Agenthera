@@ -110,7 +110,7 @@ static CONTROL_OVERLAY_SESSION: OnceLock<Mutex<Option<ControlOverlaySession>>> =
 #[cfg(windows)]
 const CONTROL_OVERLAY_STOP: u32 = 0x8001;
 #[cfg(windows)]
-const CONTROL_OVERLAY_HALO_WIDTH: i32 = 112;
+const CONTROL_OVERLAY_HALO_WIDTH: i32 = 64;
 #[cfg(windows)]
 const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 
