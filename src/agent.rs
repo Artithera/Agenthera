@@ -5080,7 +5080,7 @@ mod tests {
         let repeated = work.repeated_computer_failure(&job).unwrap();
         assert!(repeated.contains("Repeated failed desktop action was not executed"));
         assert!(repeated.contains("1024x576"));
-        let corrected = ToolJob { args: Ok(json!({"action":"click","monitor":0,"x":25,"y":575})), ..job.clone() };
+        let corrected = ToolJob { id: "corrected-click".into(), name: "computer".into(), args: Ok(json!({"action":"click","monitor":0,"x":25,"y":575})), activity_id: 2 };
         assert!(work.repeated_computer_failure(&corrected).is_none());
         let screenshot = ToolJob { id: "fresh".into(), name: "computer".into(),
             args: Ok(json!({"action":"screenshot","monitor":0})), activity_id: 2 };
