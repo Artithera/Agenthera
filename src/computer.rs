@@ -2201,24 +2201,30 @@ fn create_control_overlay_windows(monitors: &[Monitor]) -> Result<(), String> {
         let buffer =
             unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels as usize * 4) };
         buffer.fill(0);
-        const GLOW_WIDTH: i32 = 18;
+        const HALO_WIDTH: i32 = 96;
         for y in 0..height {
             for x in 0..width {
                 let distance = x.min(y).min(width - 1 - x).min(height - 1 - y);
-                if distance >= GLOW_WIDTH {
+                if distance >= HALO_WIDTH {
                     continue;
                 }
-                let falloff = 1.0 - f64::from(distance) / f64::from(GLOW_WIDTH);
-                let alpha = (18.0 * falloff * falloff).round() as u8;
+                let falloff = 1.0 - f64::from(distance) / f64::from(HALO_WIDTH);
+                let diffuse = 52.0 * falloff * falloff;
+                let rim = if distance < 3 {
+                    8.0 * (1.0 - f64::from(distance) / 3.0)
+                } else {
+                    0.0
+                };
+                let alpha = (diffuse + rim).round().clamp(0.0, 60.0) as u8;
                 if alpha == 0 {
                     continue;
                 }
                 let premultiply =
                     |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
                 let offset = (y as usize * width as usize + x as usize) * 4;
-                buffer[offset] = premultiply(255);
+                buffer[offset] = premultiply(185);
                 buffer[offset + 1] = premultiply(105);
-                buffer[offset + 2] = premultiply(170);
+                buffer[offset + 2] = premultiply(255);
                 buffer[offset + 3] = alpha;
             }
         }
