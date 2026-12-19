@@ -1868,7 +1868,7 @@ mod tests {
                 height: 144
             }
         );
-        assert_eq!(second.image_size(&m), (384, 216));
+        assert_eq!(second.image_size(&m), (256, 144));
     }
     #[test]
     fn monitor_screenshot_preview_preserves_native_resolution() {
@@ -1986,7 +1986,7 @@ mod tests {
         let full = CaptureRegion::full(&m).unwrap();
         assert!(image_rect_to_region(&m, full, full.image_size(&m), -1, 0, 32, 32).is_err());
         assert!(image_rect_to_region(&m, full, full.image_size(&m), 0, 0, 7, 32).is_err());
-        assert!(image_rect_to_region(&m, full, full.image_size(&m), 1250, 0, 32, 32).is_err());
+        assert!(image_rect_to_region(&m, full, full.image_size(&m), 1900, 0, 32, 32).is_err());
     }
     #[test]
     fn viewport_state_is_persistent_per_monitor_and_invalidated_after_layout_change() {
@@ -2368,9 +2368,9 @@ mod tests {
         let first = image_rect_to_region(&monitor, full, full.image_size(&monitor), 320, 180, 640, 360).unwrap();
         let second = image_rect_to_region(&monitor, first, first.image_size(&monitor), 256, 144, 256, 144).unwrap();
         let image_size = second.image_size(&monitor);
-        assert_eq!(image_size, (384, 216));
+        assert_eq!(image_size, (256, 144));
 
-        for target in [(0, 0), (1, 1), (128, 72), (383, 215)] {
+        for target in [(0, 0), (1, 1), (128, 72), (255, 143)] {
             let desktop = map_view_image_point(
                 &monitor, second, image_size, target.0, target.1, (0, 0)
             ).unwrap();
