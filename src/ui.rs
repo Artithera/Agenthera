@@ -1512,7 +1512,6 @@ impl Agenthera {
                                 let bubble = message_bubble_width(ui, &message.text, max_bubble);
                                 ui.horizontal_top(|ui| {
                                     ui.add_space(user_message_leading_space(width, bubble, avatar, spacing));
-                                    if chat.avatars { self.profile.show(ui, avatar); }
                                     ui.allocate_ui_with_layout(Vec2::new(bubble, 0.0), Layout::top_down(Align::LEFT), |ui| {
                                         ui.set_width(bubble);
                                         ui.set_max_width(bubble);
@@ -1521,6 +1520,7 @@ impl Agenthera {
                                             render_message(ui, &mut self.markdown, &message.text);
                                         });
                                     });
+                                    if chat.avatars { self.profile.show(ui, avatar); }
                                 });
                             } else if compact_tool {
                                 let card_width = (width * 0.82).max(width.min(240.0));
@@ -3033,7 +3033,7 @@ mod activity_tests {
     use super::*;
 
     #[test]
-    fn user_avatar_sits_immediately_left_of_right_aligned_message() {
+    fn user_avatar_sits_immediately_right_of_right_aligned_message() {
         let ctx = egui::Context::default();
         let spacing = 8.0;
         let mut avatar = None;
@@ -3049,7 +3049,7 @@ mod activity_tests {
             },
             |ui| {
                 ui.set_width(800.0);
-                row_right = ui.max_rect().right();
+                row_right = ui.available_rect_before_wrap().right();
                 ui.spacing_mut().item_spacing.x = spacing;
                 ui.horizontal_top(|ui| {
                     ui.add_space(user_message_leading_space(
@@ -3058,12 +3058,12 @@ mod activity_tests {
                         32.0,
                         spacing,
                     ));
-                    avatar = Some(
-                        ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover())
-                            .0,
-                    );
                     bubble = Some(
                         ui.allocate_exact_size(Vec2::new(300.0, 48.0), egui::Sense::hover())
+                            .0,
+                    );
+                    avatar = Some(
+                        ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover())
                             .0,
                     );
                 });
@@ -3073,11 +3073,10 @@ mod activity_tests {
 
         let avatar = avatar.unwrap();
         let bubble = bubble.unwrap();
-        assert!(avatar.right() <= bubble.left());
-        assert!((bubble.left() - avatar.right() - spacing).abs() < 1.0);
-        assert!((bubble.right() - row_right).abs() < 1.0);
+        assert!(bubble.right() <= avatar.left());
+        assert!((avatar.left() - bubble.right() - spacing).abs() < 1.0);
+        assert!((avatar.right() - row_right).abs() < 1.0);
     }
-
     #[test]
     fn user_message_leading_space_handles_hidden_avatars_and_narrow_rows() {
         assert_eq!(user_message_leading_space(800.0, 300.0, 32.0, 8.0), 452.0);
