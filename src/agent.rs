@@ -5031,7 +5031,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(description.contains("its attached image is already a usable screenshot"));
+        assert!(description.contains("its attached image is a screenshot of the selected monitor"));
+        assert!(description.contains("monitor: N"));
+        assert!(description.contains("Keep the same monitor index for the full interaction"));
+        assert!(description.contains("Alt+Tab"));
         assert!(description.contains("do not call action=screenshot before each input"));
         assert!(description.contains("fresh screenshot returned by that same action"));
         assert!(description.contains("moves the pointer and clicks atomically"));
