@@ -68,7 +68,9 @@ fn mock_embeddings() -> (String, thread::JoinHandle<()>) {
         let mut length = 0usize;
         for line in reader.by_ref().lines() {
             let header = line.unwrap();
-            if header.is_empty() { break; }
+            if header.is_empty() {
+                break;
+            }
             if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length: ") {
                 length = value.parse().unwrap();
             }
@@ -78,10 +80,16 @@ fn mock_embeddings() -> (String, thread::JoinHandle<()>) {
         drop(reader);
         let request: Value = serde_json::from_slice(&payload).unwrap();
         let inputs = request["input"].as_array().unwrap();
-        let data: Vec<_> = inputs.iter().enumerate().map(|(index, _)| json!({
-            "index": index,
-            "embedding": [1.0f32, 0.0, 0.0, 0.0]
-        })).collect();
+        let data: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                json!({
+                    "index": index,
+                    "embedding": [1.0f32, 0.0, 0.0, 0.0]
+                })
+            })
+            .collect();
         let body = json!({"data":data}).to_string();
         write!(
             socket,
