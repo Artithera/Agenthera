@@ -722,15 +722,7 @@ impl Agenthera {
         let pending = self.approval.as_ref().and_then(|approval| approval.live_edit);
         let mut decision = None;
         let previous = self.ide.editor.selected_path().map(Path::to_path_buf);
-        let width = if ui.ctx().content_rect().width() < 1250.0 {
-            360.0
-        } else {
-            480.0
-        };
-        egui::Panel::right("workspace_editor")
-            .resizable(true)
-            .default_size(width)
-            .size_range(320.0..=850.0)
+        egui::CentralPanel::default()
             .frame(
                 Frame::default()
                     .fill(BG)
