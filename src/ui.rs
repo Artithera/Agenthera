@@ -1758,7 +1758,7 @@ impl Agenthera {
                                                         if let Some(path) = tool.title.strip_prefix("Read ") {
                                                             let language = declared_language(tool.arguments.as_deref().unwrap_or(&message.text));
                                                             file_output(ui, "live_output", &tool.live_output, language.as_deref().or(Some(path)));
-                                                        } else { plain_output(ui, "live_output", &tool.live_output); }
+                                                        } else { tool_result_output(ui, "live_output", &tool.name, &tool.live_output); }
                                                     }
                                                     if let Some(output) = &tool.output {
                                                         muted(ui, "Result");
@@ -1769,7 +1769,7 @@ impl Agenthera {
                                                             if let Some(footer) = footer { muted(ui, footer); }
                                                         } else if patching && tool.success {
                                                             plain_output(ui, "result", patch_result_summary(output));
-                                                        } else { plain_output(ui, "result", output); }
+                                                        } else { tool_result_output(ui, "result", &tool.name, output); }
                                                     }
                                                 });
                                             } else { tool.screenshots.clear(); }
@@ -3052,23 +3052,58 @@ fn highlighted_job(text: &str, language: &str, numbered: bool) -> egui::text::La
 }
 
 fn plain_output(ui: &mut egui::Ui, id: &str, text: &str) {
-    highlighted_output(ui, id, text, None);
+    render_output(ui, id, text, None, false, "Text");
 }
 
 fn highlighted_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>) {
-    render_output(ui, id, text, language, false);
+    let pretty;
+    let (text, language, label) = if language == Some("json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+            pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_owned());
+            (pretty.as_str(), language, "JSON")
+        } else {
+            (text, language, "JSON")
+        }
+    } else {
+        (text, language, language.unwrap_or("Text"))
+    };
+    render_output(ui, id, text, language, false, label);
 }
 
 fn file_output(ui: &mut egui::Ui, id: &str, text: &str, path: Option<&str>) {
-    render_output(ui, id, text, Some(path.unwrap_or("")), true);
+    render_output(ui, id, text, Some(path.unwrap_or("")), true, "Source");
 }
 
-fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>, numbered: bool) {
+fn tool_result_presentation(name: &str, output: &str) -> (String, Option<&'static str>, &'static str) {
+    let label = match name {
+        "run_command" | "read_command_output" => "Console output",
+        "web_search" => "Search results",
+        "web_open" | "web_find" => "Page content",
+        "computer" => "Desktop response",
+        "calculator" => "Calculation",
+        "current_time" => "Time result",
+        "list_files" | "search_files" => "Workspace results",
+        _ => "Tool output",
+    };
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(output) {
+        if let Ok(pretty) = serde_json::to_string_pretty(&value) {
+            return (pretty, Some("json"), label);
+        }
+    }
+    (output.to_owned(), None, label)
+}
+
+fn tool_result_output(ui: &mut egui::Ui, id: &str, name: &str, output: &str) {
+    let (text, language, label) = tool_result_presentation(name, output);
+    render_output(ui, id, &text, language, false, label);
+}
+
+fn render_output(ui: &mut egui::Ui, id: &str, text: &str, language: Option<&str>, numbered: bool, label: &str) {
     ui.push_id(id, |ui| {
         Frame::default().fill(TEXT_BLOCK).corner_radius(5).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                muted(ui, "Text");
+                muted(ui, label);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("Copy").clicked() { ui.ctx().copy_text(text.to_owned()); }
                 });
@@ -3199,6 +3234,29 @@ pub(crate) mod ui_test_support {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn tool_outputs_pretty_print_json_and_name_the_result_type() {
+        let (json, language, label) = tool_result_presentation(
+            "web_search",
+            r#"{"results":[{"title":"Example","url":"https://example.org"}]}"#,
+        );
+        assert_eq!(language, Some("json"));
+        assert_eq!(label, "Search results");
+        assert!(json.contains("\n  \"results\": ["));
+        assert!(json.contains("https://example.org"));
+
+        let (console, language, label) = tool_result_presentation(
+            "run_command",
+            "Finished test profile\nexit: exit code: 0",
+        );
+        assert_eq!(language, None);
+        assert_eq!(label, "Console output");
+        assert!(console.contains("exit: exit code: 0"));
+
+        let (_, _, label) = tool_result_presentation("computer", "Screenshot captured");
+        assert_eq!(label, "Desktop response");
+    }
 
     #[test]
     fn request_eta_requires_two_samples_and_uses_recent_median() {
