@@ -272,6 +272,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     let monitors = enumerate_monitors()?;
     let monitor = select_monitor(&monitors, args, action)?;
     let image_size = monitor.image_size();
+    let settle_ms = settle_delay_ms(action, args)?;
 
     if action == "screenshot" {
         let refresh = args["refresh"].as_bool().unwrap_or(false);
@@ -374,7 +375,6 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         }
         _ => return Err(format!("Unsupported computer action: {action}.")),
     };
-    let settle_ms = settle_delay_ms(action, args)?;
     wait_for_settle(&shared, settle_ms)?;
     check(&shared)?;
     let preview = if action == "overview" { capture_overview()? } else { capture(&monitor)? };
@@ -1130,11 +1130,12 @@ mod tests {
         assert!(map_image_point(&monitor, (1024, 576), 0, 576).is_err());
     }
 
-    #[test] fn emergency_escape_cancels_agent_task(){let t=Arc::new(AtomicBool::new(false));let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),task_cancel:t.clone(),gate:Arc::new(Mutex::new(())),held:Arc::new(Mutex::new(Vec::new()))};emergency(&s);assert!(!s.active.load(Ordering::Acquire));assert!(s.cancelled.load(Ordering::Acquire));assert!(t.load(Ordering::Acquire));}
+    #[test] fn emergency_escape_cancels_agent_task(){let t=Arc::new(AtomicBool::new(false));let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),task_cancel:t.clone(),gate:Arc::new(Mutex::new(())),held:Arc::new(Mutex::new(Vec::new())),capture_history:Arc::new(Mutex::new(CaptureHistory::default()))};emergency(&s);assert!(!s.active.load(Ordering::Acquire));assert!(s.cancelled.load(Ordering::Acquire));assert!(t.load(Ordering::Acquire));}
     #[test] fn emergency_stop_drains_held_inputs_without_leaving_state(){
         let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),
             task_cancel:Arc::new(AtomicBool::new(false)),gate:Arc::new(Mutex::new(())),
-            held:Arc::new(Mutex::new(vec![Held::Key(42),Held::Button(1)]))};
+            held:Arc::new(Mutex::new(vec![Held::Key(42),Held::Button(1)])),
+            capture_history:Arc::new(Mutex::new(CaptureHistory::default()))};
         let held=drain_held(&s);
         assert_eq!(held.len(),2);
         assert!(s.held.lock().unwrap().is_empty());
