@@ -483,7 +483,7 @@ fn tools() -> Vec<Value> {
             json!({"path":path,"query":{"type":"string","description":"Nonempty single-line literal."},"extension":{"type":"string","description":"Optional extension, e.g. rs."},"case_sensitive":{"type":"boolean","default":true},"max_results":{"type":"integer","minimum":1,"maximum":100}}), &["path","query"]),
 
             json!({"path":path,"language":language,"revision":{"type":"string","description":"Latest exact revision from read_file or patch result."},"start":{"type":"integer","minimum":1,"description":"Optional starting line for duplicate old_text; must match exactly."},"old_text":{"type":"string","description":"Exact existing complete source line(s), without line labels; empty only for an empty file."},"text":{"type":"string","description":"Complete replacement for old_text; empty deletes it."},"expand_utilities":{"type":"boolean","description":"Expand inline utility calls in text before editing. Default false."}}), &["path","language","revision","old_text","text"]),
-        tool("live_edit", "Edit an existing file in a streamed review buffer. Provide path and a concrete natural-language instruction, not replacement JSON. For incremental strategy, the generated response itself MUST be strict JSON objects, one per line, with start/end/text; example: {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. No Markdown fences, prose or arrays. Ranges are one-based half-open against the original snapshot. Use full only when the whole file fits; incremental is preferred for large files. User approval is required before disk commit.",
+        tool("live_edit", "Edit an existing file in a streamed buffer. Provide path and a concrete natural-language instruction, not replacement JSON. For incremental strategy, the generated response itself MUST be strict JSON objects, one per line, with start/end/text; example: {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. No Markdown fences, prose or arrays. Ranges are one-based half-open against the original snapshot. Use full only when the whole file fits; incremental is preferred for large files. Validated edits are automatically saved after checking the original file revision."
             json!({"path":path,"instruction":{"type":"string","description":"Concrete change to make in this existing file. This is an instruction to Agenthera, not the JSON edit payload."},
                 "strategy":{"type":"string","enum":["auto","full","incremental"],"description":"Default auto. Incremental emits strict JSON objects with start, end and text, one per line. Use full only when the complete file fits."},
                 "start_line":{"type":"integer","minimum":1,"description":"Optional first original source line to include."},
@@ -4683,10 +4683,10 @@ mod tests {
         assert!(record("run_command", json!({"purpose":"smoke"}), false).is_some());
         assert_eq!(record("run_command", json!({"purpose":"smoke"}), true), None);
         assert_eq!(record("run_command", json!({"purpose":"test"}), false), Some("tests"));
-        assert!(record("live_edit", json!({"path":"a.rs"}), true.is_some());
+        assert!(record("live_edit", json!({"path":"a.rs"}), true).is_some());
         assert_eq!(record("screenshot", json!({}), true), Some("tests"));
         assert_eq!(record("screenshot", json!({"expect_text":"OK"}), true), None);
-        assert_eq!(record("live_edit", json!({"path":"a.rs"}), true, Some("tests and smoke check"));
+        assert_eq!(record("live_edit", json!({"path":"a.rs"}), true), Some("tests and smoke check"));
         assert_eq!(record("run_command", json!({"purpose":"verify"}), true), None);
         assert_eq!(record("run_command", json!({"purpose":"verify"}), false), Some("tests and smoke check"));
     }
