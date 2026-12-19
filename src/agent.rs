@@ -1084,6 +1084,7 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
         let response = match result {
             Ok(response) => {
                 overflow_retries = 0;
+                status(tx, "Inference server accepted the request; waiting for the first output token.");
                 if let Some((id, _)) = &preview {
                     let _ = tx.send(Event::ScreenshotVision { id: *id, detail: "Image request accepted by inference server; visual understanding not independently verified.".into() });
                 }
