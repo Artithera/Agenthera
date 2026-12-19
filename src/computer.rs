@@ -2932,6 +2932,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_accessibility_script_uses_native_element_actions_before_pixel_fallback() {
+        let script = include_str!("computer_accessibility.ps1");
+        for pattern in [
+            "InvokePattern",
+            "SelectionItemPattern",
+            "TogglePattern",
+            "ExpandCollapsePattern",
+            "LegacyIAccessiblePattern",
+            "ValuePattern",
+            "$ExpectedRole",
+            "$ExpectedName",
+            "$ExpectedAutomationId",
+            "$element.SetFocus()",
+        ] {
+            assert!(script.contains(pattern), "missing UI Automation behavior: {pattern}");
+        }
+    }
+
+    #[test]
     fn screenshot_bounds_calculate_centers_and_reject_invalid_rectangles() {
         assert_eq!(
             screenshot_bounds_center(
