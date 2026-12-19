@@ -252,7 +252,7 @@ impl Session {
                     let raw_arguments = tool.arguments.as_deref().unwrap_or(&message.text);
                     let arguments = serde_json::from_str::<serde_json::Value>(raw_arguments)
                         .ok()
-                        .filter(Value::is_object)
+                        .filter(serde_json::Value::is_object)
                         .unwrap_or_else(|| json!({"recorded_arguments":raw_arguments}));
                     history.push(json!({
                         "role":"assistant",
