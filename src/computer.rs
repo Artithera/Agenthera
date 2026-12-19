@@ -749,7 +749,10 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     };
 
     let requested_window = args.get("window_id").and_then(Value::as_str);
-    if action == "monitors" && capture_all_monitors_by_default(args) && monitor_inventory_required {
+    if action == "monitors" && monitor_inventory_required {
+        if !capture_all_monitors_by_default(args) {
+            return Err("The first monitors action must omit monitor so Agenthera can capture and stitch every active display into the startup desktop image. Select an individual monitor only after this initial capture.".into());
+        }
         if requested_window.is_some() {
             return Err("Do not pass window_id for a desktop-wide action.".into());
         }
