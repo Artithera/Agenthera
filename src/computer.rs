@@ -3424,13 +3424,9 @@ mod tests {
         .unwrap();
         assert_eq!(reads, 2);
 
-        let error = verify_pointer_readback_with_retry(
-            expected,
-            || Ok((1937, 286)),
-            2,
-            Duration::ZERO,
-        )
-        .unwrap_err();
+        let error =
+            verify_pointer_readback_with_retry(expected, || Ok((1937, 286)), 2, Duration::ZERO)
+                .unwrap_err();
         assert!(error.contains("requested physical screen pixel (2074, 233)"));
         assert!(error.contains("GetPhysicalCursorPos returned (1937, 286)"));
         assert!(error.contains("click was cancelled"));
@@ -3499,8 +3495,12 @@ mod tests {
         let missing = serde_json::json!({"action":"scroll","direction":"down","amount":5});
         let invalid = serde_json::json!({"action":"scroll","x":120.5,"y":80,"direction":"down"});
         let valid = serde_json::json!({"action":"scroll","x":120,"y":80,"direction":"down"});
-        assert!(validate_scroll_anchor(&missing).unwrap_err().contains("requires integer x and y"));
-        assert!(validate_scroll_anchor(&invalid).unwrap_err().contains("requires integer x and y"));
+        assert!(validate_scroll_anchor(&missing)
+            .unwrap_err()
+            .contains("requires integer x and y"));
+        assert!(validate_scroll_anchor(&invalid)
+            .unwrap_err()
+            .contains("requires integer x and y"));
         assert!(validate_scroll_anchor(&valid).is_ok());
     }
 
