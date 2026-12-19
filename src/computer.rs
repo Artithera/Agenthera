@@ -2399,7 +2399,7 @@ fn create_control_overlay_windows(monitors: &[Monitor]) -> Result<(), String> {
         let buffer =
             unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels as usize * 4) };
         buffer.fill(0);
-        const HALO_WIDTH: i32 = 96;
+        const HALO_WIDTH: i32 = 144;
         for y in 0..height {
             for x in 0..width {
                 let distance = x.min(y).min(width - 1 - x).min(height - 1 - y);
@@ -2407,13 +2407,13 @@ fn create_control_overlay_windows(monitors: &[Monitor]) -> Result<(), String> {
                     continue;
                 }
                 let falloff = 1.0 - f64::from(distance) / f64::from(HALO_WIDTH);
-                let diffuse = 52.0 * falloff * falloff;
+                let diffuse = 80.0 * falloff * falloff;
                 let rim = if distance < 3 {
-                    8.0 * (1.0 - f64::from(distance) / 3.0)
+                    16.0 * (1.0 - f64::from(distance) / 3.0)
                 } else {
                     0.0
                 };
-                let alpha = (diffuse + rim).round().clamp(0.0, 60.0) as u8;
+                let alpha = (diffuse + rim).round().clamp(0.0, 96.0) as u8;
                 if alpha == 0 {
                     continue;
                 }
