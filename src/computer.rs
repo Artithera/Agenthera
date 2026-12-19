@@ -276,7 +276,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
 
     if action == "screenshot" {
         let refresh = args["refresh"].as_bool().unwrap_or(false);
-        let history = shared.capture_history.lock()
+        let history = shared
+            .capture_history
+            .lock()
             .map_err(|_| "Computer screenshot history unavailable.")?;
         if history.suppresses(&monitor, refresh) {
             return Ok((format!(
@@ -379,7 +381,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     check(&shared)?;
     let preview = if action == "overview" { capture_overview()? } else { capture(&monitor)? };
     if action != "overview" {
-        shared.capture_history.lock()
+        shared
+            .capture_history
+            .lock()
             .map_err(|_| "Computer screenshot history unavailable.")?
             .record(monitor);
     }
@@ -395,7 +399,8 @@ const MAX_SETTLE_MS: u64 = 5_000;
 
 fn settle_delay_ms(action: &str, args: &Value) -> Result<u64, String> {
     if let Some(value) = args.get("settle_ms").filter(|value| !value.is_null()) {
-        let milliseconds = value.as_u64()
+        let milliseconds = value
+            .as_u64()
             .ok_or("settle_ms must be an integer between 0 and 5000.")?;
         if milliseconds > MAX_SETTLE_MS {
             return Err(format!("settle_ms must be between 0 and {MAX_SETTLE_MS}."));
@@ -1130,12 +1135,33 @@ mod tests {
         assert!(map_image_point(&monitor, (1024, 576), 0, 576).is_err());
     }
 
-    #[test] fn emergency_escape_cancels_agent_task(){let t=Arc::new(AtomicBool::new(false));let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),task_cancel:t.clone(),gate:Arc::new(Mutex::new(())),held:Arc::new(Mutex::new(Vec::new())),capture_history:Arc::new(Mutex::new(CaptureHistory::default()))};emergency(&s);assert!(!s.active.load(Ordering::Acquire));assert!(s.cancelled.load(Ordering::Acquire));assert!(t.load(Ordering::Acquire));}
-    #[test] fn emergency_stop_drains_held_inputs_without_leaving_state(){
-        let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),
-            task_cancel:Arc::new(AtomicBool::new(false)),gate:Arc::new(Mutex::new(())),
-            held:Arc::new(Mutex::new(vec![Held::Key(42),Held::Button(1)])),
-            capture_history:Arc::new(Mutex::new(CaptureHistory::default()))};
+    #[test]
+    fn emergency_escape_cancels_agent_task() {
+        let task_cancel = Arc::new(AtomicBool::new(false));
+        let shared = Shared {
+            active: Arc::new(AtomicBool::new(true)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            task_cancel: task_cancel.clone(),
+            gate: Arc::new(Mutex::new(())),
+            held: Arc::new(Mutex::new(Vec::new())),
+            capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        };
+        emergency(&shared);
+        assert!(!shared.active.load(Ordering::Acquire));
+        assert!(shared.cancelled.load(Ordering::Acquire));
+        assert!(task_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn emergency_stop_drains_held_inputs_without_leaving_state() {
+        let shared = Shared {
+            active: Arc::new(AtomicBool::new(true)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            task_cancel: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(Mutex::new(())),
+            held: Arc::new(Mutex::new(vec![Held::Key(42), Held::Button(1)])),
+            capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        };
         let held=drain_held(&s);
         assert_eq!(held.len(),2);
         assert!(s.held.lock().unwrap().is_empty());
@@ -1148,25 +1174,74 @@ mod tests {
     }
     #[test]
     fn settle_defaults_and_explicit_overrides_are_bounded() {
-        assert_eq!(settle_delay_ms("click", &serde_json::json!({})).unwrap(), 800);
-        assert_eq!(settle_delay_ms("double_click", &serde_json::json!({})).unwrap(), 800);
-        assert_eq!(settle_delay_ms("scroll", &serde_json::json!({})).unwrap(), 450);
-        assert_eq!(settle_delay_ms("drag", &serde_json::json!({})).unwrap(), 450);
-        assert_eq!(settle_delay_ms("type", &serde_json::json!({})).unwrap(), 300);
-        assert_eq!(settle_delay_ms("keypress", &serde_json::json!({})).unwrap(), 600);
-        assert_eq!(settle_delay_ms("move", &serde_json::json!({})).unwrap(), 100);
-        assert_eq!(settle_delay_ms("screenshot", &serde_json::json!({})).unwrap(), 0);
-        assert_eq!(settle_delay_ms("click", &serde_json::json!({"settle_ms":0})).unwrap(), 0);
-        assert_eq!(settle_delay_ms("click", &serde_json::json!({"settle_ms":5000})).unwrap(), 5000);
+        assert_eq!(
+            settle_delay_ms("click", &serde_json::json!({})).unwrap(),
+            800
+        );
+        assert_eq!(
+            settle_delay_ms("double_click", &serde_json::json!({})).unwrap(),
+            800
+        );
+        assert_eq!(
+            settle_delay_ms("scroll", &serde_json::json!({})).unwrap(),
+            450
+        );
+        assert_eq!(
+            settle_delay_ms("drag", &serde_json::json!({})).unwrap(),
+            450
+        );
+        assert_eq!(
+            settle_delay_ms("type", &serde_json::json!({})).unwrap(),
+            300
+        );
+        assert_eq!(
+            settle_delay_ms("keypress", &serde_json::json!({})).unwrap(),
+            600
+        );
+        assert_eq!(
+            settle_delay_ms("move", &serde_json::json!({})).unwrap(),
+            100
+        );
+        assert_eq!(
+            settle_delay_ms("screenshot", &serde_json::json!({})).unwrap(),
+            0
+        );
+        assert_eq!(
+            settle_delay_ms("click", &serde_json::json!({"settle_ms":0})).unwrap(),
+            0
+        );
+        assert_eq!(
+            settle_delay_ms("click", &serde_json::json!({"settle_ms":5000})).unwrap(),
+            5000
+        );
         assert!(settle_delay_ms("click", &serde_json::json!({"settle_ms":5001})).is_err());
         assert!(settle_delay_ms("click", &serde_json::json!({"settle_ms":-1})).is_err());
     }
 
     #[test]
     fn screenshot_history_suppresses_only_cached_monitor_unless_refreshed() {
-        let primary = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
-        let secondary = Monitor { index: 1, name: "secondary".into(), x: 1920, y: 0, width: 1920, height: 1080, primary: false };
-        let changed = Monitor { width: 2560, ..secondary.clone() };
+        let primary = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let secondary = Monitor {
+            index: 1,
+            name: "secondary".into(),
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: false,
+        };
+        let changed = Monitor {
+            width: 2560,
+            ..secondary.clone()
+        };
         let mut history = CaptureHistory::default();
 
         assert!(!history.suppresses(&primary, false));
