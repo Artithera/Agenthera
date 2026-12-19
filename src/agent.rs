@@ -1726,7 +1726,7 @@ fn tool_description(name: &str, args: Option<&Value>) -> (String, String) {
             (format!("Patch {path}"), args.to_string())
         }
         "screenshot" => (format!("Screenshot {}", args["path"].as_str().unwrap_or("index.html")), args.to_string()),
-        "computer" => (format!("Computer: {}", args["action"].as_str().unwrap_or("action")), "Desktop action arguments are withheld from conversation history.".into()),
+        "computer" => (format!("Computer: {}", args["action"].as_str().unwrap_or("action")), args.to_string()),
         "run_command" => {
             let program = args["program"].as_str().unwrap_or("?");
              let action = match args["purpose"].as_str() {
@@ -4798,6 +4798,20 @@ mod tests {
         assert!(description.contains("moves the pointer and clicks atomically"));
         assert!(description.contains("Use move only when repositioning the pointer without clicking."));
         assert!(!description.contains("before any coordinate action"));
+    }
+
+    #[test]
+    fn computer_tool_description_retains_full_desktop_action_arguments() {
+        let args = json!({
+            "action": "click",
+            "monitor": 1,
+            "x": 420,
+            "y": 280,
+            "button": "left"
+        });
+        let (title, detail) = tool_description("computer", Some(&args));
+        assert_eq!(title, "Computer: click");
+        assert_eq!(serde_json::from_str::<Value>(&detail).unwrap(), args);
     }
 
     #[test]
