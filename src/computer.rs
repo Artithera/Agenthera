@@ -691,7 +691,7 @@ fn dimensions() -> Result<(i32,i32),String> {
 }
 
 #[cfg(windows)]
-fn capture(monitor: &Monitor) -> Result<Preview,String> {
+fn capture(monitor: &Monitor) -> Result<Preview, String> {
     let (w,h) = (monitor.width, monitor.height);
     if w <= 0 || h <= 0 || w as u64 * h as u64 > 25_000_000 {
         return Err(format!("Monitor {} capture dimensions exceed the supported limit.", monitor.index));
@@ -873,7 +873,7 @@ extern "C"{fn XTestQueryExtension(d:*mut c_void,event:*mut c_int,error:*mut c_in
 fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null());if d.is_null(){Err("Could not connect to X11.".into())}else{Ok(d)}}}
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
     #[test]
     fn monitor_order_puts_primary_first_then_geometry() {
@@ -894,22 +894,63 @@ mod tests{
         ]).unwrap();
 
         // Enumeration and overview may use the primary screenshot by default.
-        assert_eq!(select_monitor(&monitors, &serde_json::json!({}), "monitors").unwrap().name, "primary");
-        assert_eq!(select_monitor(&monitors, &serde_json::json!({}), "overview").unwrap().name, "primary");
+        assert_eq!(
+            select_monitor(&monitors, &serde_json::json!({}), "monitors")
+                .unwrap()
+                .name,
+            "primary"
+        );
+        assert_eq!(
+            select_monitor(&monitors, &serde_json::json!({}), "overview")
+                .unwrap()
+                .name,
+            "primary"
+        );
 
         // Every subsequent visual/input action must identify the intended display.
-        for action in ["screenshot", "click", "move", "drag", "scroll", "type", "keypress", "wait"] {
+        for action in [
+            "screenshot",
+            "click",
+            "move",
+            "drag",
+            "scroll",
+            "type",
+            "keypress",
+            "wait",
+        ] {
             let error = select_monitor(&monitors, &serde_json::json!({}), action).unwrap_err();
             assert!(error.contains("Pass monitor: N"), "{action}: {error}");
         }
-        assert_eq!(select_monitor(&monitors, &serde_json::json!({"monitor":1}), "screenshot").unwrap().name, "secondary");
-        assert_eq!(select_monitor(&monitors, &serde_json::json!({"monitor":0}), "click").unwrap().name, "primary");
+        assert_eq!(
+            select_monitor(&monitors, &serde_json::json!({"monitor":1}), "screenshot")
+                .unwrap()
+                .name,
+            "secondary"
+        );
+        assert_eq!(
+            select_monitor(&monitors, &serde_json::json!({"monitor":0}), "click")
+                .unwrap()
+                .name,
+            "primary"
+        );
         assert!(select_monitor(&monitors, &serde_json::json!({"monitor":9}), "click").is_err());
 
-        let single = order_monitors(vec![
-            Monitor { index: 7, name: "only".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true },
-        ]).unwrap();
-        assert_eq!(select_monitor(&single, &serde_json::json!({}), "click").unwrap().name, "only");
+        let single = order_monitors(vec![Monitor {
+            index: 7,
+            name: "only".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        }])
+        .unwrap();
+        assert_eq!(
+            select_monitor(&single, &serde_json::json!({}), "click")
+                .unwrap()
+                .name,
+            "only"
+        );
     }
 
     #[test]
@@ -926,12 +967,33 @@ mod tests{
     #[test]
     fn second_monitor_screenshot_coordinates_map_to_the_second_display() {
         let monitors = order_monitors(vec![
-            Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true },
-            Monitor { index: 0, name: "secondary".into(), x: 1920, y: 0, width: 1920, height: 1080, primary: false },
-        ]).unwrap();
-        let secondary = select_monitor(&monitors, &serde_json::json!({"monitor": 1}), "click").unwrap();
+            Monitor {
+                index: 0,
+                name: "primary".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            Monitor {
+                index: 0,
+                name: "secondary".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: false,
+            },
+        ])
+        .unwrap();
+        let secondary =
+            select_monitor(&monitors, &serde_json::json!({"monitor": 1}), "click").unwrap();
         assert_eq!(secondary.name, "secondary");
-        assert_eq!(map_image_point(&secondary, (1024, 576), 512, 288).unwrap(), (2880, 540));
+        assert_eq!(
+            map_image_point(&secondary, (1024, 576), 512, 288).unwrap(),
+            (2880, 540)
+        );
     }
 
     #[test]
