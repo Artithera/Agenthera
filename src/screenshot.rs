@@ -75,7 +75,7 @@ pub struct Capture {
 pub struct Preview(RgbImage);
 
 impl Preview {
-    pub(crate) fn scaled_monitor_resolution(width: u32, height: u32) -> (u32, u32) {
+    pub(crate) fn scaled_overview_resolution(width: u32, height: u32) -> (u32, u32) {
         Self::scaled_resolution_within(width, height, 1280, 720)
     }
 
@@ -110,8 +110,8 @@ impl Preview {
         }
     }
 
-    pub(crate) fn from_rgb_monitor(image: RgbImage) -> Self {
-        let dimensions = Self::scaled_monitor_resolution(image.width(), image.height());
+    pub(crate) fn from_rgb_overview(image: RgbImage) -> Self {
+        let dimensions = Self::scaled_overview_resolution(image.width(), image.height());
         Self::resize_to(image, dimensions)
     }
 
@@ -935,12 +935,12 @@ mod tests {
     }
 
     #[test]
-    fn monitor_previews_fit_within_1280_by_720_without_upscaling() {
-        assert_eq!(Preview::scaled_monitor_resolution(3840, 2160), (1280, 720));
-        assert_eq!(Preview::scaled_monitor_resolution(1920, 1080), (1280, 720));
-        assert_eq!(Preview::scaled_monitor_resolution(1080, 1920), (405, 720));
-        assert_eq!(Preview::scaled_monitor_resolution(800, 600), (800, 600));
-        let preview = Preview::from_rgb_monitor(image::RgbImage::new(1920, 1080));
+    fn virtual_desktop_overview_previews_fit_within_1280_by_720() {
+        assert_eq!(Preview::scaled_overview_resolution(3840, 2160), (1280, 720));
+        assert_eq!(Preview::scaled_overview_resolution(1920, 1080), (1280, 720));
+        assert_eq!(Preview::scaled_overview_resolution(1080, 1920), (405, 720));
+        assert_eq!(Preview::scaled_overview_resolution(800, 600), (800, 600));
+        let preview = Preview::from_rgb_overview(image::RgbImage::new(1920, 1080));
         assert_eq!(preview.dimensions(), (1280, 720));
     }
 
@@ -967,9 +967,9 @@ mod tests {
     }
 
     #[test]
-    fn native_application_preview_keeps_the_captured_dimensions() {
-        let preview = Preview::from_rgb_native(image::RgbImage::new(1920, 1080));
-        assert_eq!(preview.dimensions(), (1920, 1080));
+    fn native_previews_keep_the_captured_dimensions() {
+        let preview = Preview::from_rgb_native(image::RgbImage::new(3840, 2160));
+        assert_eq!(preview.dimensions(), (3840, 2160));
     }
 
     #[test]

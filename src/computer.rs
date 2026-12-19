@@ -36,11 +36,15 @@ impl Monitor {
         self.name.starts_with("window:")
     }
 
+    fn is_virtual_desktop_overview(&self) -> bool {
+        matches!(self.name.as_str(), "Virtual desktop overview" | "X11 root overview")
+    }
+
     fn image_size(&self) -> (u32, u32) {
-        if self.is_application_window() {
-            (self.width as u32, self.height as u32)
+        if self.is_virtual_desktop_overview() {
+            Preview::scaled_overview_resolution(self.width as u32, self.height as u32)
         } else {
-            Preview::scaled_monitor_resolution(self.width as u32, self.height as u32)
+            (self.width as u32, self.height as u32)
         }
     }
 
@@ -68,7 +72,7 @@ struct Shared {
     viewports: Arc<Mutex<ViewportState>>,
     selected_window: Arc<Mutex<Option<String>>>,
     window_refresh_required: Arc<Mutex<bool>>,
-    window_inventory_required: Arc<Mutex<bool>>,
+    monitor_inventory_required: Arc<Mutex<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,10 +122,10 @@ impl CaptureRegion {
         Ok(self)
     }
     fn image_size(self, monitor: &Monitor) -> (u32, u32) {
-        if monitor.is_application_window() {
-            (self.width, self.height)
+        if monitor.is_virtual_desktop_overview() {
+            Preview::scaled_overview_resolution(self.width, self.height)
         } else {
-            Preview::scaled_monitor_resolution(self.width, self.height)
+            (self.width, self.height)
         }
     }
 }
@@ -364,7 +368,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
-        window_inventory_required: Arc::new(Mutex::new(true)),
+        monitor_inventory_required: Arc::new(Mutex::new(true)),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -500,17 +504,17 @@ fn stale_application_window_error(error: &str) -> bool {
     lower.contains("application window id") && lower.contains("no longer available")
 }
 
-fn require_initial_window_inventory(action: &str, required: bool) -> Result<(), String> {
-    if required && action != "windows" {
-        Err("A fresh application window inventory is required at the start of every Computer Use session. The next action must be computer(action=\"windows\") without window_id or monitor. After inspecting the inventory, select the requested app with action=window or use action=monitors for a desktop-wide task.".into())
+fn require_initial_monitor_inventory(action: &str, required: bool) -> Result<(), String> {
+    if required && action != "monitors" {
+        Err("A display inventory and full-screen screenshot are required at the start of every Computer Use session. The next action must be computer(action=\"monitors\"). This captures the primary display at native resolution and lists all active displays. Inspect the full screen before choosing an application window.".into())
     } else {
         Ok(())
     }
 }
 
 fn require_fresh_window_inventory(action: &str, required: bool) -> Result<(), String> {
-    if required && action != "windows" {
-        Err("The previous application window ID is stale. The next Computer Use action must be computer(action=\"windows\") without window_id or monitor. Do not take a monitor screenshot or send desktop input until the application inventory has been refreshed.".into())
+    if required && !matches!(action, "windows" | "monitors") {
+        Err("The previous application window ID is stale. Recover to full-screen desktop mode with computer(action=\"monitors\"), or refresh the app-specific inventory with computer(action=\"windows\"). Do not send input until one of those targets has been selected.".into())
     } else {
         Ok(())
     }
@@ -521,9 +525,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     let _gate = shared.gate.lock().map_err(|_| "Computer action lock unavailable.")?;
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
-    let inventory_required = *shared.window_inventory_required.lock()
-        .map_err(|_| "Computer window inventory state unavailable.")?;
-    require_initial_window_inventory(action, inventory_required)?;
+    let monitor_inventory_required = *shared.monitor_inventory_required.lock()
+        .map_err(|_| "Computer display inventory state unavailable.")?;
+    require_initial_monitor_inventory(action, monitor_inventory_required)?;
     let refresh_required = *shared.window_refresh_required.lock()
         .map_err(|_| "Computer window recovery state unavailable.")?;
     require_fresh_window_inventory(action, refresh_required)?;
@@ -550,8 +554,6 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             );
         }
         let windows = window::enumerate(desktop_origin)?;
-        *shared.window_inventory_required.lock()
-            .map_err(|_| "Computer window inventory state unavailable.")? = false;
         let recovered_stale_selection = {
             let mut required = shared.window_refresh_required.lock()
                 .map_err(|_| "Computer window recovery state unavailable.")?;
@@ -675,7 +677,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     let mut view_rectangle = None;
     let report = match action {
         "monitors" => format!(
-            "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
+            "Detected {} active display monitor(s). The attached image is a full native-resolution screenshot of monitor {}. Inspect the entire screen before choosing an application window. The primary display is selected by default; on multi-display systems, pass monitor: N explicitly on every subsequent screenshot and input action. Call action=monitors with a different monitor index to inspect another display. Coordinates are exact pixels in the attached screenshot, not global desktop coordinates.\n{}",
             monitors.len(), monitor.index, monitor_report(&monitors)
         ),
         "overview" => {
@@ -875,6 +877,12 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     } else {
         capture(&monitor, capture_frame.region, desktop_origin)?
     };
+    if action == "monitors" {
+        *shared.monitor_inventory_required.lock()
+            .map_err(|_| "Computer display inventory state unavailable.")? = false;
+        *shared.window_refresh_required.lock()
+            .map_err(|_| "Computer window recovery state unavailable.")? = false;
+    }
     if action != "overview" {
         if action != "view" || args["reset"] == true {
             frame.image_size = preview.dimensions();
@@ -1060,10 +1068,10 @@ fn window_monitor(window: &NativeWindow) -> Monitor {
 }
 
 fn capture_preview(monitor: &Monitor, image: RgbImage) -> Preview {
-    if monitor.is_application_window() {
-        Preview::from_rgb_native(image)
+    if monitor.is_virtual_desktop_overview() {
+        Preview::from_rgb_overview(image)
     } else {
-        Preview::from_rgb_monitor(image)
+        Preview::from_rgb_native(image)
     }
 }
 
@@ -1829,15 +1837,15 @@ mod tests {
             primary: true,
         };
         let full = CaptureRegion::full(&m).unwrap();
-        assert_eq!(full.image_size(&m), (1280, 720));
+        assert_eq!(full.image_size(&m), (3840, 2160));
         let first = image_rect_to_region(&m, full, full.image_size(&m), 320, 180, 640, 360).unwrap();
         assert_eq!(
             first,
             CaptureRegion {
-                x: 960,
-                y: 540,
-                width: 1920,
-                height: 1080
+                x: 320,
+                y: 180,
+                width: 640,
+                height: 360
             }
         );
         let second =
@@ -1845,14 +1853,29 @@ mod tests {
         assert_eq!(
             second,
             CaptureRegion {
-                x: 1344,
-                y: 756,
-                width: 384,
-                height: 216
+                x: 576,
+                y: 324,
+                width: 256,
+                height: 144
             }
         );
         assert_eq!(second.image_size(&m), (384, 216));
     }
+    #[test]
+    fn monitor_screenshot_preview_preserves_native_resolution() {
+        let monitor = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            primary: true,
+        };
+        let preview = capture_preview(&monitor, RgbImage::new(3840, 2160));
+        assert_eq!(preview.dimensions(), (3840, 2160));
+    }
+
     #[test]
     fn application_window_bounds_define_an_independent_pointer_coordinate_frame() {
         let window = NativeWindow {
@@ -1904,11 +1927,11 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
-            // Simulate the exact dimensions supplied by the encoded image.
-            image_size: (1280, 720),
+            // The captured region is attached at its native dimensions.
+            image_size: (1920, 1080),
         };
         assert_eq!(
-            map_view_image_point(&monitor, frame.region, frame.image_size, 640, 360, (0, 0),)
+            map_view_image_point(&monitor, frame.region, frame.image_size, 960, 540, (0, 0),)
                 .unwrap(),
             (1200, 660)
         );
@@ -2116,11 +2139,11 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_pixel_centers_scale_to_native_monitor_pixels() {
+    fn screenshot_pixel_centers_map_to_native_monitor_pixels_one_to_one() {
         let monitor = Monitor { index: 1, name: "left".into(), x: -1920, y: -180, width: 2560, height: 1440, primary: false };
-        assert_eq!(map_image_point(&monitor, (1280, 720), 0, 0).unwrap(), (-1919, -179));
-        assert_eq!(map_image_point(&monitor, (1280, 720), 512, 288).unwrap(), (-895, 397));
-        let bottom_right = map_image_point(&monitor, (1280, 720), 1279, 719).unwrap();
+        assert_eq!(map_image_point(&monitor, (2560, 1440), 0, 0).unwrap(), (-1920, -180));
+        assert_eq!(map_image_point(&monitor, (2560, 1440), 1280, 720).unwrap(), (-640, 540));
+        let bottom_right = map_image_point(&monitor, (2560, 1440), 2559, 1439).unwrap();
         assert_eq!(bottom_right, (639, 1259));
         assert!(bottom_right.0 < monitor.x + monitor.width);
         assert!(bottom_right.1 < monitor.y + monitor.height);
@@ -2137,9 +2160,9 @@ mod tests {
             height: 1080,
             primary: true,
         };
-        let error = map_image_point(&monitor, (1280, 720), 25, 970).unwrap_err();
-        assert!(error.contains("screenshot bounds 1280x720"));
-        assert!(error.contains("valid x=0..1279, y=0..719"));
+        let error = map_image_point(&monitor, (1920, 1080), 25, 1080).unwrap_err();
+        assert!(error.contains("screenshot bounds 1920x1080"));
+        assert!(error.contains("valid x=0..1919, y=0..1079"));
         assert!(error.contains("Native target size is 1920x1080"));
         assert!(error.contains("No desktop input was sent"));
     }
@@ -2171,18 +2194,18 @@ mod tests {
             select_monitor(&monitors, &serde_json::json!({"monitor": 1}), "click").unwrap();
         assert_eq!(secondary.name, "secondary");
         assert_eq!(
-            map_image_point(&secondary, (1280, 720), 512, 288).unwrap(),
-            (2688, 432)
+            map_image_point(&secondary, (1920, 1080), 512, 288).unwrap(),
+            (2432, 288)
         );
     }
 
     #[test]
-    fn screenshot_pixel_center_mapping_handles_fractional_and_rounded_resolutions() {
+    fn native_screenshot_coordinates_map_directly_to_desktop_pixels() {
         let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
-        assert_eq!(map_image_point(&monitor, (1280, 720), 1, 1).unwrap(), (2, 2));
-        assert_eq!(map_image_point(&monitor, (1280, 720), 511, 287).unwrap(), (767, 431));
+        assert_eq!(map_image_point(&monitor, (1920, 1080), 1, 1).unwrap(), (1, 1));
+        assert_eq!(map_image_point(&monitor, (1920, 1080), 511, 287).unwrap(), (511, 287));
         let non_integer_scale = Monitor { width: 2560, height: 1600, ..monitor.clone() };
-        assert_eq!(map_image_point(&non_integer_scale, (1152, 720), 576, 360).unwrap(), (1281, 801));
+        assert_eq!(map_image_point(&non_integer_scale, (2560, 1600), 1280, 800).unwrap(), (1280, 800));
     }
 
     #[test]
@@ -2197,7 +2220,7 @@ mod tests {
             primary: true,
         };
         let base = ViewportFrame::predicted(CaptureRegion::full(&monitor).unwrap(), &monitor);
-        assert_eq!(base.image_size, (1280, 720));
+        assert_eq!(base.image_size, (3840, 2160));
 
         // Both zoom rectangles are interpreted in the original full screenshot,
         // not relative to the preceding visual crop.
@@ -2209,11 +2232,11 @@ mod tests {
         ).unwrap();
         assert_eq!(
             first,
-            CaptureRegion { x: 960, y: 540, width: 1920, height: 1080 }
+            CaptureRegion { x: 320, y: 180, width: 640, height: 360 }
         );
         assert_eq!(
             second,
-            CaptureRegion { x: 1920, y: 1080, width: 960, height: 540 }
+            CaptureRegion { x: 640, y: 360, width: 320, height: 180 }
         );
 
         // A point identified inside the first zoom remains a full-frame click.
@@ -2234,12 +2257,12 @@ mod tests {
             (0, 0),
             desktop_point,
         ).unwrap();
-        assert_eq!(full_frame_point, (448, 252));
+        assert_eq!(full_frame_point, (576, 324));
         let reported_transform = (
             320 + ((2 * zoom_local_point.0 + 1) * 640 / (2 * zoom_frame.image_size.0 as i32)),
             180 + ((2 * zoom_local_point.1 + 1) * 360 / (2 * zoom_frame.image_size.1 as i32)),
         );
-        assert_eq!(reported_transform, (448, 252));
+        assert_eq!(reported_transform, (576, 324));
         let full_frame_desktop = map_view_image_point(
             &monitor,
             base.region,
@@ -2376,18 +2399,18 @@ mod tests {
     #[test]
     fn screenshot_coordinates_reject_out_of_bounds_points() {
         let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
-        assert!(map_image_point(&monitor, (1280, 720), -1, 0).is_err());
-        assert!(map_image_point(&monitor, (1280, 720), 1280, 0).is_err());
-        assert!(map_image_point(&monitor, (1280, 720), 0, 720).is_err());
+        assert!(map_image_point(&monitor, (1920, 1080), -1, 0).is_err());
+        assert!(map_image_point(&monitor, (1920, 1080), 1920, 0).is_err());
+        assert!(map_image_point(&monitor, (1920, 1080), 0, 1080).is_err());
     }
 
     #[test]
-    fn new_sessions_require_window_inventory_before_monitor_or_input_actions() {
-        assert!(require_initial_window_inventory("monitors", true).is_err());
-        assert!(require_initial_window_inventory("screenshot", true).is_err());
-        assert!(require_initial_window_inventory("click", true).is_err());
-        assert!(require_initial_window_inventory("windows", true).is_ok());
-        assert!(require_initial_window_inventory("monitors", false).is_ok());
+    fn new_sessions_require_full_screen_capture_before_other_actions() {
+        assert!(require_initial_monitor_inventory("monitors", true).is_ok());
+        assert!(require_initial_monitor_inventory("windows", true).is_err());
+        assert!(require_initial_monitor_inventory("screenshot", true).is_err());
+        assert!(require_initial_monitor_inventory("click", true).is_err());
+        assert!(require_initial_monitor_inventory("monitors", false).is_ok());
     }
 
     #[test]
@@ -2396,8 +2419,8 @@ mod tests {
             "Application window ID \"0x20422\" is no longer available."
         ));
         assert!(require_fresh_window_inventory("screenshot", true).is_err());
-        assert!(require_fresh_window_inventory("monitors", true).is_err());
         assert!(require_fresh_window_inventory("click", true).is_err());
+        assert!(require_fresh_window_inventory("monitors", true).is_ok());
         assert!(require_fresh_window_inventory("windows", true).is_ok());
         assert!(require_fresh_window_inventory("screenshot", false).is_ok());
     }
@@ -2415,7 +2438,7 @@ mod tests {
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
-        window_inventory_required: Arc::new(Mutex::new(false)),
+        monitor_inventory_required: Arc::new(Mutex::new(false)),
         };
         emergency(&shared);
         assert!(!shared.active.load(Ordering::Acquire));
@@ -2435,7 +2458,7 @@ mod tests {
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
-        window_inventory_required: Arc::new(Mutex::new(false)),
+        monitor_inventory_required: Arc::new(Mutex::new(false)),
         };
         let held = drain_held(&shared);
         assert_eq!(held.len(), 2);
@@ -2552,7 +2575,7 @@ mod tests {
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
-        window_inventory_required: Arc::new(Mutex::new(false)),
+        monitor_inventory_required: Arc::new(Mutex::new(false)),
         };
         let cancel_thread = {
             let task_cancel = task_cancel.clone();
