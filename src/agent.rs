@@ -5734,6 +5734,9 @@ mod tests {
         assert!(description.contains("composes them into one desktop-wide image"));
         assert!(description.contains("capture the chosen display at native resolution"));
         assert!(description.contains("without a monitor argument"));
+        assert!(description.contains(
+            "Any monitors call without a monitor argument captures all active displays into a new quarter-scale composite"
+        ));
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
         assert!(description.contains("app-scoped client area"));
