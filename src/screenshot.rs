@@ -1116,16 +1116,16 @@ mod tests {
 
     #[test]
     fn computer_use_previews_are_reduced_to_one_quarter_per_axis() {
-        let landscape = Preview::from_rgb_native(image::RgbImage::new(3840, 2160))
-            .into_quarter_resolution();
+        let landscape =
+            Preview::from_rgb_native(image::RgbImage::new(3840, 2160)).into_quarter_resolution();
         assert_eq!(landscape.dimensions(), (960, 540));
 
-        let portrait = Preview::from_rgb_native(image::RgbImage::new(1080, 1920))
-            .into_quarter_resolution();
+        let portrait =
+            Preview::from_rgb_native(image::RgbImage::new(1080, 1920)).into_quarter_resolution();
         assert_eq!(portrait.dimensions(), (270, 480));
 
-        let small = Preview::from_rgb_native(image::RgbImage::new(320, 240))
-            .into_quarter_resolution();
+        let small =
+            Preview::from_rgb_native(image::RgbImage::new(320, 240)).into_quarter_resolution();
         assert_eq!(small.dimensions(), (80, 60));
     }
 
