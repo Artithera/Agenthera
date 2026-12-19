@@ -5728,7 +5728,9 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(description.contains("action=monitors"));
-        assert!(description.contains("reduces each screenshot to 25% of its original width and height"));
+        assert!(
+            description.contains("reduces each screenshot to 25% of its original width and height")
+        );
         assert!(description.contains("composes them into one desktop-wide image"));
         assert!(description.contains("capture the chosen display at native resolution"));
         assert!(description.contains("without a monitor argument"));
