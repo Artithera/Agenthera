@@ -83,7 +83,7 @@ fn optional_child_directory(parent: &Path, name: &str, create: bool) -> Result<O
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure_private_directory(parent, name).map(Some),
-        Err(e) => ensure_private_directory(parent, name).map(Some),
+        Err(_error) => ensure_private_directory(parent, name).map(Some),
     }
 }
 
@@ -606,6 +606,7 @@ mod tests {
         ];
         let original = messages.clone();
         let mut context = Context::new_for_chat(4096, &messages, None, Some(&root), Some(id.clone()));
+        context.request_archive();
         let tools = vec![json!({"definition":"available tool"})];
         let result = context.prepare(&mut messages, &tools, Some(512), 0).unwrap();
 
@@ -638,6 +639,7 @@ mod tests {
             json!({"role":"assistant","content":"The important architecture decision was to use a bounded worker pool."}),
         ];
         let mut context = Context::new_for_chat(4096, &messages, None, Some(&root), Some(id.clone()));
+        context.request_archive();
         context.prepare(&mut messages, &[], Some(512), 0).unwrap();
         let expected = format!(".agenthera/contexts/{}/context1-a-sample-chat-improve-agenthera.md", id.chat_id);
         assert_eq!(context.last_archive(), Some(expected.as_str()));
@@ -670,6 +672,7 @@ mod tests {
             json!({"role":"assistant","content":"A specific detail: native coordinates use physical pixels."}),
         ];
         let mut context = Context::new_for_chat(4096, &messages, None, Some(&root), Some(id.clone()));
+        context.request_archive();
         context.prepare(&mut messages, &[], Some(512), 0).unwrap();
         let archive = Path::new(context.last_archive().unwrap())
             .file_name().unwrap().to_string_lossy().into_owned();
