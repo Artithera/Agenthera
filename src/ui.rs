@@ -1691,7 +1691,8 @@ impl Agenthera {
     fn conversation(&mut self, ui: &mut egui::Ui) {
         let chat = self.chat_settings;
         let avatar = if chat.avatars { 32.0 } else { 0.0 };
-        egui::CentralPanel::default()
+        let width = if ui.ctx().content_rect().width() < 1150.0 { 300.0 } else { 420.0 };
+        egui::Panel::right("agent_chat").default_size(width).size_range(275.0..=520.0)
             .frame(Frame::default().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::same(12)))
             .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -3300,8 +3301,8 @@ impl eframe::App for Agenthera {
         self.workspace_status(ui);
         self.workspace_navigation(ui);
         self.workspace_sidebar(ui);
-        self.workspace_editor(ui);
         self.conversation(ui);
+        self.workspace_editor(ui);
         if self.settings && self.approval.is_none() { self.settings(&ctx, frame); }
         self.conversation_dialogs(&ctx);
         self.semantic.editor(&ctx);

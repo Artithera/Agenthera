@@ -336,7 +336,7 @@ fn validate_screenshot_observation(
     frame: ViewportFrame,
 ) -> Result<(), String> {
     let observation = observation.ok_or(
-        "No actionable screenshot observation is available. Capture the selected monitor or application at native resolution before using visual coordinates. No input was sent."
+        "No actionable screenshot observation is available. Capture the selected monitor or application to obtain an attached screenshot at 25% of native width and height before using screenshot-local coordinates. No input was sent."
     )?;
     let screenshot_id = screenshot_id.ok_or(
         "Visual coordinate actions require screenshot_id copied from the latest screenshot report. No input was sent."
@@ -1110,6 +1110,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "scroll" => {
+            validate_scroll_anchor(args)?;
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
@@ -1478,7 +1479,7 @@ fn capture_all_monitors(
         preview,
     )];
     let report = format!(
-        "Detected {} active display(s). Attached one desktop-wide composite screenshot at {}x{} pixels. Each display was captured at native resolution, individually reduced to 25% of its original width and height, then positioned to match its location in the virtual desktop. This composite is for whole-desktop visual inspection. For coordinate-based work, select a monitor index and call computer(action=\"monitors\", monitor=N) to capture that display at native resolution; all later view and pointer coordinates remain local to that selected monitor. Composite coordinates can be converted to native monitor coordinates with the per-display mappings below.\n{}",
+        "Detected {} active display(s). Attached one desktop-wide composite screenshot at {}x{} pixels. Each display was sourced at native resolution, reduced to 25% of its native width and height, then positioned to match its location in the virtual desktop. This composite is for whole-desktop visual inspection. For coordinate-based work, select a monitor index and call computer(action=\"monitors\", monitor=N); the attached screenshot is also 25% of native width and height, and all later view and pointer coordinates remain local to that quarter-scale image. Composite coordinates can be converted to native monitor coordinates with the per-display mappings below.\n{}",
         monitors.len(),
         width,
         height,
@@ -1699,17 +1700,35 @@ fn map_input_point_to_image(
     Some((x.min(image_size.0 - 1), y.min(image_size.1 - 1)))
 }
 
+#[cfg(any(windows, test))]
+fn verify_pointer_readback_with_retry(
+    expected: (i32, i32),
+    mut readback: impl FnMut() -> Result<(i32, i32), String>,
+    attempts: usize,
+    retry_delay: Duration,
+) -> Result<(), String> {
+    let attempts = attempts.max(1);
+    let mut actual = readback()?;
+    for attempt in 0..attempts {
+        if actual == expected {
+            return Ok(());
+        }
+        if attempt + 1 < attempts {
+            if !retry_delay.is_zero() {
+                thread::sleep(retry_delay);
+            }
+            actual = readback()?;
+        }
+    }
+    Err(format!(
+        "Windows pointer placement verification failed: requested physical screen pixel ({}, {}), but GetPhysicalCursorPos returned ({}, {}). The click was cancelled rather than sent to the wrong location.",
+        expected.0, expected.1, actual.0, actual.1
+    ))
+}
+
 #[cfg(windows)]
 fn ensure_pointer_at(expected: (i32, i32)) -> Result<(), String> {
-    let actual = cursor_position()?;
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(format!(
-            "Windows pointer placement verification failed: requested physical screen pixel ({}, {}), but GetPhysicalCursorPos returned ({}, {}). The click was cancelled rather than sent to the wrong location.",
-            expected.0, expected.1, actual.0, actual.1
-        ))
-    }
+    verify_pointer_readback_with_retry(expected, cursor_position, 8, Duration::from_millis(2))
 }
 
 fn coordinate_diagnostic(monitor: &Monitor, point: MappedPoint) -> Result<String, String> {
@@ -2365,6 +2384,14 @@ fn click_point(
         desktop_origin,
         shared,
     )
+}
+
+fn validate_scroll_anchor(args: &Value) -> Result<(), String> {
+    if args["x"].as_i64().is_some() && args["y"].as_i64().is_some() {
+        Ok(())
+    } else {
+        Err("Scroll requires integer x and y screenshot pixels identifying a point inside the intended scrollable surface. Use the latest attached screenshot coordinates and include its screenshot_id and monitor:N.".into())
+    }
 }
 
 fn point(
@@ -3382,6 +3409,30 @@ mod tests {
     }
 
     #[test]
+    fn pointer_readback_retries_transient_stale_positions_but_rejects_persistent_mismatch() {
+        let expected = (2074, 233);
+        let mut reads = 0;
+        verify_pointer_readback_with_retry(
+            expected,
+            || {
+                reads += 1;
+                Ok(if reads == 1 { (1937, 286) } else { expected })
+            },
+            4,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(reads, 2);
+
+        let error =
+            verify_pointer_readback_with_retry(expected, || Ok((1937, 286)), 2, Duration::ZERO)
+                .unwrap_err();
+        assert!(error.contains("requested physical screen pixel (2074, 233)"));
+        assert!(error.contains("GetPhysicalCursorPos returned (1937, 286)"));
+        assert!(error.contains("click was cancelled"));
+    }
+
+    #[test]
     fn screenshot_observation_requires_exact_id_and_matching_capture_geometry() {
         let monitor = test_monitor();
         let frame = test_frame(&monitor);
@@ -3437,6 +3488,20 @@ mod tests {
         )
         .unwrap_err()
         .contains("does not match"));
+    }
+
+    #[test]
+    fn scroll_requires_integer_screenshot_local_anchor_coordinates() {
+        let missing = serde_json::json!({"action":"scroll","direction":"down","amount":5});
+        let invalid = serde_json::json!({"action":"scroll","x":120.5,"y":80,"direction":"down"});
+        let valid = serde_json::json!({"action":"scroll","x":120,"y":80,"direction":"down"});
+        assert!(validate_scroll_anchor(&missing)
+            .unwrap_err()
+            .contains("requires integer x and y"));
+        assert!(validate_scroll_anchor(&invalid)
+            .unwrap_err()
+            .contains("requires integer x and y"));
+        assert!(validate_scroll_anchor(&valid).is_ok());
     }
 
     #[test]
