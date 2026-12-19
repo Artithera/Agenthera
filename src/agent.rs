@@ -238,6 +238,7 @@ pub enum Event {
         estimated: bool,
         compactions: u32,
     },
+    ContextArchived,
     WorkspaceChanged(Option<PathBuf>),
     Approval {
         title: String,
@@ -1058,6 +1059,7 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
         } else { String::new() };
         if context.count() != before {
             if let Some(archive) = context.last_archive() {
+                let _ = tx.send(Event::ContextArchived);
                 status(tx, format!("Context archive #{} indexed at {archive}; the live prompt now retains system instructions, the current objective and an archive reference.", context.count()));
             }
         }
