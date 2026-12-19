@@ -2033,7 +2033,6 @@ fn format_tool_error(name: &str, error: &str) -> String {
         return format!("Error: {error}");
     }
     let category = tool_error_category(error);
-    let retryable = retryable_read_tool(name, error);
     let recovery = match category {
         ToolFailureCategory::Timeout | ToolFailureCategory::Transient => {
             "The operation timed out or encountered a transient failure. Do not repeat writes or commands. Approved public web GETs already exhausted their bounded transport retries; inspect other reads before deciding whether a retry is safe."
@@ -2058,7 +2057,7 @@ fn format_tool_error(name: &str, error: &str) -> String {
         }
     };
     format!(
-        "Error: {error}\n[Agenthera tool failure: category={}; retryable={retryable}. {recovery}]",
+        "Error: {error}\n[Agenthera tool failure: tool={name}; category={}. {recovery}]",
         category.as_str()
     )
 }
