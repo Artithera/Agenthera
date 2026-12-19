@@ -1432,7 +1432,10 @@ impl TurnWork {
             .as_ref()
             .ok()
             .and_then(|args| args["monitor"].as_u64());
-        if action == "monitors" {
+        if matches!(action, "start" | "monitors") {
+            // Starting a session changes the preconditions for every desktop action.
+            // In particular, a monitors failure from before approval must not poison
+            // the first monitors request after start succeeds.
             self.invalid_computer_actions.clear();
         } else if fresh_image {
             if let Some(monitor) = monitor {
@@ -5887,6 +5890,33 @@ mod tests {
         work.clear_computer_failures(&refreshed, true);
         assert!(work.repeated_computer_failure(&failed(0)).is_none());
         assert!(work.repeated_computer_failure(&failed(1)).is_some());
+    }
+
+    #[test]
+    fn successful_computer_start_clears_failures_from_the_inactive_session() {
+        let failed_monitors = ToolJob {
+            id: "monitors-before-start".into(),
+            name: "computer".into(),
+            args: Ok(json!({"action":"monitors"})),
+            activity_id: 1,
+        };
+        let successful_start = ToolJob {
+            id: "start".into(),
+            name: "computer".into(),
+            args: Ok(json!({"action":"start"})),
+            activity_id: 2,
+        };
+        let mut work = TurnWork::default();
+        work.invalid_computer_actions.insert(
+            TurnWork::key(&failed_monitors).unwrap(),
+            (None, "Computer control is not active.".into()),
+        );
+        assert!(work.repeated_computer_failure(&failed_monitors).is_some());
+
+        work.clear_computer_failures(&successful_start, false);
+
+        assert!(work.invalid_computer_actions.is_empty());
+        assert!(work.repeated_computer_failure(&failed_monitors).is_none());
     }
 
     #[test]
