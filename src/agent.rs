@@ -3662,7 +3662,7 @@ fn execute(
                     if instruction.is_empty() || instruction.len() > 8192 {
                         return Err("Provide a specific file instruction of at most 8192 bytes.".into());
                     }
-                    let plan = live_edit::Plan::new("", "full", config.context_capacity, instruction, None, None)?;
+                    let plan = live_edit::Plan::new_file(config.context_capacity)?;
                     let mut buffer = live_edit::Buffer::new(activity_id, target.clone(), String::new(), &plan, WRITE_LIMIT);
                     tx.send(Event::LiveBegin(buffer.begin.clone())).map_err(|_| "UI closed.")?;
                     _generated_preview = Some(DraftGuard { tx, id: activity_id });
@@ -6240,21 +6240,23 @@ mod tests {
         assert!(!names.contains("edit_file") && !names.contains("apply_patch"));
         assert!(!names.contains("apply_anchored"));
         assert_eq!(names.contains("live_edit"), cfg!(windows));
-        let live_edit = tools
-            .iter()
-            .find(|t| t["function"]["name"] == "live_edit")
-            .unwrap();
-        let live_description = live_edit["function"]["description"].as_str().unwrap();
-        assert!(live_description.contains("Auto uses the safer incremental protocol"));
-        assert!(live_description.contains("Full is an explicit opt-in"));
-        assert!(live_description
-            .contains("instruction itself explicitly asks to rewrite the entire file"));
-        assert!(
-            live_edit["function"]["parameters"]["properties"]["strategy"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("2,400 bytes")
-        );
+        if cfg!(windows) {
+            let live_edit = tools
+                .iter()
+                .find(|t| t["function"]["name"] == "live_edit")
+                .unwrap();
+            let live_description = live_edit["function"]["description"].as_str().unwrap();
+            assert!(live_description.contains("Auto uses the safer incremental protocol"));
+            assert!(live_description.contains("Full is an explicit opt-in"));
+            assert!(live_description
+                .contains("instruction itself explicitly asks to rewrite the entire file"));
+            assert!(
+                live_edit["function"]["parameters"]["properties"]["strategy"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("2,400 bytes")
+            );
+        }
         let read = tools.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
         assert_eq!(read["function"]["parameters"]["properties"]["offset"]["type"], "integer");
         assert_eq!(read["function"]["parameters"]["properties"]["binary"]["type"], "boolean");
