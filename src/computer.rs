@@ -1110,9 +1110,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "scroll" => {
-            if args["x"].as_i64().is_none() || args["y"].as_i64().is_none() {
-                return Err("Scroll requires integer x and y screenshot pixels identifying a point inside the intended scrollable surface. Use the latest attached screenshot coordinates and include its screenshot_id and monitor:N.".into());
-            }
+            validate_scroll_anchor(args)?;
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
@@ -2388,6 +2386,14 @@ fn click_point(
     )
 }
 
+fn validate_scroll_anchor(args: &Value) -> Result<(), String> {
+    if args["x"].as_i64().is_some() && args["y"].as_i64().is_some() {
+        Ok(())
+    } else {
+        Err("Scroll requires integer x and y screenshot pixels identifying a point inside the intended scrollable surface. Use the latest attached screenshot coordinates and include its screenshot_id and monitor:N.".into())
+    }
+}
+
 fn point(
     args: &Value,
     x: &str,
@@ -3493,9 +3499,9 @@ mod tests {
         let missing = serde_json::json!({"action":"scroll","direction":"down","amount":5});
         let invalid = serde_json::json!({"action":"scroll","x":120.5,"y":80,"direction":"down"});
         let valid = serde_json::json!({"action":"scroll","x":120,"y":80,"direction":"down"});
-        assert!(missing["x"].as_i64().is_none() || missing["y"].as_i64().is_none());
-        assert!(invalid["x"].as_i64().is_none());
-        assert!(valid["x"].as_i64().is_some() && valid["y"].as_i64().is_some());
+        assert!(validate_scroll_anchor(&missing).unwrap_err().contains("requires integer x and y"));
+        assert!(validate_scroll_anchor(&invalid).unwrap_err().contains("requires integer x and y"));
+        assert!(validate_scroll_anchor(&valid).is_ok());
     }
 
     #[test]
