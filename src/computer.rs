@@ -1466,7 +1466,7 @@ mod tests {
                 281,
                 (0, 0),
             ).unwrap(),
-            (1201, 661)
+            (1200, 660)
         );
     }
 
@@ -1543,7 +1543,10 @@ mod tests {
             height: 360,
         };
         let mut state = ViewportState::default();
-        assert_eq!(state.current(&p).unwrap(), CaptureRegion::full(&p).unwrap());
+        assert_eq!(
+            state.current(&p).unwrap(),
+            ViewportFrame::predicted(CaptureRegion::full(&p).unwrap())
+        );
         let primary_frame = ViewportFrame {
             region: zoom,
             image_size: (640, 360),
