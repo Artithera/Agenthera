@@ -963,19 +963,15 @@ mod tests {
         ]);
         let content = message["content"].as_array().unwrap();
         assert_eq!(content.len(), 4);
-        assert!(
-            content[0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Monitor 0 · DISPLAY1")
-        );
+        assert!(content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Monitor 0 · DISPLAY1"));
         assert!(content[0]["text"].as_str().unwrap().contains("1920x1080"));
-        assert!(
-            content[2]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Monitor 1 · DISPLAY2")
-        );
+        assert!(content[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Monitor 1 · DISPLAY2"));
         assert!(content[2]["text"].as_str().unwrap().contains("2560x1440"));
         assert!(content[1]["image_url"]["url"]
             .as_str()
