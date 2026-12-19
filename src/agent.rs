@@ -2042,7 +2042,8 @@ const STALE_APPLICATION_WINDOW_RECOVERY: &str = "The application window ID is st
 
 fn is_stale_application_window_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    lower.contains("application window id") && lower.contains("no longer available")
+    (lower.contains("application window id") && lower.contains("no longer available"))
+        || lower.contains("application window id is stale")
 }
 
 fn tool_error_category(error: &str) -> ToolFailureCategory {
@@ -5743,6 +5744,16 @@ mod tests {
             tool_error_category("user denied approval"),
             ToolFailureCategory::Permission
         );
+    }
+
+    #[test]
+    fn stale_application_window_error_detector_accepts_runtime_guard_diagnostics() {
+        assert!(is_stale_application_window_error(
+            "The previous application window ID is stale. The next Computer Use action must be computer(action=\\"windows\\")."
+        ));
+        assert!(is_stale_application_window_error(
+            "Application window ID \\"0x20422\\" is no longer available."
+        ));
     }
 
     #[test]
