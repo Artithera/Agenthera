@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 #[cfg(windows)]
 use serde::Deserialize;
 #[cfg(windows)]
-use std::process::Command;
+use std::{os::windows::process::CommandExt, process::Command};
 #[path = "window.rs"]
 mod window;
 use self::window::NativeWindow;
@@ -1505,6 +1505,7 @@ fn enumerate_accessible_targets(
     let wide: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = STANDARD.encode(wide);
     let output = Command::new("powershell.exe")
+        .creation_flags(0x0800_0000)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
         .output()
         .map_err(|error| format!("Could not start Windows UI Automation: {error}"))?;
@@ -1573,7 +1574,10 @@ fn format_accessible_targets(
     for target in &targets {
         let Some(rect) = accessible_target_rect(target) else { continue };
         let Some((_, (x,y,width,height))) = clip_desktop_rect_to_viewport(monitor, frame, rect) else { continue };
-        let id = format!("{hwnd:x}|{}", target.id);
+        let signature = blake3::hash(
+            format!("{}\0{}\0{}", target.role, target.name, target.automation_id).as_bytes()
+        ).to_hex();
+        let id = format!("{hwnd:x}|{}|{}", target.id, &signature.as_str()[..16]);
         let name = if target.name.trim().is_empty() {
             if target.automation_id.trim().is_empty() { "(unnamed)".to_owned() }
             else { format!("automation_id={}", target.automation_id) }
@@ -1600,8 +1604,10 @@ fn accessible_click_point(
     shared: &Shared, target_id: &str, window: Option<&NativeWindow>, monitor: &Monitor,
     frame: ViewportFrame, desktop_origin: (i32, i32),
 ) -> Result<(MappedPoint, String), String> {
-    let (hwnd_text, runtime_id) = target_id.split_once('|')
+    let (hwnd_text, rest) = target_id.split_once('|')
         .ok_or("target_id must be copied exactly from the latest action=targets result.")?;
+    let (runtime_id, signature) = rest.split_once('|')
+        .ok_or("target_id is incomplete. Refresh action=targets and copy the complete ID.")?;
     let requested_hwnd = usize::from_str_radix(hwnd_text, 16)
         .map_err(|_| "target_id contains an invalid window scope.")?;
     let current_hwnd = accessibility_window_handle(window)?;
@@ -1613,6 +1619,12 @@ fn accessible_click_point(
         return Err("The UI element no longer exists or its accessibility ID changed. Refresh action=targets, then choose a current target_id.".into());
     }
     let target = &matches[0];
+    let current_signature = blake3::hash(
+        format!("{}\0{}\0{}", target.role, target.name, target.automation_id).as_bytes()
+    ).to_hex();
+    if signature != &current_signature.as_str()[..16] {
+        return Err("The UI element identity changed since action=targets. Refresh the target list before clicking.".into());
+    }
     let rect = accessible_target_rect(target)
         .ok_or("The selected UI element no longer has usable visible bounds. Refresh action=targets.")?;
     let (desktop_rect, _) = clip_desktop_rect_to_viewport(monitor, frame, rect)
@@ -1645,6 +1657,26 @@ fn accessible_click_point(
 }
 
 
+fn screenshot_bounds_center(bounds: &Value, image_size: (u32, u32)) -> Result<(i32, i32), String> {
+    let x = bounds["x"].as_i64().ok_or("bounds.x must be an integer.")?;
+    let y = bounds["y"].as_i64().ok_or("bounds.y must be an integer.")?;
+    let width = bounds["width"].as_i64().ok_or("bounds.width must be an integer.")?;
+    let height = bounds["height"].as_i64().ok_or("bounds.height must be an integer.")?;
+    if x < 0 || y < 0 || width < 2 || height < 2
+        || x.checked_add(width).is_none_or(|right| right > i64::from(image_size.0))
+        || y.checked_add(height).is_none_or(|bottom| bottom > i64::from(image_size.1))
+    {
+        return Err(format!(
+            "bounds must be a visible rectangle of at least 2x2 pixels fully inside the stable {}x{} screenshot.",
+            image_size.0, image_size.1
+        ));
+    }
+    Ok((
+        i32::try_from(x + width / 2).map_err(|_| "bounds center x is outside the coordinate range.")?,
+        i32::try_from(y + height / 2).map_err(|_| "bounds center y is outside the coordinate range.")?,
+    ))
+}
+
 fn point(
     args: &Value,
     x: &str,
@@ -1661,20 +1693,7 @@ fn point(
     check(shared)?;
     let screenshot = if x == "x" && y == "y" {
         if let Some(bounds) = args.get("bounds") {
-            let x = bounds["x"].as_i64().ok_or("bounds.x must be an integer.")?;
-            let y = bounds["y"].as_i64().ok_or("bounds.y must be an integer.")?;
-            let width = bounds["width"].as_i64().ok_or("bounds.width must be an integer.")?;
-            let height = bounds["height"].as_i64().ok_or("bounds.height must be an integer.")?;
-            if x < 0 || y < 0 || width < 2 || height < 2
-                || x.checked_add(width).is_none_or(|right| right > i64::from(frame.image_size.0))
-                || y.checked_add(height).is_none_or(|bottom| bottom > i64::from(frame.image_size.1))
-            {
-                return Err(format!("bounds must be a visible rectangle of at least 2x2 pixels fully inside the stable {}x{} screenshot.", frame.image_size.0, frame.image_size.1));
-            }
-            (
-                i32::try_from(x + width / 2).map_err(|_| "bounds center x is outside the coordinate range.")?,
-                i32::try_from(y + height / 2).map_err(|_| "bounds center y is outside the coordinate range.")?,
-            )
+            screenshot_bounds_center(bounds, frame.image_size)?
         } else {
             (parse(x)?, parse(y)?)
         }
@@ -2200,6 +2219,41 @@ fn open_x11()->Result<*mut c_void,String>{unsafe{let d=XOpenDisplay(ptr::null())
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_bounds_calculate_centers_and_reject_invalid_rectangles() {
+        assert_eq!(
+            screenshot_bounds_center(&serde_json::json!({"x":10,"y":20,"width":30,"height":40}), (100, 100)).unwrap(),
+            (25, 40)
+        );
+        assert_eq!(
+            screenshot_bounds_center(&serde_json::json!({"x":0,"y":0,"width":2,"height":2}), (100, 100)).unwrap(),
+            (1, 1)
+        );
+        assert!(screenshot_bounds_center(&serde_json::json!({"x":99,"y":0,"width":2,"height":2}), (100, 100)).is_err());
+        assert!(screenshot_bounds_center(&serde_json::json!({"x":0,"y":0,"width":0,"height":5}), (100, 100)).is_err());
+    }
+
+    #[test]
+    fn accessibility_bounds_clip_to_viewport_and_scale_to_screenshot_pixels() {
+        let monitor = Monitor {
+            index: 0, name: "primary".into(), x: 0, y: 0,
+            width: 1920, height: 1080, primary: true,
+        };
+        let frame = ViewportFrame {
+            region: CaptureRegion { x: 200, y: 100, width: 1000, height: 500 },
+            image_size: (500, 250),
+        };
+        assert_eq!(
+            clip_desktop_rect_to_viewport(&monitor, frame, (250, 150, 200, 80)),
+            Some(((250, 150, 200, 80), (25, 25, 100, 40)))
+        );
+        assert_eq!(
+            clip_desktop_rect_to_viewport(&monitor, frame, (150, 150, 100, 80)),
+            Some(((200, 150, 50, 80), (0, 25, 25, 40)))
+        );
+        assert_eq!(clip_desktop_rect_to_viewport(&monitor, frame, (10, 10, 20, 20)), None);
+    }
 
     #[test]
     fn pointer_slerp_has_smooth_endpoints_and_exact_targeting() {
