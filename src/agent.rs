@@ -984,7 +984,7 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
     if !config.web_browsing { definitions.retain(|t| !crate::web_browse::is_tool(t["function"]["name"].as_str().unwrap_or(""))); }
     if let Some(scope) = &config.semantic {
         definitions.retain(|t| match t["function"]["name"].as_str() {
-            Some("read_file" | "list_files" | "current_time" | "calculator") => true,
+            Some("read_file" | "list_files" | "current_time" | "calculator" | "search_context" | "read_context") => true,
             Some("apply_anchored") => scope.can_propose(),
             _ => false,
         });
