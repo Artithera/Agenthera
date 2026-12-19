@@ -501,8 +501,8 @@ fn index_archives(
         .ok_or("Context archive directory disappeared before vector indexing.")?;
     let archives = archive_files(&directory)?;
     let mut database = load_vector_database(&directory, &config.provider())?;
-    let indexed: HashSet<_> = database.records.iter().map(|record| record.archive.as_str()).collect();
-    let pending: Vec<_> = archives.iter().filter(|archive| !indexed.contains(archive.name.as_str())).collect();
+    let indexed: HashSet<_> = database.records.iter().map(|record| record.archive.clone()).collect();
+    let pending: Vec<_> = archives.iter().filter(|archive| !indexed.contains(&archive.name)).collect();
     if pending.is_empty() { return Ok(0); }
 
     let mut chunks = Vec::new();
@@ -657,10 +657,20 @@ pub(crate) struct Context {
 
 impl Context {
     pub fn new(capacity: u32, messages: &[Value], fallback: Option<String>) -> Self {
-        Self::new_for_chat(capacity, messages, fallback, None, None, None)
+        Self::new_for_chat(capacity, messages, fallback, None, None)
     }
 
     pub fn new_for_chat(
+        capacity: u32,
+        messages: &[Value],
+        fallback: Option<String>,
+        workspace: Option<&Path>,
+        identity: Option<ArchiveIdentity>,
+    ) -> Self {
+        Self::new_for_chat_with_embedding(capacity, messages, fallback, workspace, identity, None)
+    }
+
+    pub fn new_for_chat_with_embedding(
         capacity: u32,
         messages: &[Value],
         fallback: Option<String>,
