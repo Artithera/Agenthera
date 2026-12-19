@@ -576,8 +576,14 @@ mod computer_tool_tests {
         assert_eq!(parameters["confidence"]["type"], "number");
         assert_eq!(parameters["confidence"]["minimum"], 0);
         assert_eq!(parameters["confidence"]["maximum"], 1);
-        assert!(parameters["screenshot_id"]["description"].as_str().unwrap().contains("expires after 30 seconds"));
-        assert!(parameters["bounds"]["description"].as_str().unwrap().contains("confidence >= 0.65"));
+        assert!(parameters["screenshot_id"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("expires after 30 seconds"));
+        assert!(parameters["bounds"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("confidence >= 0.65"));
         assert_eq!(parameters["bounds"]["properties"]["width"]["minimum"], 2);
         assert!(parameters.get("coordinate_space").is_none());
         assert!(parameters["monitor"]["description"]
