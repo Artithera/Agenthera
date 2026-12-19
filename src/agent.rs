@@ -570,16 +570,16 @@ mod computer_tool_tests {
             .unwrap()
             .contains("zero-based monitor index"));
         assert_eq!(parameters["window_id"]["type"], "string");
-        assert_eq!(parameters["width"]["minimum"], 8);
-        assert_eq!(parameters["height"]["minimum"], 8);
+        // These shared fields also accept compact click rectangles as small as 2x2.
+        // action=view retains its stricter 8px crop minimum in image_rect_to_region.
+        assert_eq!(parameters["width"]["minimum"], 2);
+        assert_eq!(parameters["height"]["minimum"], 2);
         assert_eq!(parameters["reset"]["type"], "boolean");
         let instructions = definition["function"]["description"].as_str().unwrap();
         assert!(instructions.contains("each display must remain a distinct image"));
         assert!(instructions.contains("UI Automation"));
         assert!(instructions.contains("action=click_target"));
-        assert!(instructions
-            .to_ascii_lowercase()
-            .contains("pixel coordinates"));
+        assert!(instructions.contains("Pixel-point clicks without a rectangle"));
         assert!(instructions.contains("application windows"));
         assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
         assert!(instructions.contains("Verify the expected UI state change"));
@@ -590,11 +590,11 @@ mod computer_tool_tests {
         assert!(parameters["x"]["description"]
             .as_str()
             .unwrap()
-            .contains("center of bounds"));
+            .contains("rectangle's left edge"));
         assert!(parameters["y"]["description"]
             .as_str()
             .unwrap()
-            .contains("center of bounds"));
+            .contains("rectangle's top edge"));
         assert!(instructions.contains("not an independent screenshot-alignment"));
     }
 }
