@@ -717,8 +717,9 @@ fn index_archives(
     identity: &ArchiveIdentity,
     config: &EmbeddingConfig,
 ) -> Result<usize, String> {
-    let directory = context_directory(workspace, &identity.chat_id, false)?
-        .ok_or("Context archive directory disappeared before vector indexing.")?;
+    let Some(directory) = context_directory(workspace, &identity.chat_id, false)? else {
+        return Ok(0);
+    };
     let archives = archive_files(&directory)?;
     let mut database = load_vector_database(&directory, &config.provider())?;
     let indexed: HashSet<_> = database
