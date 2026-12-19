@@ -81,16 +81,22 @@ fn tool_row(ui: &mut egui::Ui, label: &str, glyph: Glyph, active: bool) -> egui:
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icon(ui, glyph, 14.0, if active { TEXT } else { MUTED });
-                ui.add(egui::Label::new(RichText::new(label).size(11.5).color(if active {
-                    TEXT
-                } else {
-                    MUTED
-                })).truncate().selectable(false));
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(11.5).color(if active {
+                        TEXT
+                    } else {
+                        MUTED
+                    }))
+                    .truncate()
+                    .selectable(false),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     icon(ui, Glyph::Check, 12.0, if active { GREEN } else { MUTED });
                 });
             });
-        }).response.interact(egui::Sense::click())
+        })
+        .response
+        .interact(egui::Sense::click())
 }
 
 impl Agenthera {
@@ -624,7 +630,11 @@ impl Agenthera {
         let pending = self.approval.as_ref().and_then(|approval| approval.live_edit);
         let mut decision = None;
         let previous = self.ide.editor.selected_path().map(Path::to_path_buf);
-        let width = if ui.ctx().content_rect().width() < 1250.0 { 360.0 } else { 480.0 };
+        let width = if ui.ctx().content_rect().width() < 1250.0 {
+            360.0
+        } else {
+            480.0
+        };
         egui::Panel::right("workspace_editor")
             .resizable(true)
             .default_size(width)
