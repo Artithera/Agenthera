@@ -872,8 +872,13 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
         "Emit one tool call per response. Wait for its result."
     };
     messages[0]["content"] = json!(format!("{}\n{}", messages[0]["content"].as_str().unwrap_or(""), batch_instruction));
-    if let Some(guidance) = crate::context::archive_guidance(&root, config.active_chat_id.as_deref()) {
-        messages[0]["content"] = json!(format!("{}\n\n{guidance}", messages[0]["content"].as_str().unwrap_or("")));
+    if let Some(guidance) =
+        crate::context::archive_guidance(&root, config.active_chat_id.as_deref())
+    {
+        messages[0]["content"] = json!(format!(
+            "{}\n\n{guidance}",
+            messages[0]["content"].as_str().unwrap_or("")
+        ));
     }
     let objective = resolved_objective(&history);
     let capacity = config.context_capacity.clamp(512, 262144);
@@ -1000,11 +1005,19 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
             &["member","question"]));
         team.consult(&mut messages, &mut fallback, &definitions)?;
     }
-    let archive_identity = config.active_chat_id.clone().zip(config.active_chat_title.clone())
+    let archive_identity = config
+        .active_chat_id
+        .clone()
+        .zip(config.active_chat_title.clone())
         .map(|(chat_id, chat_name)| crate::context::ArchiveIdentity { chat_id, chat_name });
     let embedding = crate::context::embedding_config(config);
     let mut context = crate::context::Context::new_for_chat_with_embedding(
-        capacity, &messages, fallback, Some(&root), archive_identity, Some(embedding),
+        capacity,
+        &messages,
+        fallback,
+        Some(&root),
+        archive_identity,
+        Some(embedding),
     );
     let mut overflow_retries = 0;
     let mut verification = Verification::default();
