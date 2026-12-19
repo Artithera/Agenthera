@@ -808,6 +808,33 @@ mod tests {
         assert!(limited.calls.is_empty());
         assert!(limited.discarded_tool_calls);
     }
+
+    #[test]
+    #[ignore = "manual microbenchmark; run with cargo test --release benchmark_tool_call_validation_throughput -- --ignored --nocapture"]
+    fn benchmark_tool_call_validation_throughput() {
+        let calls = (0..16).map(|index| json!({
+            "id": format!("call_{index}"),
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "arguments": format!(r#"{{"path":"src/module_{index}.rs"}}"#)
+            }
+        })).collect::<Vec<_>>();
+        let iterations = 2_000usize;
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(validate_calls(calls.clone()).unwrap());
+        }
+        let elapsed = started.elapsed();
+        let total = iterations * calls.len();
+        println!(
+            "{total} validated calls in {:.3}s ({:.0} calls/s; batch size {})",
+            elapsed.as_secs_f64(),
+            total as f64 / elapsed.as_secs_f64(),
+            calls.len(),
+        );
+    }
+
 }
 
 #[cfg(test)]

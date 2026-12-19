@@ -197,7 +197,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function","function":{
         "name":name,"description":description,
-        "parameters":{"type":"object","properties":properties,"required":required}
+        "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
     }})
 }
 
@@ -208,6 +208,117 @@ fn utility_tools() -> Vec<Value> {
         tool("calculator", "Evaluate a real number expression. Integer arithmetic uses signed 128 bit values. Decimal and scientific results use double precision. Operators: + - * / % ^ and parentheses. Constants: pi, e, tau. Functions: abs, sqrt, sin, cos, tan, asin, acos, atan, atan2, ln, log, exp, floor, ceil, round, min, max, pow, rad, deg. Trigonometry uses radians.",
             json!({"expression":{"type":"string","description":"Expression such as (12 + 3) * 4 or sqrt(81). log is base 10."}}), &["expression"]),
     ]
+}
+
+
+fn schema_type_matches(expected: &str, value: &Value) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.as_f64().is_some(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+fn validate_schema_value(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    if let Some(expected) = schema["type"].as_str() {
+        if !schema_type_matches(expected, value) {
+            let actual = match value {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            };
+            return Err(format!("{path} must be {expected}, received {actual}"));
+        }
+    }
+    if let Some(options) = schema["enum"].as_array() {
+        if !options.contains(value) {
+            return Err(format!(
+                "{path} must be one of {}",
+                options.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(required) = schema["required"].as_array() {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(field) {
+                    return Err(format!("{path}.{field} is required"));
+                }
+            }
+        }
+        if let Some(properties) = schema["properties"].as_object() {
+            for (field, item) in object {
+                let Some(property) = properties.get(field) else {
+                    return Err(format!("{path}.{field} is not a supported argument"));
+                };
+                validate_schema_value(property, item, &format!("{path}.{field}"))?;
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if let Some(minimum) = schema["minItems"].as_u64() {
+            if array.len() < minimum as usize {
+                return Err(format!("{path} must contain at least {minimum} items"));
+            }
+        }
+        if let Some(maximum) = schema["maxItems"].as_u64() {
+            if array.len() > maximum as usize {
+                return Err(format!("{path} must contain at most {maximum} items"));
+            }
+        }
+        if !schema["items"].is_null() {
+            for (index, item) in array.iter().enumerate() {
+                validate_schema_value(&schema["items"], item, &format!("{path}[{index}]"))?;
+            }
+        }
+    }
+    if let Some(text) = value.as_str() {
+        let length = text.chars().count() as u64;
+        if let Some(minimum) = schema["minLength"].as_u64() {
+            if length < minimum {
+                return Err(format!("{path} must contain at least {minimum} characters"));
+            }
+        }
+        if let Some(maximum) = schema["maxLength"].as_u64() {
+            if length > maximum {
+                return Err(format!("{path} must contain at most {maximum} characters"));
+            }
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if let Some(minimum) = schema["minimum"].as_f64() {
+            if number < minimum {
+                return Err(format!("{path} must be at least {minimum}"));
+            }
+        }
+        if let Some(maximum) = schema["maximum"].as_f64() {
+            if number > maximum {
+                return Err(format!("{path} must be at most {maximum}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_tool_arguments(definitions: &[Value], name: &str, args: &Value) -> Result<(), String> {
+    let definition = definitions.iter().find(|definition| {
+        definition["function"]["name"].as_str() == Some(name)
+    }).ok_or_else(|| format!("Tool {name} is not available in this request"))?;
+    if !args.is_object() {
+        return Err("Tool arguments must be a JSON object".into());
+    }
+    validate_schema_value(&definition["function"]["parameters"], args, "arguments")
+        .map_err(|error| format!(
+            "Invalid arguments for {name}: {error}. Correct the arguments using the exposed tool schema; no action was executed."
+        ))
 }
 
 fn tools() -> Vec<Value> {
@@ -449,12 +560,16 @@ fn resolved_objective(history: &[Value]) -> String {
     latest.to_owned()
 }
 
+const MAX_TOOL_CALLS_PER_TURN: usize = 128;
+const MAX_TASK_DURATION: Duration = Duration::from_secs(30 * 60);
+
 fn run(
     config: &Config,
     mut history: Vec<Value>,
     tx: &mpsc::SyncSender<Event>,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    let turn_started = Instant::now();
     let root = fs::canonicalize(&config.workspace).map_err(|e| format!("Workspace: {e}"))?;
     if !root.is_dir() { return Err("Workspace is not a directory.".into()); }
     if config.model.trim().is_empty() { return Err("Set a model ID in Settings.".into()); }
@@ -592,6 +707,12 @@ fn run(
     let mut token_probabilities = config.token_probabilities && config.semantic.is_none();
     for round in 1..=max_rounds {
         check_cancel(cancel)?;
+        if turn_started.elapsed() >= MAX_TASK_DURATION {
+            return Err(format!(
+                "Task deadline exceeded after {} minutes.",
+                MAX_TASK_DURATION.as_secs() / 60
+            ));
+        }
         let before = context.count();
         let extra = if preview.is_some() { 512 } else { 0 }
             + if verification.reminded { 96 } else { 0 }
@@ -642,9 +763,7 @@ fn run(
         }
         apply_output_budget(&mut request, Some(budget.unwrap_or(remaining).min(remaining)), config.managed);
         let batching = config.batch_tool_calls && length_retries == 0;
-        if config.managed {
-            request["parallel_tool_calls"] = json!(batching);
-        }
+        request["parallel_tool_calls"] = json!(batching);
         // The managed runtime is llama.cpp. With streaming tool calls, llama.cpp
         // rejects OpenAI's logprobs fields but accepts its native n_probs option.
         if token_probabilities {
@@ -870,6 +989,7 @@ fn run(
                 _ => Err("Invalid tool arguments.".into()),
             }};
             let args = args.and_then(|args| {
+                validate_tool_arguments(&definitions, &name, &args)?;
                 if name == "apply_anchored" && !args["old_text"].is_string() {
                     return Err("apply_anchored requires exact old_text and text. Copy the existing complete lines without labels; include start only for duplicates. No changes saved.".into());
                 }
@@ -877,6 +997,14 @@ fn run(
             });
             Ok(ToolJob { id, name, args, activity_id })
         }).collect::<Result<Vec<_>, String>>()?;
+        if reported_tools.saturating_add(jobs.len()) > MAX_TOOL_CALLS_PER_TURN {
+            return Err(format!(
+                "Tool-call budget exhausted ({MAX_TOOL_CALLS_PER_TURN} calls per turn). Inspect completed results and continue with a focused follow-up."
+            ));
+        }
+        if turn_started.elapsed() >= MAX_TASK_DURATION {
+            return Err("Task deadline exceeded before tool execution; no calls in this batch were executed.".into());
+        }
         let consultation = jobs.len() == 1 && jobs[0].name == "consult_team";
         let mut results = if let Some(team) = team.as_mut().filter(|_| consultation) {
             let job = &jobs[0];
@@ -999,7 +1127,7 @@ struct TurnWork {
     command_outputs: std::collections::VecDeque<(u64, String)>,
     web_pages: std::collections::VecDeque<(u64, String)>,
     invalid_commands: std::collections::HashMap<String, String>,
-    invalid_computer_actions: std::collections::HashMap<String, String>,
+    invalid_computer_actions: std::collections::HashMap<String, (Option<u64>, String)>,
     missing_paths: std::collections::HashSet<String>,
     recovery: String,
     stalled: usize,
@@ -1081,10 +1209,28 @@ impl TurnWork {
         Some(blake3::hash(format!("{}\0{args}", job.name).as_bytes()).to_hex().to_string())
     }
 
+    fn duplicate_computer_action(job: &ToolJob, seen: &mut std::collections::HashSet<String>) -> bool {
+        job.name == "computer" && Self::key(job).is_some_and(|key| !seen.insert(key))
+    }
+
+    fn clear_computer_failures(&mut self, job: &ToolJob, fresh_image: bool) {
+        let action = job.args.as_ref().ok().and_then(|args| args["action"].as_str()).unwrap_or("");
+        let monitor = job.args.as_ref().ok().and_then(|args| args["monitor"].as_u64());
+        if action == "monitors" {
+            self.invalid_computer_actions.clear();
+        } else if fresh_image {
+            if let Some(monitor) = monitor {
+                self.invalid_computer_actions.retain(|_, (failed_monitor, _)| *failed_monitor != Some(monitor));
+            }
+        }
+    }
+
     fn repeated_computer_failure(&self, job: &ToolJob) -> Option<String> {
-        if job.name != "computer" { return None; }
+        if job.name != "computer" {
+            return None;
+        }
         let key = Self::key(job)?;
-        self.invalid_computer_actions.get(&key).map(|prior| format!(
+        self.invalid_computer_actions.get(&key).map(|(_, prior)| format!(
             "Repeated failed desktop action was not executed. Earlier diagnostic: {prior}. Do not repeat identical arguments. Inspect a fresh screenshot or corrected monitor information, then choose a new action with coordinates derived from that evidence."
         ))
     }
@@ -1212,8 +1358,10 @@ impl TurnWork {
         } = context;
         let mut results = Vec::with_capacity(jobs.len());
         let mut start = 0;
+        let mut computer_actions = std::collections::HashSet::new();
         for (i, job) in jobs.iter().enumerate() {
             check_cancel(cancel)?;
+            let duplicate_computer = Self::duplicate_computer_action(job, &mut computer_actions);
             let rejected_file = !self.rejected_live_paths.is_empty() && crate::editing::is_mutation(&job.name)
                 && file_access(root, job).is_some_and(|access| self.rejected_live_paths.contains(&access.path));
             let denied = !self.denied.is_empty() && Self::key(job).is_some_and(|key| self.denied.contains(&key));
@@ -1231,7 +1379,9 @@ impl TurnWork {
                         fs::symlink_metadata(p).is_err_and(|e| e.kind()==std::io::ErrorKind::NotFound)
                     })
                 });
-            let skip = if rejected_file { Some(("Repeated denied action: the user rejected a live edit of this file. Wait for a new user instruction before editing it.".to_owned(), false)) }
+            let skip = if duplicate_computer {
+                Some(("Repeated duplicate desktop action was not executed. Each desktop action must be based on the result of the preceding action.".to_owned(), false))
+            } else if rejected_file { Some(("Repeated denied action: the user rejected a live edit of this file. Wait for a new user instruction before editing it.".to_owned(), false)) }
                 else if denied { Some(("Repeated denied action: review or user approval was denied earlier in this turn. Do not request the same operation again.".to_owned(), false)) }
                 else if missing {
                     Some(("Repeated missing path: this path still does not exist. Inspect its existing parent or use a verified path; do not repeat the lookup until a successful operation creates it.".to_owned(), false))
@@ -1289,9 +1439,13 @@ impl TurnWork {
                     continue;
                 }
                 if result.success {
-                    self.invalid_computer_actions.clear();
+                    self.clear_computer_failures(job, result.image.is_some());
                 } else {
-                    self.invalid_computer_actions.insert(key.clone(), crate::context::excerpt(output, 420));
+                    let monitor = job.args.as_ref().ok().and_then(|args| args["monitor"].as_u64());
+                    self.invalid_computer_actions.insert(
+                        key.clone(),
+                        (monitor, crate::context::excerpt(output, 420)),
+                    );
                     recovery = Some("A Computer Use action failed. Do not repeat the same action with identical arguments. Inspect the latest screenshot and monitor report, use screenshot pixel coordinates rather than native display coordinates, or request a fresh screenshot if the display changed.".into());
                 }
             }
@@ -1301,7 +1455,7 @@ impl TurnWork {
             if output == "Error: User denied approval." || output == "Error: Approval dismissed." || output.starts_with("Error: Independent reviewer denied command.") {
                 self.denied.insert(key.clone());
             }
-            if output.starts_with("Reused unchanged source") || output.starts_with("Repeated denied action") || output.starts_with("Repeated invalid command") || output.starts_with("Repeated missing path") || output.starts_with("Repeated failed desktop action") {
+            if output.starts_with("Reused unchanged source") || output.starts_with("Repeated denied action") || output.starts_with("Repeated invalid command") || output.starts_with("Repeated missing path") || output.starts_with("Repeated failed desktop action") || output.starts_with("Repeated duplicate desktop action") {
                 if output.starts_with("Repeated invalid command") && !self.recovery.is_empty() { recovery = Some(self.recovery.clone()); }
                 continue;
             }
@@ -1551,16 +1705,44 @@ fn conflicts(a: &FileAccess, b: &FileAccess) -> bool {
     (a.write || b.write) && (a.path.starts_with(&b.path) || b.path.starts_with(&a.path))
 }
 
+// These tools are side-effect free and independent of retained per-turn state.
+// Stateful reads, commands, approvals and desktop actions remain barriers.
+fn independent_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "calculator"
+            | "current_time"
+            | "environment_info"
+            | "discover_tools"
+            | "discover_releases"
+            | "web_search"
+            | "search_repositories"
+    )
+}
+
 // Re-resolve after each wave because previous writes or commands can change paths.
 fn wave_end(root: &Path, jobs: &[ToolJob], start: usize, limit: usize) -> usize {
-    // Desktop control mutates shared global state. Never place it in a parallel wave.
-    if jobs[start].name == "computer" || limit == 1 || jobs.len() - start == 1 { return start + 1; }
+    if limit == 1 || jobs.len() - start == 1 {
+        return start + 1;
+    }
     let mut access = Vec::new();
     let mut end = start;
     while end < jobs.len() && end - start < limit {
-        let Some(next) = file_access(root, &jobs[end]) else { break; };
-        if access.iter().any(|prior| conflicts(prior, &next)) { break; }
-        access.push(next);
+        let job = &jobs[end];
+        if matches!(
+            job.name.as_str(),
+            "computer" | "run_command" | "screenshot" | "live_edit" | "chat_history"
+        ) {
+            break;
+        }
+        if let Some(next) = file_access(root, job) {
+            if access.iter().any(|prior| conflicts(prior, &next)) {
+                break;
+            }
+            access.push(next);
+        } else if !independent_tool(&job.name) {
+            break;
+        }
         end += 1;
     }
     end.max(start + 1)
@@ -1699,12 +1881,115 @@ fn execute_job(
             status(tx, if success { format!("Finished {name}") } else { format!("{name} failed or did not satisfy its operation") });
             (s, success)
         }
-        Err(error) => { status(tx, format!("{name}: {error}")); (format!("Error: {error}"), false) }
+        Err(error) => {
+            status(tx, format!("{name}: {error}"));
+            (format_tool_error(name, &error), false)
+        }
     };
     if let Some(note) = correction { result.push('\n'); result.push_str(&note); }
     let display = if name == "run_command" { command_preview(&result, 32_768) } else if name=="web_open" && success {crate::web_browse::page_excerpt(&result,job.activity_id,1,None,32768).unwrap_or_else(|_|crate::context::excerpt(&result,4096))} else { result.clone() };
     let _ = tx.send(Event::ToolFinished { id: job.activity_id, detail: display, success });
     JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":result}), success, image }
+}
+
+
+fn tool_error_category(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("permission denied")
+        || lower.contains("user denied")
+        || lower.contains("approval dismissed")
+        || lower.contains("reviewer denied")
+    {
+        "permission"
+    } else if lower.contains("already exists")
+        || lower.contains("revision mismatch")
+        || lower.contains("changed after approval")
+        || lower.contains("conflict")
+    {
+        "conflict"
+    } else if lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("no such file")
+    {
+        "not_found"
+    } else if lower.contains("invalid")
+        || lower.contains("required")
+        || lower.contains("must be")
+        || lower.contains("unsupported argument")
+    {
+        "invalid_arguments"
+    } else if is_transient_error(error) {
+        "transient"
+    } else if lower.contains("cancelled") || lower.contains("canceled") {
+        "cancelled"
+    } else {
+        "execution"
+    }
+}
+
+fn is_transient_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "timed out", "timeout", "connection reset", "connection refused",
+        "temporarily unavailable", "try again", "http 429", "http 500",
+        "http 502", "http 503", "http 504",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn retryable_read_tool(name: &str, error: &str) -> bool {
+    matches!(name, "web_search" | "web_open" | "search_repositories" | "discover_releases")
+        && is_transient_error(error)
+}
+
+fn format_tool_error(name: &str, error: &str) -> String {
+    if matches!(error, "User denied approval." | "Approval dismissed.") {
+        return format!("Error: {error}");
+    }
+    let category = tool_error_category(error);
+    let retryable = retryable_read_tool(name, error);
+    let recovery = match category {
+        "timeout" | "transient" => "Retry only this idempotent read after the transient condition clears; do not repeat writes or commands.",
+        "permission" => "The operation was denied. Do not request the same approval again unless the user changes the instruction.",
+        "conflict" => "Refresh the affected resource and reconcile the current state before proposing another change.",
+        "not_found" => "Use discovery or inspect the parent resource to establish the correct path or identifier.",
+        "invalid_arguments" => "Correct the arguments against the exposed schema; do not retry unchanged arguments.",
+        "cancelled" => "Stop this operation and wait for a new user instruction.",
+        _ => "Inspect the diagnostic, confirm the target and preconditions, then choose a materially different safe action.",
+    };
+    format!("Error: {error}\n[Agenthera tool failure: category={category}; retryable={retryable}. {recovery}]")
+}
+
+fn execute_job_with_retry(
+    root: &Path,
+    job: &ToolJob,
+    config: &Config,
+    objective: &str,
+    tx: &mpsc::SyncSender<Event>,
+    cancel: &AtomicBool,
+    approval_gate: &Mutex<()>,
+) -> JobResult {
+    let mut result = execute_job(root, job, config, objective, tx, cancel, approval_gate);
+    for attempt in 1..=2 {
+        let output = result.message["content"].as_str().unwrap_or("");
+        if !retryable_read_tool(&job.name, output) || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        status(tx, format!("Retrying transient {} read ({attempt}/2)", job.name));
+        let delay = Duration::from_millis(200 * attempt);
+        let until = Instant::now() + delay;
+        while Instant::now() < until {
+            if cancel.load(Ordering::Relaxed) {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        result = execute_job(root, job, config, objective, tx, cancel, approval_gate);
+    }
+    result
 }
 
 fn execute_batch(
@@ -1720,13 +2005,13 @@ fn execute_batch(
         let end = wave_end(root, jobs, start, limit);
         let wave = &jobs[start..end];
         if wave.len() == 1 {
-            results.push(execute_job(root, &wave[0], config, objective, tx, cancel, &approval_gate));
+            results.push(execute_job_with_retry(root, &wave[0], config, objective, tx, cancel, &approval_gate));
         } else {
-            status(tx, format!("Executing {} independent file operations concurrently", wave.len()));
+            status(tx, format!("Executing {} independent tool operations concurrently", wave.len()));
             let completed = thread::scope(|scope| {
                 let workers: Vec<_> = wave.iter().map(|job| {
                     let gate = &approval_gate;
-                    scope.spawn(move || execute_job(root, job, config, objective, tx, cancel, gate))
+                    scope.spawn(move || execute_job_with_retry(root, job, config, objective, tx, cancel, gate))
                 }).collect();
                 // Publish completion events immediately; retain original result order.
                 workers.into_iter().zip(wave).map(|(worker, job)| match worker.join() {
@@ -1747,8 +2032,12 @@ fn execute_batch(
 }
 
 fn execute_computer(
-    args: &Value, config: &Config, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool,
-    activity_id: u64, image: &mut Option<screenshot::Preview>,
+    args: &Value,
+    config: &Config,
+    tx: &mpsc::SyncSender<Event>,
+    cancel: &AtomicBool,
+    activity_id: u64,
+    image: &mut Option<screenshot::Preview>,
 ) -> Result<String, String> {
     if !config.computer_use_enabled || config.semantic.is_some() {
         return Err("Computer Use is disabled or unavailable in this agent mode. Enable it under Settings → Agent.".into());
@@ -5072,21 +5361,150 @@ mod tests {
 
     #[test]
     fn repeated_failed_computer_action_is_blocked_until_new_evidence() {
-        let job = ToolJob { id: "failed-click".into(), name: "computer".into(),
-            args: Ok(json!({"action":"click","monitor":0,"x":25,"y":970})), activity_id: 1 };
+        let job = ToolJob {
+            id: "failed-click".into(),
+            name: "computer".into(),
+            args: Ok(json!({"action":"click","monitor":0,"x":25,"y":970})),
+            activity_id: 1,
+        };
         let mut work = TurnWork::default();
-        work.invalid_computer_actions.insert(TurnWork::key(&job).unwrap(),
-            "outside screenshot bounds 1024x576".into());
+        work.invalid_computer_actions.insert(
+            TurnWork::key(&job).unwrap(),
+            (Some(0), "outside screenshot bounds 1024x576".into()),
+        );
         let repeated = work.repeated_computer_failure(&job).unwrap();
         assert!(repeated.contains("Repeated failed desktop action was not executed"));
         assert!(repeated.contains("1024x576"));
-        let corrected = ToolJob { id: "corrected-click".into(), name: "computer".into(), args: Ok(json!({"action":"click","monitor":0,"x":25,"y":575})), activity_id: 2 };
+        let corrected = ToolJob {
+            id: "corrected-click".into(),
+            name: "computer".into(),
+            args: Ok(json!({"action":"click","monitor":0,"x":25,"y":575})),
+            activity_id: 2,
+        };
         assert!(work.repeated_computer_failure(&corrected).is_none());
-        let screenshot = ToolJob { id: "fresh".into(), name: "computer".into(),
-            args: Ok(json!({"action":"screenshot","monitor":0})), activity_id: 2 };
-        let result = JobResult { message: json!({"content":"Captured monitor 0 (1920x1080 native; 1024x576 screenshot)."}), success: true, image: None };
-        work.observe(std::slice::from_ref(&screenshot), std::slice::from_ref(&result));
+        let screenshot = ToolJob {
+            id: "fresh".into(),
+            name: "computer".into(),
+            args: Ok(json!({"action":"monitors"})),
+            activity_id: 2,
+        };
+        let result = JobResult {
+            message: json!({"content":"Captured monitor 0 (1920x1080 native; 1024x576 screenshot)."}),
+            success: true,
+            image: None,
+        };
+        work.observe(
+            std::slice::from_ref(&screenshot),
+            std::slice::from_ref(&result),
+        );
         assert!(work.invalid_computer_actions.is_empty());
+    }
+
+
+
+    #[test]
+    fn tool_argument_validation_enforces_schema_before_execution() {
+        let definitions = vec![tool(
+            "probe",
+            "Test tool",
+            json!({
+                "path": {"type":"string","minLength":1},
+                "count": {"type":"integer","minimum":1,"maximum":4},
+                "mode": {"type":"string","enum":["fast","safe"]}
+            }),
+            &["path"],
+        )];
+        assert!(validate_tool_arguments(&definitions, "probe", &json!({
+            "path":"src/lib.rs","count":2,"mode":"safe"
+        })).is_ok());
+        assert!(validate_tool_arguments(&definitions, "probe", &json!({
+            "path":"src/lib.rs","count":5
+        })).unwrap_err().contains("at most 4"));
+        assert!(validate_tool_arguments(&definitions, "probe", &json!({
+            "path":"src/lib.rs","extra":true
+        })).unwrap_err().contains("not a supported argument"));
+        assert!(validate_tool_arguments(&definitions, "probe", &json!({
+            "count":2
+        })).unwrap_err().contains("path is required"));
+        assert!(validate_tool_arguments(&definitions, "probe", &json!({
+            "path":42
+        })).unwrap_err().contains("must be string"));
+    }
+
+    #[test]
+    fn duplicate_computer_calls_in_one_batch_are_detected() {
+        let make_job = |id: &str, x: u64| ToolJob {
+            id: id.into(),
+            name: "computer".into(),
+            args: Ok(json!({"action":"click","monitor":1,"x":x,"y":30})),
+            activity_id: 1,
+        };
+        let first = make_job("first", 20);
+        let duplicate = make_job("second", 20);
+        let different = make_job("third", 21);
+        let mut seen = std::collections::HashSet::new();
+        assert!(!TurnWork::duplicate_computer_action(&first, &mut seen));
+        assert!(TurnWork::duplicate_computer_action(&duplicate, &mut seen));
+        assert!(!TurnWork::duplicate_computer_action(&different, &mut seen));
+    }
+
+    #[test]
+    fn desktop_failure_cache_is_invalidated_only_by_matching_evidence() {
+        let failed = |monitor: u64| ToolJob {
+            id: monitor.to_string(),
+            name: "computer".into(),
+            args: Ok(json!({"action":"click","monitor":monitor,"x":20,"y":30})),
+            activity_id: monitor,
+        };
+        let mut work = TurnWork::default();
+        for monitor in [0, 1] {
+            let job = failed(monitor);
+            work.invalid_computer_actions.insert(
+                TurnWork::key(&job).unwrap(),
+                (Some(monitor), "outside screenshot bounds".into()),
+            );
+        }
+        let refreshed = ToolJob {
+            id: "refresh".into(),
+            name: "computer".into(),
+            args: Ok(json!({"action":"screenshot","monitor":0})),
+            activity_id: 3,
+        };
+        work.clear_computer_failures(&refreshed, true);
+        assert!(work.repeated_computer_failure(&failed(0)).is_none());
+        assert!(work.repeated_computer_failure(&failed(1)).is_some());
+    }
+
+    #[test]
+    fn independent_tools_share_a_parallel_wave_but_stateful_tools_do_not() {
+        let root = Path::new(".").canonicalize().unwrap();
+        let jobs = vec![
+            ToolJob { id:"a".into(), name:"calculator".into(), args:Ok(json!({"expression":"1+1"})), activity_id:1 },
+            ToolJob { id:"b".into(), name:"web_search".into(), args:Ok(json!({"query":"rust"})), activity_id:2 },
+            ToolJob { id:"c".into(), name:"web_find".into(), args:Ok(json!({"id":1,"query":"Rust"})), activity_id:3 },
+            ToolJob { id:"d".into(), name:"current_time".into(), args:Ok(json!({})), activity_id:4 },
+        ];
+        assert_eq!(wave_end(&root, &jobs, 0, 4), 2);
+        assert_eq!(wave_end(&root, &jobs, 2, 4), 3);
+    }
+
+    #[test]
+    fn transient_retries_are_limited_to_idempotent_remote_reads() {
+        assert!(retryable_read_tool("web_search", "Error: HTTP 503 temporarily unavailable"));
+        assert!(retryable_read_tool("web_open", "Error: request timed out"));
+        assert!(!retryable_read_tool("run_command", "Error: connection reset"));
+        assert!(!retryable_read_tool("write_file", "Error: HTTP 503"));
+        assert!(!retryable_read_tool("web_search", "Error: invalid query"));
+        assert_eq!(tool_error_category("request timed out"), "timeout");
+        assert_eq!(tool_error_category("HTTP 503 unavailable"), "transient");
+        assert_eq!(tool_error_category("path does not exist"), "not_found");
+        assert_eq!(tool_error_category("user denied approval"), "permission");
+    }
+
+    #[test]
+    fn call_and_deadline_budgets_are_finite() {
+        assert_eq!(MAX_TOOL_CALLS_PER_TURN, 128);
+        assert_eq!(MAX_TASK_DURATION, Duration::from_secs(1800));
     }
 
     #[test]

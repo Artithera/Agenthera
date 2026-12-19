@@ -375,7 +375,12 @@ fn monitor_report(monitors: &[Monitor]) -> String {
     monitors.iter().map(Monitor::description).collect::<Vec<_>>().join("\n")
 }
 
-fn map_image_point(monitor: &Monitor, image_size: (u32, u32), x: i32, y: i32) -> Result<(i32, i32), String> {
+fn map_image_point(
+    monitor: &Monitor,
+    image_size: (u32, u32),
+    x: i32,
+    y: i32,
+) -> Result<(i32, i32), String> {
     if image_size.0 == 0 || image_size.1 == 0 || monitor.width <= 0 || monitor.height <= 0 {
         return Err("Monitor or screenshot dimensions are invalid.".into());
     }
@@ -966,7 +971,15 @@ mod tests {
 
     #[test]
     fn out_of_bounds_error_distinguishes_screenshot_and_native_coordinates() {
-        let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        let monitor = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
         let error = map_image_point(&monitor, (1024, 576), 25, 970).unwrap_err();
         assert!(error.contains("screenshot bounds 1024x576"));
         assert!(error.contains("valid x=0..1023, y=0..575"));
