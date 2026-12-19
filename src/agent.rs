@@ -622,7 +622,10 @@ mod computer_tool_tests {
         assert!(instructions.contains("then use click_target"));
         assert!(instructions.contains("complete visible rectangle as bounds"));
         assert!(instructions.contains("isolated app client area"));
-        assert!(parameters["reset"]["description"].as_str().unwrap().contains("full selected monitor or application viewport"));
+        assert!(parameters["reset"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("full selected monitor or application viewport"));
         assert!(instructions.contains("Verify the expected UI state change after every action"));
         assert!(instructions.contains("fresh UI Automation IDs"));
         assert!(instructions.contains("visual coordinates"));
@@ -5857,7 +5860,9 @@ mod tests {
         assert!(description.contains("per-monitor DPI awareness"));
         assert!(description.contains("one orientation composite"));
         assert!(description.contains("composite is for inspection only"));
-        assert!(description.contains("single-display screenshot, also attached at 25% of native width and height"));
+        assert!(description.contains(
+            "single-display screenshot, also attached at 25% of native width and height"
+        ));
         assert!(description.contains("Omit monitor only for"));
         assert!(description.contains("windows/window"));
         assert!(description.contains("windows/window"));
@@ -5878,10 +5883,22 @@ mod tests {
         assert_eq!(schema["settle_ms"]["maximum"], 5000);
         assert!(schema["settle_ms"]["description"].as_str().unwrap().contains("800"));
         assert_eq!(schema["refresh"]["type"], "boolean");
-        assert!(schema["reset"]["description"].as_str().unwrap().contains("attach it at 25% of native width and height"));
-        assert!(schema["x"]["description"].as_str().unwrap().contains("Required with y for scroll"));
-        assert!(schema["y"]["description"].as_str().unwrap().contains("Required with x for scroll"));
-        assert!(schema["direction"]["description"].as_str().unwrap().contains("intended scrollable surface"));
+        assert!(schema["reset"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("attach it at 25% of native width and height"));
+        assert!(schema["x"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Required with y for scroll"));
+        assert!(schema["y"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Required with x for scroll"));
+        assert!(schema["direction"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("intended scrollable surface"));
         assert!(description.contains("verify the page title, selected entity and settings scope"));
     }
     #[test]
