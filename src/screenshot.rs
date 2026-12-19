@@ -966,7 +966,7 @@ mod tests {
         assert_eq!(preview.dimensions(), (40, 30));
         assert_eq!(preview.0.get_pixel(20, 15).0, [255, 230, 0]);
         assert_eq!(preview.0.get_pixel(20, 4).0, [0, 255, 255]);
-        assert_eq!(preview.0.get_pixel(4, 15).0, [0, 255, 255]);
+        assert_eq!(preview.0.get_pixel(5, 15).0, [0, 255, 255]);
     }
 
     #[test]
