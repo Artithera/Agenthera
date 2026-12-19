@@ -1607,8 +1607,6 @@ impl Agenthera {
                                                             if let Some(footer) = footer { muted(ui, footer); }
                                                         } else if patching && tool.success {
                                                             plain_output(ui, "result", patch_result_summary(output));
-                                                        } else if editing && tool.success {
-                                                            plain_output(ui, "result", output);
                                                         } else { plain_output(ui, "result", output); }
                                                     }
                                                 });
