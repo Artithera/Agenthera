@@ -626,6 +626,7 @@ impl Agenthera {
         let previous = self.ide.editor.selected_path().map(Path::to_path_buf);
         let width = if ui.ctx().content_rect().width() < 1250.0 { 360.0 } else { 480.0 };
         egui::Panel::right("workspace_editor")
+            .resizable(true)
             .default_size(width)
             .size_range(320.0..=850.0)
             .frame(
