@@ -2003,6 +2003,12 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) -> Option<egui:
         });
     });
     muted(ui, tool.screenshot_vision.as_deref().unwrap_or("Model image delivery not recorded."));
+    if open_in_editor {
+        if let Some(image) = &tool.computer_image {
+            return Some(image.clone());
+        }
+        return tool.screenshot_artifact.as_ref().and_then(|artifact| artifact.color_image().ok());
+    }
     let original = Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
     let scale = (ui.available_width().max(1.0) / original.x).min(720.0 / original.y).min(1.0);
     let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
@@ -2026,12 +2032,6 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) -> Option<egui:
     }
     if let Some(texture) = &tool.screenshot {
         ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-    }
-    if open_in_editor {
-        if let Some(image) = &tool.computer_image {
-            return Some(image.clone());
-        }
-        return tool.screenshot_artifact.as_ref().and_then(|artifact| artifact.color_image().ok());
     }
     None
 }
@@ -3577,8 +3577,10 @@ mod activity_tests {
         chat.start_tool(12, "Computer: click".into(), expected.into());
         assert_eq!(chat.messages[0].text, expected);
         let saved = serde_json::to_string(&chat).unwrap();
-        assert!(saved.contains(r#""x":420"#));
-        assert!(saved.contains(r#""y":280"#));
+        let restored: Session = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.messages[0].text, expected);
+        assert!(restored.messages[0].text.contains(r#""x":420"#));
+        assert!(restored.messages[0].text.contains(r#""y":280"#));
         assert!(!saved.contains("[Desktop action arguments hidden]"));
     }
 
