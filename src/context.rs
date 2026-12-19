@@ -816,6 +816,71 @@ mod tests {
         }
     }
 
+    fn test_embedding(text: &str) -> Vec<f32> {
+        let mut vector = vec![0.0f32; 64];
+        for word in text.split(|character: char| !character.is_alphanumeric()) {
+            if word.chars().count() < 2 { continue; }
+            let normalized = word.to_lowercase();
+            let hash = blake3::hash(normalized.as_bytes());
+            let bytes = hash.as_bytes();
+            let slot = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize % vector.len();
+            let sign = if bytes[8] & 1 == 0 { 1.0 } else { -1.0 };
+            vector[slot] += sign;
+        }
+        let norm = vector.iter().map(|value| (*value as f64).powi(2)).sum::<f64>().sqrt();
+        if norm > f64::EPSILON {
+            for value in &mut vector { *value = (*value as f64 / norm) as f32; }
+        }
+        vector
+    }
+
+    fn mock_embedding_server(requests: usize) -> (EmbeddingConfig, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                drop(reader);
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let inputs = request["input"].as_array().unwrap();
+                let data: Vec<_> = inputs.iter().enumerate().map(|(index, input)| json!({
+                    "index": index,
+                    "embedding": test_embedding(input.as_str().unwrap())
+                })).collect();
+                let payload = json!({"data":data}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                ).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (
+            EmbeddingConfig {
+                endpoint,
+                model: "test-embedding-model".into(),
+                api_key: None,
+            },
+            worker,
+        )
+    }
+
     #[test]
     fn archiving_preserves_complete_history_and_only_retains_current_prompt() {
         let root = temp_workspace();
@@ -831,7 +896,8 @@ mod tests {
             json!({"role":"tool","tool_call_id":"read-1","content":"[Source revision: abc123]\n12|fn main() {}"}),
         ];
         let original = messages.clone();
-        let mut context = Context::new_for_chat(4096, &messages, None, Some(&root), Some(id.clone()));
+        let (embedding, server) = mock_embedding_server(1);
+        let mut context = Context::new_for_chat_with_embedding(4096, &messages, None, Some(&root), Some(id.clone()), Some(embedding.clone()));
         context.request_archive();
         let tools = vec![json!({"definition":"available tool"})];
         let result = context.prepare(&mut messages, &tools, Some(512), 0).unwrap();
@@ -851,6 +917,11 @@ mod tests {
         assert!(saved.contains("src/main.rs"));
         assert!(saved.contains("[Source revision: abc123]"));
         assert!(saved.contains("fn main() {}"));
+        let vector_path = root.join(".agenthera/contexts").join(&id.chat_id).join("vectors.json");
+        let vector_db: VectorDatabase = serde_json::from_slice(&fs::read(vector_path).unwrap()).unwrap();
+        assert!(!vector_db.records.is_empty());
+        assert_eq!(vector_db.provider, embedding.provider());
+        server.join().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -864,7 +935,8 @@ mod tests {
             json!({"role":"user","content":"Initial objective"}),
             json!({"role":"assistant","content":"The important architecture decision was to use a bounded worker pool."}),
         ];
-        let mut context = Context::new_for_chat(4096, &messages, None, Some(&root), Some(id.clone()));
+        let (embedding, server) = mock_embedding_server(3);
+        let mut context = Context::new_for_chat_with_embedding(4096, &messages, None, Some(&root), Some(id.clone()), Some(embedding.clone()));
         context.request_archive();
         context.prepare(&mut messages, &[], Some(512), 0).unwrap();
         let expected = format!(".agenthera/contexts/{}/context1-a-sample-chat-improve-agenthera.md", id.chat_id);
@@ -881,9 +953,11 @@ mod tests {
             &root,
             Some(&id.chat_id),
             &json!({"query":"bounded worker pool architecture decision","limit":4}),
+            &embedding,
         ).unwrap();
         assert!(results.contains("context1-a-sample-chat-improve-agenthera.md"));
         assert!(results.contains("bounded worker pool"));
+        server.join().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -897,7 +971,8 @@ mod tests {
             json!({"role":"user","content":"Objective"}),
             json!({"role":"assistant","content":"A specific detail: native coordinates use physical pixels."}),
         ];
-        let mut context = Context::new_for_chat(4096, &messages, None, Some(&root), Some(id.clone()));
+        let (embedding, server) = mock_embedding_server(1);
+        let mut context = Context::new_for_chat_with_embedding(4096, &messages, None, Some(&root), Some(id.clone()), Some(embedding.clone()));
         context.request_archive();
         context.prepare(&mut messages, &[], Some(512), 0).unwrap();
         let archive = Path::new(context.last_archive().unwrap())
@@ -911,6 +986,7 @@ mod tests {
         assert!(result.contains("native coordinates use physical pixels"));
         let other = crate::history::new_id();
         assert!(read_archive_range(&root, Some(&other), &json!({"archive":archive}), 4096).is_err());
+        server.join().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -926,10 +1002,12 @@ mod tests {
         ];
         let original = messages.clone();
         let tools = vec![json!({"schema":"x".repeat(24_000)})];
-        let mut context = Context::new_for_chat(4096, &messages, None, Some(&root), Some(id.clone()));
+        let (embedding, server) = mock_embedding_server(1);
+        let mut context = Context::new_for_chat_with_embedding(4096, &messages, None, Some(&root), Some(id.clone()), Some(embedding.clone()));
         assert!(context.prepare(&mut messages, &tools, Some(512), 0).is_err());
         assert_eq!(messages, original);
         assert!(archive_guidance(&root, Some(&id.chat_id)).is_some());
+        server.join().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
