@@ -302,6 +302,7 @@ fn live_edit_cancels_while_waiting_for_model_headers() {
     let file = root.join("example.rs");
     fs::write(&file, "old\n").unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let config = Config {
         endpoint: format!("http://{}", listener.local_addr().unwrap()),
         ..Config::default()
@@ -309,7 +310,19 @@ fn live_edit_cancels_while_waiting_for_model_headers() {
     let (accepted, connection) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
-        let (socket, _) = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (socket, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("mock model did not receive the cancellation test request: {error}"),
+            }
+        };
         accepted.send(()).unwrap();
         let _ = released.recv_timeout(Duration::from_secs(5));
         drop(socket);
@@ -318,11 +331,12 @@ fn live_edit_cancels_while_waiting_for_model_headers() {
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
     let worker = thread::spawn(move || {
+        let instruction = "Rewrite the entire file to replace old";
         live_edit_file(
             &root,
-            &json!({"path":"example.rs","instruction":"Change old","strategy":"full"}),
+            &json!({"path":"example.rs","instruction":instruction,"strategy":"full"}),
             &config,
-            "Change old",
+            instruction,
             LiveEditControl {
                 tx: &tx,
                 cancel: &stop,
