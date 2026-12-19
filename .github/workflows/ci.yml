@@ -79,4 +79,4 @@ jobs:
         run: cargo +stable test --locked
 
       - name: Check application
-        run: cargo +stable check --locked --bin agenthera
+        run: cargo +stable check --locked --bin agenthera -- -D warnings -A dead_code
