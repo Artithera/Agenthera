@@ -37,6 +37,7 @@ struct Monitor {
     primary: bool,
     dpi_x: u32,
     dpi_y: u32,
+}
 
 impl Monitor {
     fn is_virtual_desktop_overview(&self) -> bool {
@@ -2806,8 +2807,8 @@ fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
                 monitors.push(Monitor {
                     index: 0, name, x: item.x, y: item.y,
                     width: item.width, height: item.height, primary: item.primary != 0,
-                    dpi_x: 96,
-                    dpi_y: 96,
+                    dpi_x: approximate_x11_dpi(item.width, item.mm_width),
+                    dpi_y: approximate_x11_dpi(item.height, item.mm_height),
                 });
             }
             XRRFreeMonitors(raw);
@@ -4172,7 +4173,7 @@ mod tests {
             height: 800,
             minimized: false,
         };
-        let target = window_monitor(&window);
+        let target = window_monitor(&window, &[]);
         let region = CaptureRegion::full(&target).unwrap();
         let image_size = region.image_size(&target);
         let desktop_origin = (0, 0);
