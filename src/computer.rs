@@ -707,7 +707,7 @@ fn map_view_image_point(
         return Err("Monitor or screenshot dimensions are invalid.".into());
     }
     if x < 0 || y < 0 || x as u32 >= image_size.0 || y as u32 >= image_size.1 {
-        return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} viewport screenshot bounds {}x{} (valid x=0..{}, y=0..{}). Viewport native offset is ({}, {}) with size {}x{} inside monitor {}x{}. No desktop input was sent. Reinspect the latest screenshot and use its pixel coordinates.",monitor.index,image_size.0,image_size.1,image_size.0-1,image_size.1-1,region.x,region.y,region.width,region.height,monitor.width,monitor.height));
+        return Err(format!("Screenshot coordinates ({x}, {y}) are outside monitor {} viewport screenshot bounds {}x{} (valid x=0..{}, y=0..{}). Native resolution is {}x{}; viewport native offset is ({}, {}) with size {}x{}. No desktop input was sent. Reinspect the latest screenshot and use its pixel coordinates.",monitor.index,image_size.0,image_size.1,image_size.0-1,image_size.1-1,monitor.width,monitor.height,region.x,region.y,region.width,region.height));
     }
     let native_x =
         ((i64::from(x) * 2 + 1) * i64::from(region.width) / (2 * i64::from(image_size.0))) as i32;
