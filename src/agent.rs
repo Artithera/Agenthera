@@ -458,7 +458,7 @@ mod computer_tool_tests {
         assert_eq!(parameters["reset"]["type"], "boolean");
         let instructions = definition["function"]["description"].as_str().unwrap();
         assert!(instructions.contains("stable full target screenshot frame"));
-        assert!(instructions.contains("Zoom never changes the coordinate frame"));
+        assert!(instructions.contains("Zoom never changes the pointer coordinate frame"));
         assert!(instructions.contains("application window"));
         assert!(instructions.contains("reset:true"));
     }
