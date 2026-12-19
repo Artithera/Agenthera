@@ -1888,10 +1888,10 @@ fn resolve_accessible_target(
     if matches.len() != 1 {
         return Err("The selected UI element changed before its native action. Refresh action=targets and select it again.".into());
     }
+    // The native action may itself change the element's accessible name or
+    // state (for example, TogglePattern); the pre-action identity check is the
+    // safety boundary, so do not misreport a successful action as stale after it.
     let target = matches.into_iter().next().ok_or("The UI Automation target disappeared before its action.")?;
-    if !signature_matches(&target) {
-        return Err("The selected UI element identity changed during its native action. Refresh action=targets.".into());
-    }
     Ok(target)
 }
 
