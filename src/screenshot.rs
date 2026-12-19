@@ -76,20 +76,56 @@ pub struct Preview(RgbImage);
 
 impl Preview {
     pub(crate) fn scaled_resolution(width: u32, height: u32) -> (u32, u32) {
-        if width == 0 || height == 0 { return (width, height); }
-        let scale = (1024.0 / width as f32).min(768.0 / height as f32).min(1.0);
+        Self::scaled_resolution_within(width, height, 1024, 768)
+    }
+
+    pub(crate) fn scaled_monitor_resolution(width: u32, height: u32) -> (u32, u32) {
+        Self::scaled_resolution_within(width, height, 1280, 720)
+    }
+
+    fn scaled_resolution_within(
+        width: u32,
+        height: u32,
+        max_width: u32,
+        max_height: u32,
+    ) -> (u32, u32) {
+        if width == 0 || height == 0 {
+            return (width, height);
+        }
+        let scale = (max_width as f32 / width as f32)
+            .min(max_height as f32 / height as f32)
+            .min(1.0);
         (
             (width as f32 * scale).round().max(1.0) as u32,
             (height as f32 * scale).round().max(1.0) as u32,
         )
     }
 
+    fn resize_to(image: RgbImage, dimensions: (u32, u32)) -> Self {
+        if image.dimensions() == dimensions {
+            Self(image)
+        } else {
+            Self(image::imageops::resize(
+                &image,
+                dimensions.0,
+                dimensions.1,
+                image::imageops::FilterType::Triangle,
+            ))
+        }
+    }
+
     pub(crate) fn from_rgb(image: RgbImage) -> Self {
-        let (width, height) = image.dimensions();
-        let (scaled_width, scaled_height) = Self::scaled_resolution(width, height);
-        if scaled_width != width || scaled_height != height {
-            Self(image::imageops::resize(&image, scaled_width, scaled_height, image::imageops::FilterType::Triangle))
-        } else { Self(image) }
+        let dimensions = Self::scaled_resolution(image.width(), image.height());
+        Self::resize_to(image, dimensions)
+    }
+
+    pub(crate) fn from_rgb_monitor(image: RgbImage) -> Self {
+        let dimensions = Self::scaled_monitor_resolution(image.width(), image.height());
+        Self::resize_to(image, dimensions)
+    }
+
+    pub(crate) fn from_rgb_native(image: RgbImage) -> Self {
+        Self(image)
     }
 
     pub(crate) fn dimensions(&self) -> (u32, u32) {
@@ -885,6 +921,22 @@ mod tests {
         assert_eq!(Preview::scaled_resolution(1920, 1080), (1024, 576));
         assert_eq!(Preview::scaled_resolution(1280, 720), (1024, 576));
         assert_eq!(Preview::scaled_resolution(800, 600), (800, 600));
+    }
+
+    #[test]
+    fn monitor_previews_fit_within_1280_by_720_without_upscaling() {
+        assert_eq!(Preview::scaled_monitor_resolution(3840, 2160), (1280, 720));
+        assert_eq!(Preview::scaled_monitor_resolution(1920, 1080), (1280, 720));
+        assert_eq!(Preview::scaled_monitor_resolution(1080, 1920), (405, 720));
+        assert_eq!(Preview::scaled_monitor_resolution(800, 600), (800, 600));
+        let preview = Preview::from_rgb_monitor(image::RgbImage::new(1920, 1080));
+        assert_eq!(preview.dimensions(), (1280, 720));
+    }
+
+    #[test]
+    fn native_application_preview_keeps_the_captured_dimensions() {
+        let preview = Preview::from_rgb_native(image::RgbImage::new(1920, 1080));
+        assert_eq!(preview.dimensions(), (1920, 1080));
     }
 
     #[test]
