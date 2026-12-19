@@ -23,7 +23,7 @@ pub fn schema() -> Value {
     let size = json!({"type":"integer","minimum":1,"maximum":4096});
     let offset = json!({"type":"integer","minimum":0});
     json!({
-        "path":{"type":"string","default":"index.html","description":"Existing HTML input path; never an image/output path. Defaults to index.html."}, "expect_text":{"type":"string","minLength":1,"maxLength":256,"description":"Optional visible literal text anywhere in the document, even below viewport. Newline-separated phrases are independent checks. Do not use HTML tag names or source markup. Case/whitespace normalized. Omit for visual checks."},
+        "path":{"type":"string","default":"index.html","description":"Existing HTML input path; never an image/output path. Defaults to index.html."}, "expect_text":{"type":"string","minLength":1,"maxLength":256,"description":"Optional visible literal text anywhere in the document, even below viewport. Put each independent phrase on its own line using literal newlines (example: Goby\\nAbout Me\\nProjects). A single-line value is one contiguous phrase, not a list of words. Do not use HTML tag names or source markup. Case/whitespace normalized. Omit for visual-only checks."},
         "width":{"type":"integer","minimum":320,"maximum":2560,"default":1280},
         "height":{"type":"integer","minimum":240,"maximum":4096,"default":800},
         "scroll_y":offset,
@@ -556,7 +556,12 @@ impl Options {
             let missing: Vec<_> = metrics.missing_text_indices.iter().filter_map(|&i| phrases.get(i)).collect();
             let detail = if missing.is_empty() { format!("{expected:?}") }
                 else { missing.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ") };
-            Err(format!("Screenshot captured; rendered text assertion failed: expected text missing: {detail}. Other phrases may have matched. Checked the entire rendered document ({} characters of visible text, not source file bytes). Check the assertion itself before editing; HTML tag names are not visible text. Scrolling does not change this assertion unless the page loads content on scroll. {info}", metrics.text_chars))
+            let phrase_guidance = if expected.lines().count() <= 1 {
+                " The expect_text value contained no newline, so the full value was checked as one contiguous phrase. To check multiple independent labels, put each label on its own line (for example: Goby\\nAbout Me\\nProjects). This failure alone does not establish that each word or label is missing."
+            } else {
+                " Each nonempty line is checked as an independent phrase; correct only the missing phrases."
+            };
+            Err(format!("Screenshot captured; rendered text assertion failed: expected text missing: {detail}. Other phrases may have matched. Checked the entire rendered document ({} characters of visible text, not source file bytes).{phrase_guidance} Check the assertion against the attached screenshot before changing page content; HTML tag names are not visible text. Scrolling does not change this assertion unless the page loads content on scroll. {info}", metrics.text_chars))
         } else if !self.allow_horizontal_overflow && metrics.width.saturating_sub(self.width) > 2 {
             Err(format!("Screenshot captured; unintended horizontal overflow. Constrain oversized images and elements to their containers; allow_horizontal_overflow is only for intentionally wide pages. {info}"))
         } else {
@@ -1282,6 +1287,8 @@ mod tests {
         assert!(error.contains("Screenshot captured; rendered text assertion failed"));
         assert!(error.contains("text missing: \"Welcome\""));
         assert!(error.contains("100 characters"));
+        assert!(error.contains("one contiguous phrase"));
+        assert!(error.contains("put each label on its own line"));
         assert_eq!(mismatch.preview.0.dimensions(), (320, 240));
         page.metrics.as_mut().unwrap().matched = true;
         page.missing = 1;
