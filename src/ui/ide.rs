@@ -1047,7 +1047,7 @@ impl Editor {
             });
         }
         if let Tab::Image(image) = &mut self.tabs[index] {
-            let [width, height] = image.image.size;
+            let [width, height] = image.image.size();
             ui.horizontal(|ui| {
                 icon(ui, Glyph::Layers, 15.0, MUTED);
                 ui.label(RichText::new(&image.title).size(13.0).color(MUTED));
@@ -1448,13 +1448,13 @@ mod tests {
         assert_eq!(editor.selected_path(), None);
         assert!(!editor.dirty());
         assert!(matches!(editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
-            if tab.id == 41 && tab.title == "Screenshot 41.png" && tab.image.size == [2, 3]));
+            if tab.id == 41 && tab.title == "Screenshot 41.png" && tab.image.size() == [2, 3]));
 
         let replacement = egui::ColorImage::new([4, 2], vec![Color32::BLACK; 8]);
         editor.open_image(41, "Screenshot 41.png".into(), replacement);
         assert_eq!(editor.tab_count(), initial_count + 1);
         assert!(matches!(editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
-            if tab.id == 41 && tab.image.size == [4, 2] && tab.texture.is_none()));
+            if tab.id == 41 && tab.image.size() == [4, 2] && tab.texture.is_none()));
     }
 
     #[test]
