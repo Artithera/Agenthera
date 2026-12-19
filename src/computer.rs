@@ -771,8 +771,8 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     let mut view_rectangle = None;
     let report = match action {
         "monitors" => format!(
-            "Detected {} active display monitor(s). The attached image is a full native-resolution screenshot of monitor {}. Inspect the entire screen before choosing an application window. The primary display is selected by default; on multi-display systems, pass monitor: N explicitly on every subsequent screenshot and input action. Call action=monitors with a different monitor index to inspect another display. Coordinates are exact pixels in the attached screenshot, not global desktop coordinates.\n{}",
-            monitors.len(), monitor.index, monitor_report(&monitors)
+            "Captured monitor {} at full native resolution. This image replaces the previous Computer Use capture set. Inspect the entire screen before choosing a target. On multi-display systems, pass monitor: N explicitly on subsequent screenshot, view and input actions to keep targeting the intended display. Call action=monitors with a different monitor index to inspect another display. Coordinates are exact pixels in this image, not global desktop coordinates.\n{}",
+            monitor.index, monitor_report(&monitors)
         ),
         "overview" => {
             let (width, height) = virtual_desktop_size()?;
