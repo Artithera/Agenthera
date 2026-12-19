@@ -534,7 +534,7 @@ struct Live { id: u64, elapsed: f64, tokens: u64, rate: f64, context: u64, read:
 struct View {
     rules: Arc<Rules>, state: Arc<State>, armed: bool, ready: bool, live: Option<Live>, notice: String,
 }
-enum Command { Connection(Option<Config>), Arm(bool), Reload, Save(Rule), Remove(String), Run(String), Cancel(u64), Apply(u64), Reject(u64), Recover(u64), Shutdown }
+enum Command { Connection(Option<Box<Config>>), Arm(bool), Reload, Save(Rule), Remove(String), Run(String), Cancel(u64), Apply(u64), Reject(u64), Recover(u64), Shutdown }
 fn enqueue(store: &Store, state: &mut State, rule: &Rule, reason: &str, context: Context) -> Result<(), String> {
     if state.jobs.iter().any(|j| j.rule == rule.id && j.status.open()) { return Ok(()); }
     while state.jobs.len() >= MAX_JOBS {
@@ -588,7 +588,7 @@ fn worker(root: PathBuf, gate: Arc<AtomicBool>, rx: mpsc::Receiver<Command>, vie
         for command in commands {
             let outcome: Result<(), String> = (|| {
                 match command {
-                    Command::Connection(c) => connection = c,
+                    Command::Connection(c) => connection = c.map(|config| *config),
                     Command::Arm(value) => { armed = value; dirty.store(true, Ordering::Relaxed); notice = if value { "Automatic rules enabled for this application session.".into() } else { "Automatic triggers paused.".into() }; }
                     Command::Reload => {
                         rules = store.load_rules()?; armed = false;
@@ -836,7 +836,7 @@ impl Engine {
     }
     pub fn poll(&mut self, config: Option<Config>) {
         if self.connection_at.elapsed() >= Duration::from_millis(750) {
-            if let Some(tx) = &self.tx { let _ = tx.try_send(Command::Connection(config)); }
+            if let Some(tx) = &self.tx { let _ = tx.try_send(Command::Connection(config.map(Box::new))); }
             self.connection_at = Instant::now();
         }
     }
