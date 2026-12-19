@@ -619,7 +619,7 @@ mod computer_tool_tests {
         assert!(instructions.contains("complete visible rectangle as bounds"));
         assert!(instructions.contains("isolated app client area"));
         assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
-        assert!(instructions.contains("Verify the expected UI state change"));
+        assert!(instructions.contains("Verify the expected state change after each action"));
         assert!(instructions.contains("fresh UI Automation inventory"));
         assert!(instructions.contains("visual coordinates"));
         assert!(instructions.contains("exact target_id"));
@@ -631,11 +631,11 @@ mod computer_tool_tests {
             .as_str()
             .unwrap()
             .contains("With a rectangle, y is its top-left edge"));
-        assert!(instructions.contains("not an independent screenshot-alignment"));
+        assert!(instructions.contains("inspect it and use the new ID before the next action"));
         assert!(instructions.contains("screenshot_id"));
         assert!(instructions.contains("expires after 30 seconds"));
         assert!(instructions.contains("confidence >= 0.65"));
-        assert!(instructions.contains("do not multiply by Windows scaling a second time"));
+        assert!(instructions.contains("do not multiply by display scaling"));
     }
 }
 
