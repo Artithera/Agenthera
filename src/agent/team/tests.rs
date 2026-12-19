@@ -85,7 +85,7 @@ fn mock_embeddings() -> (String, thread::JoinHandle<()>) {
         let body = json!({"data":data}).to_string();
         write!(
             socket,
-            "HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{body}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ).unwrap();
     });
