@@ -1075,7 +1075,7 @@ impl Editor {
             return None;
         }
         let mut decision = None;
-        let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow, mut live_follow_reanchor, mut live_follow_offset) =
+        let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow, mut live_follow_reanchor, live_follow_offset) =
             match &mut self.tabs[index] {
                 Tab::Live(live) => {
                     let id = live.id;
@@ -1134,8 +1134,8 @@ impl Editor {
                     if let Some(follow) = live_follow.as_deref_mut() {
                         let response = ui.checkbox(follow, "Follow");
                         if response.changed() && *follow {
-                            if let Some(reanchor) = live_follow_reanchor.as_deref_mut() {
-                                *reanchor = true;
+                            if let Some(reanchor) = live_follow_reanchor.as_mut() {
+                                **reanchor = true;
                             }
                         }
                     }
@@ -1192,8 +1192,8 @@ impl Editor {
             if let Some(follow) = live_follow.as_deref_mut() {
                 *follow = false;
             }
-            if let Some(reanchor) = live_follow_reanchor.as_deref_mut() {
-                *reanchor = false;
+            if let Some(reanchor) = live_follow_reanchor.as_mut() {
+                **reanchor = false;
             }
         }
         let follow = live_status == Some(Status::Generating)
@@ -1255,12 +1255,12 @@ impl Editor {
             scroll_output.content_size.y,
             scroll_output.inner_rect.height(),
         );
-        if let Some(offset) = live_follow_offset.as_deref_mut() {
+        if let Some(offset) = live_follow_offset {
             *offset = bottom_offset;
         }
         if follow {
-            if let Some(reanchor) = live_follow_reanchor.as_deref_mut() {
-                *reanchor = !is_at_scroll_bottom(
+            if let Some(reanchor) = live_follow_reanchor.as_mut() {
+                **reanchor = !is_at_scroll_bottom(
                     scroll_output.state.clamped_offset().y,
                     scroll_output.content_size.y,
                     scroll_output.inner_rect.height(),
