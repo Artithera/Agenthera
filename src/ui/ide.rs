@@ -324,7 +324,6 @@ impl Default for Workspace {
         let mut tools = crate::agent::tool_catalog();
         let order = [
             "read_file",
-            "apply_anchored",
             "search_files",
             "run_command",
             "computer",
@@ -510,6 +509,10 @@ fn should_pause_follow(scroll_delta_y: f32, pointer: Option<egui::Pos2>, viewpor
 
 fn follow_scroll_target(follow: bool, reanchor: bool, last_bottom: f32) -> Option<f32> {
     (follow && reanchor).then_some(last_bottom.max(0.0))
+}
+
+fn follow_sticks_to_bottom(follow: bool, reanchor: bool) -> bool {
+    follow && !reanchor
 }
 
 fn max_scroll_offset(content_height: f32, viewport_height: f32) -> f32 {
@@ -1219,7 +1222,7 @@ impl Editor {
                 } else {
                     match status {
                         Status::Generating => "Agent editing",
-                        Status::Ready => "Awaiting approval",
+                        Status::Ready => "Ready",
                         Status::Approved => "Saving",
                         Status::Committed => "Saved",
                         Status::Unchanged => "Unchanged",
@@ -1315,7 +1318,7 @@ impl Editor {
         let scroll_area = egui::ScrollArea::both()
             .id_salt(("source", &file.path))
             .auto_shrink([false, false])
-            .stick_to_bottom(follow);
+            .stick_to_bottom(follow_sticks_to_bottom(follow, reanchor));
         let scroll_area = if let Some(offset) = follow_scroll_target(follow, reanchor, last_bottom) {
             scroll_area.vertical_scroll_offset(offset)
         } else {
@@ -1411,6 +1414,9 @@ mod tests {
 
         assert_eq!(follow_scroll_target(true, false, new_bottom), None);
         assert_eq!(follow_scroll_target(false, true, new_bottom), None);
+        assert!(!follow_sticks_to_bottom(true, true));
+        assert!(follow_sticks_to_bottom(true, false));
+        assert!(!follow_sticks_to_bottom(false, false));
     }
 
     #[test]

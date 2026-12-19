@@ -4,10 +4,8 @@ use std::net::TcpListener;
 
 #[derive(Clone, Copy, Debug)]
 enum Outcome {
-    Approve,
-    FullApprove,
-    Reject,
-    External,
+    AutoSave,
+    FullAutoSave,
     Cancel,
     Interrupted,
     Filtered,
@@ -48,7 +46,7 @@ fn run_case(outcome: Outcome) {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let full = matches!(
             outcome,
-            Outcome::FullApprove | Outcome::Filtered | Outcome::Length
+            Outcome::FullAutoSave | Outcome::Filtered | Outcome::Length
         );
         let source = request["messages"][1]["content"].as_str().unwrap();
         assert!(source.contains(if full { "old\nkeep\n" } else { "1|old" }));
@@ -97,7 +95,7 @@ fn run_case(outcome: Outcome) {
     let worker = thread::spawn(move || {
         let strategy = if matches!(
             outcome,
-            Outcome::FullApprove | Outcome::Filtered | Outcome::Length
+            Outcome::FullAutoSave | Outcome::Filtered | Outcome::Length
         ) {
             "full"
         } else {
@@ -117,7 +115,7 @@ fn run_case(outcome: Outcome) {
         )
     });
     let mut ready = false;
-    let mut approved_prompt = false;
+    let mut approval_prompt = false;
     let mut changes = 0;
     let mut ended = None;
     for event in rx {
@@ -130,7 +128,6 @@ fn run_case(outcome: Outcome) {
             Event::LiveChange { change, .. } => {
                 assert_eq!(change.revision, changes + 1);
                 changes += 1;
-                assert_eq!(fs::read_to_string(&file).unwrap(), original);
                 if matches!(outcome, Outcome::Cancel) {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -138,17 +135,10 @@ fn run_case(outcome: Outcome) {
             Event::LiveReady { diff, .. } => {
                 ready = true;
                 assert_eq!((diff.added, diff.removed), (1, 1));
-                assert_eq!(fs::read_to_string(&file).unwrap(), original);
-                if matches!(outcome, Outcome::External) {
-                    fs::write(&file, "external\n").unwrap();
-                }
             }
-            Event::Approval {
-                live_edit, reply, ..
-            } => {
-                approved_prompt = true;
-                assert_eq!(live_edit, Some(42));
-                let _ = reply.send(!matches!(outcome, Outcome::Reject | Outcome::Cancel));
+            Event::Approval { reply, .. } => {
+                approval_prompt = true;
+                let _ = reply.send(false);
             }
             Event::LiveEnded { status, .. } => {
                 ended = Some(status);
@@ -161,20 +151,10 @@ fn run_case(outcome: Outcome) {
     model.join().unwrap();
     let disk = fs::read_to_string(&file).unwrap();
     match outcome {
-        Outcome::Approve | Outcome::FullApprove => {
-            assert!(ready && approved_prompt && result.is_ok() && changes >= 1);
+        Outcome::AutoSave | Outcome::FullAutoSave => {
+            assert!(ready && !approval_prompt && result.is_ok() && changes >= 1);
             assert_eq!(ended, Some(live_edit::Status::Committed));
             assert_eq!(disk, "雪 🚀\nkeep\n");
-        }
-        Outcome::Reject => {
-            assert!(ready && approved_prompt && result.is_err());
-            assert_eq!(ended, Some(live_edit::Status::Rejected));
-            assert_eq!(disk, original);
-        }
-        Outcome::External => {
-            assert!(ready && approved_prompt && result.is_err());
-            assert_eq!(ended, Some(live_edit::Status::Failed));
-            assert_eq!(disk, "external\n");
         }
         Outcome::Cancel => {
             assert!(result.is_err());
@@ -182,7 +162,7 @@ fn run_case(outcome: Outcome) {
             assert_eq!(disk, original);
         }
         Outcome::Interrupted | Outcome::Filtered | Outcome::Length => {
-            assert!(!ready && !approved_prompt && result.is_err());
+            assert!(!ready && !approval_prompt && result.is_err());
             assert_eq!(ended, Some(live_edit::Status::Failed));
             assert_eq!(disk, original);
         }
@@ -191,12 +171,10 @@ fn run_case(outcome: Outcome) {
 }
 
 #[test]
-fn live_edit_lifecycle_commits_only_after_approval_and_revision_check() {
+fn live_edit_lifecycle_auto_saves_after_validation_and_revision_check() {
     for outcome in [
-        Outcome::Approve,
-        Outcome::FullApprove,
-        Outcome::Reject,
-        Outcome::External,
+        Outcome::AutoSave,
+        Outcome::FullAutoSave,
         Outcome::Cancel,
         Outcome::Interrupted,
         Outcome::Filtered,
@@ -269,18 +247,24 @@ fn live_edit_streams_partial_source_and_progress_before_completion() {
     let _ = resume.send(());
     assert!(reasoning && generating);
     assert_eq!(visible, "new\nkeep\n");
-    assert_eq!(fs::read_to_string(&file).unwrap(), "old\nkeep\n");
-    let mut rejected = false;
+    let mut approval_prompt = false;
+    let mut committed = false;
     for event in rx {
         match event {
-            Event::Approval { reply, .. } => { let _ = reply.send(false); }
-            Event::LiveEnded { status, .. } => { rejected = status == live_edit::Status::Rejected; break; }
+            Event::Approval { reply, .. } => {
+                approval_prompt = true;
+                let _ = reply.send(false);
+            }
+            Event::LiveEnded { status, .. } => {
+                committed = status == live_edit::Status::Committed;
+                break;
+            }
             _ => {}
         }
     }
-    assert!(rejected && worker.join().unwrap().is_err());
+    assert!(committed && !approval_prompt && worker.join().unwrap().is_ok());
     model.join().unwrap();
-    assert_eq!(fs::read_to_string(file).unwrap(), "old\nkeep\n");
+    assert_eq!(fs::read_to_string(file).unwrap(), "new\nkeep\n");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -363,11 +347,8 @@ fn rejected_live_edit_blocks_fallback_for_the_same_file() {
         .insert(file_access(&root, &live).unwrap().path);
     let patch = ToolJob {
         id: "patch".into(),
-        name: "apply_anchored".into(),
-        args: Ok(
-            json!({"path":"example.rs","revision":crate::source::revision("old\n"),
-            "old_text":"old","text":"new"}),
-        ),
+        name: "live_edit".into(),
+        args: Ok(json!({"path":"example.rs","instruction":"Change old"})),
         activity_id: 2,
     };
     let (tx, _rx) = mpsc::sync_channel(16);

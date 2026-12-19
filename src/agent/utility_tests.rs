@@ -50,12 +50,6 @@ fn utilities_run_in_normal_turns_and_expand_only_when_requested() {
         fs::read_to_string(root.join("result.txt")).unwrap(),
         original
     );
-    run("apply_anchored", json!({"path":"result.txt","revision":crate::source::revision(original),
-        "old_text":"value=42","text":"value={{agenthera:calculator 9 * 9}}","expand_utilities":true})).unwrap();
-    assert_eq!(
-        fs::read_to_string(root.join("result.txt")).unwrap(),
-        "value=81\n"
-    );
     assert!(run("write_file", json!({"path":"failed.txt","content":"{{agenthera:calculator 1/0}}","expand_utilities":true})).is_err());
     assert!(!root.join("failed.txt").exists());
     fs::remove_dir_all(dir).unwrap();

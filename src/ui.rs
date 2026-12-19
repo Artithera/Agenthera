@@ -1785,8 +1785,7 @@ impl Agenthera {
                                 });
                             } else if !is_advisor && matches!(message.role.as_str(), "tool" | "reasoning" | "subagent") {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
-                                let patching = message.tool.as_ref().is_some_and(|tool| is_patch_tool(&tool.name, &tool.title));
-                                let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
+                                let editing = message.tool.as_ref().is_some_and(|tool| tool.name == "live_edit");
                                 let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || tool.name == "computer" || tool.title.starts_with("Screenshot "));
                                 let card_width = if writing || editing {
                                     width
@@ -1816,15 +1815,12 @@ impl Agenthera {
                                             let source = if cached { None } else if tool.title.starts_with("Read ") {
                                                 if tool.success { tool.output.as_deref().map(|text| read_page_parts(text).0) } else { Some(tool.live_output.as_str()) }
                                             } else { None };
-                                            let mut edit_args = if editing && !cached { partial_edit_preview(&message.text) } else { None };
                                             let lines = source.map(|text| if text.starts_with("[Source revision:") {
                                                 text.lines().skip(1).filter(|line| line.split_once('|').is_some_and(|(id, _)| source_label(id))).count()
-                                            } else { source_line_count(text) }).or_else(|| edit_args.as_ref().map(|p| p.fragments.iter().map(|f| f.old.as_deref().map_or(0, source_line_count) + f.new.as_deref().map_or(0, source_line_count)).sum()));
+                                            } else { source_line_count(text) });
                                             let lines = tool.finished_lines.or(lines);
                                             if tool.output.is_some() && !tool.draft { tool.finished_lines = lines; }
-                                            let title = if let Some(path) = edit_args.as_ref().and_then(|args| args.path.as_deref()) {
-                                                format!("{} {path}", if is_patch_tool(&tool.name, &tool.title) { "Patch" } else { "Edit" })
-                                            } else if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
+                                            let title = if let Some(path) = preview.as_ref().and_then(|p| p.path.as_deref()) {
                                                 format!("Write {path}")
                                             } else { tool.title.clone() };
 
@@ -1838,7 +1834,6 @@ impl Agenthera {
                                                     }
                                                 }
                                                 if cached && writing { preview = write_preview(&message.text); }
-                                                if cached && editing { edit_args = partial_edit_preview(&message.text); }
                                                 // Give every tool result a generous, bounded viewport instead of
                                                 // restricting file reads and command output to only a few lines.
                                                 let height = if editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
@@ -1848,10 +1843,7 @@ impl Agenthera {
                                                         muted(ui, "Review");
                                                         plain_output(ui, "review", review);
                                                     }
-                                                    if patching {
-                                                        muted(ui, patch_activity_status(tool.draft, tool.output.is_some(), tool.success));
-                                                        muted(ui, "Patch preview is shown in the middle workspace editor.");
-                                                    } else if writing {
+                                                    if writing {
                                                         muted(ui, write_activity_status(tool.draft, tool.output.is_some(), tool.success));
                                                         if let Some(language) = preview.as_ref().and_then(|p| p.language.as_deref()) {
                                                             muted(ui, format!("Language: {language} · Preview in editor"));
@@ -1861,10 +1853,10 @@ impl Agenthera {
                                                     } else {
                                                         muted(ui, if tool.draft { "Generating arguments (preview)" } else { "Arguments" });
                                                         if editing {
-                                                            if let Some(preview) = &edit_args {
-                                                                render_edit_preview(ui, preview, matches!(tool.name.as_str(), "apply_patch" | "apply_anchored") || tool.title.starts_with("Patch "));
-                                                            } else if tool.draft || message.text.trim_start().starts_with('{') {
+                                                            if tool.draft || message.text.trim_start().starts_with('{') {
                                                                 highlighted_output(ui, "arguments", &message.text, Some("json"));
+                                                            } else if let Some(arguments) = &tool.arguments {
+                                                                highlighted_output(ui, "arguments", arguments, Some("json"));
                                                             } else { plain_output(ui, "arguments", &message.text); }
                                                         } else if tool.draft || message.text.trim_start().starts_with('{') {
                                                             highlighted_output(ui, "arguments", &message.text, Some("json"));
@@ -1887,8 +1879,6 @@ impl Agenthera {
                                                             let language = declared_language(tool.arguments.as_deref().unwrap_or(&message.text));
                                                             file_output(ui, "result", source, language.as_deref().or(Some(path)));
                                                             if let Some(footer) = footer { muted(ui, footer); }
-                                                        } else if patching && tool.success {
-                                                            plain_output(ui, "result", patch_result_summary(output));
                                                         } else { tool_result_output(ui, "result", &tool.name, output); }
                                                     }
                                                 });
@@ -2386,22 +2376,6 @@ fn write_activity_status(draft: bool, finished: bool, success: bool) -> &'static
     else { "File creation failed" }
 }
 
-fn is_patch_tool(name: &str, title: &str) -> bool {
-    matches!(name, "apply_patch" | "apply_anchored") || title.starts_with("Patch ")
-}
-
-fn patch_activity_status(draft: bool, finished: bool, success: bool) -> &'static str {
-    if draft { "Preparing patch" }
-    else if !finished { "Applying patch" }
-    else if success { "Patch applied" }
-    else { "Patch failed" }
-}
-
-fn patch_result_summary(output: &str) -> &str {
-    output.split_once("\nUpdated source anchors (first changed area):\n")
-        .map_or(output, |(summary, _)| summary)
-}
-
 fn complete_string(value: &PreviewValue, field: &str) -> Option<String> {
     value.field(field).and_then(PreviewValue::string)
         .filter(|(_, complete)| *complete).map(|(text, _)| text.to_owned())
@@ -2421,26 +2395,13 @@ fn write_preview(raw: &str) -> Option<WritePreview> {
     })
 }
 
-#[derive(Default)]
-struct EditFragment {
-    old: Option<String>,
-    new: Option<String>,
-    anchor: Option<String>,
-    old_complete: bool,
-    new_complete: bool,
-    new_first: bool,
-}
-
-#[derive(Default)]
-struct EditPreview { path: Option<String>, language: Option<String>, fragments: Vec<EditFragment> }
-
 // Preserve the order and completion state of streamed fields. In particular,
 // an opening quote is not a completed empty replacement (a deletion).
 enum PreviewValue {
     String(String, bool),
     Object(Vec<(String, PreviewValue)>),
-    Array(Vec<PreviewValue>),
-    Number(String),
+    Array,
+    Number,
     Other,
 }
 
@@ -2455,12 +2416,6 @@ impl PreviewValue {
         if let Self::String(text, complete) = self { Some((text, *complete)) } else { None }
     }
 
-    fn line_target(&self) -> Option<&str> {
-        match self {
-            Self::String(text, true) | Self::Number(text) => Some(text),
-            _ => None,
-        }
-    }
 }
 
 // Nonexecuting, bounded prefix parser: a partial array/object retains all
@@ -2478,7 +2433,6 @@ fn partial_value(input: &str, depth: usize) -> Option<(PreviewValue, usize, bool
         let object = first == b'{';
         let close = if object { '}' } else { ']' };
         let mut fields = Vec::new();
-        let mut items = Vec::new();
         let mut pos = 1;
         let mut complete = false;
         for _ in 0..64 {
@@ -2496,7 +2450,7 @@ fn partial_value(input: &str, depth: usize) -> Option<(PreviewValue, usize, bool
             let Some((value, used, ended)) = partial_value(&rest[pos..], depth + 1) else { break; };
             pos += used;
             if let Some(key) = key { fields.push((key, value)); }
-            else { items.push(value); }
+            else { drop(value); }
             if !ended { break; }
             let tail = rest[pos..].trim_start();
             pos = rest.len() - tail.len();
@@ -2504,103 +2458,17 @@ fn partial_value(input: &str, depth: usize) -> Option<(PreviewValue, usize, bool
             if !tail.starts_with(',') { break; }
             pos += 1;
         }
-        return Some((if object { PreviewValue::Object(fields) } else { PreviewValue::Array(items) }, leading + pos, complete));
+        return Some((if object { PreviewValue::Object(fields) } else { PreviewValue::Array }, leading + pos, complete));
     }
     let end = rest.find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace()).unwrap_or(rest.len());
     if end == 0 { return None; }
     let scalar = serde_json::from_str::<serde_json::Value>(&rest[..end]).ok()?;
-    let value = if scalar.as_u64().is_some_and(|n| n > 0) && end < rest.len() {
-        PreviewValue::Number(rest[..end].to_owned())
-    } else { PreviewValue::Other };
-    Some((value, leading + end, true))
-}
-
-fn partial_edit_preview(raw: &str) -> Option<EditPreview> {
-    let (value, _, _) = partial_value(raw, 0)?;
-    if !matches!(&value, PreviewValue::Object(_)) { return None; }
-    let path = value.field("path").and_then(PreviewValue::string)
-        .filter(|(_, complete)| *complete).map(|(text, _)| text.to_owned());
-    let fragment = |item: &PreviewValue| {
-        let old = item.field("old_text").and_then(PreviewValue::string);
-        let new = item.field("new_text").and_then(PreviewValue::string);
-        let new_first = if let PreviewValue::Object(fields) = item {
-            fields.iter().find(|(key, _)| matches!(key.as_str(), "old_text" | "new_text" | "text"))
-                .is_some_and(|(key, _)| key == "new_text" || key == "text")
-        } else { false };
-        let anchor = item.field("start").and_then(PreviewValue::line_target).map(|start| {
-            let end = item.field("end").and_then(PreviewValue::line_target);
-            let op = item.field("op").and_then(PreviewValue::string).filter(|(_, done)| *done).map(|(op, _)| op).unwrap_or("replace");
-            format!("{op} {start}{}", end.map_or(String::new(), |end| format!(" through {end}")))
-        });
-        EditFragment {
-            anchor,
-            old: old.map(|(text, _)| text.to_owned()), new: new.map(|(text, _)| text.to_owned()),
-            old_complete: old.is_some_and(|(_, complete)| complete),
-            new_complete: new.is_some_and(|(_, complete)| complete), new_first,
-        }
+    let value = if scalar.is_number() {
+        PreviewValue::Number
+    } else {
+        PreviewValue::Other
     };
-    let fragments = if let Some(PreviewValue::Array(ranges)) = value.field("ranges") {
-        let texts = match value.field("texts") {
-            Some(PreviewValue::Array(texts)) => texts.as_slice(),
-            _ => &[],
-        };
-        ranges.iter().take(32).enumerate().map(|(i, range)| {
-            let mut item = fragment(range);
-            if let Some((text, complete)) = texts.get(i).and_then(PreviewValue::string) {
-                item.new = Some(text.to_owned());
-                item.new_complete = complete;
-            }
-            item
-        }).collect()
-    } else if value.field("start").is_some() || value.field("text").is_some() || (value.field("old_text").is_some() && value.field("revision").is_some()) {
-        let mut item = fragment(&value);
-        if let Some((text, complete)) = value.field("text").and_then(PreviewValue::string) {
-            item.new = Some(text.to_owned());
-            item.new_complete = complete;
-        }
-        vec![item]
-    } else if let Some(PreviewValue::Array(edits)) = value.field("edits") {
-        edits.iter().take(32).filter(|v| matches!(v, PreviewValue::Object(_))).map(fragment).collect()
-    } else if value.field("old_text").is_some() || value.field("new_text").is_some() {
-        vec![fragment(&value)]
-    } else { Vec::new() };
-    let language = complete_string(&value, "language").filter(|s| !s.trim().is_empty());
-    Some(EditPreview { path, language, fragments })
-}
-
-fn render_edit_preview(ui: &mut egui::Ui, preview: &EditPreview, patch: bool) {
-    if let Some(path) = &preview.path { muted(ui, path); }
-    else { muted(ui, "Waiting for file path…"); }
-    if let Some(language) = &preview.language { ui.label(RichText::new(language).color(PURPLE).size(11.0)); }
-    if !preview.fragments.iter().any(|f| f.old.is_some() || f.new.is_some()) {
-        muted(ui, "Waiting for source fragments…");
-    }
-    for (i, fragment) in preview.fragments.iter().enumerate() {
-        ui.push_id(i, |ui| {
-            if patch { muted(ui, format!("Replacement {}", i + 1)); }
-            if let Some(anchor) = &fragment.anchor { muted(ui, anchor); }
-            // Keep the incoming field last when the model emits new_text first,
-            // so stick-to-bottom follows the source actually being generated.
-            let sides = if fragment.new_first { [true, false] } else { [false, true] };
-            for added in sides {
-                let (text, complete, label, color, id) = if added {
-                    (&fragment.new, fragment.new_complete, "Replacement", GREEN, "edit_new")
-                } else { (&fragment.old, fragment.old_complete, "Original", RED, "edit_old") };
-                let Some(text) = text else { continue; };
-                let sign = if added { "+" } else { "−" };
-                let state = if complete { "" } else { " · Streaming" };
-                ui.label(RichText::new(format!("{sign} {} lines · {label}{state}", source_line_count(text))).color(color));
-                if !text.is_empty() {
-                    // Keep one visual row per source line, including while
-                    // replacement text is streaming. Long rows scroll sideways.
-                    file_output(ui, id, text, preview.language.as_deref().or(preview.path.as_deref()));
-                } else if !complete {
-                    muted(ui, "Waiting for source text…");
-                } else if added { muted(ui, "Empty replacement (deletion)"); }
-                else { muted(ui, "Empty original"); }
-            }
-        });
-    }
+    Some((value, leading + end, true))
 }
 
 const MENTION_BLUE: Color32 = Color32::from_rgb(91, 175, 255);
@@ -4229,95 +4097,6 @@ mod activity_tests {
     }
 
     #[test]
-    fn patch_cards_route_source_previews_to_the_workspace_editor() {
-        assert!(is_patch_tool("apply_anchored", "Patch src/main.rs"));
-        assert!(is_patch_tool("apply_patch", "Patch src/main.rs"));
-        assert!(is_patch_tool("legacy_tool", "Patch src/main.rs"));
-        assert!(!is_patch_tool("edit_file", "Edit src/main.rs"));
-        assert!(!is_patch_tool("read_file", "Read src/main.rs"));
-
-        assert_eq!(patch_activity_status(true, false, false), "Preparing patch");
-        assert_eq!(patch_activity_status(false, false, false), "Applying patch");
-        assert_eq!(patch_activity_status(false, true, true), "Patch applied");
-        assert_eq!(patch_activity_status(false, true, false), "Patch failed");
-
-        let result = "Updated src/main.rs\nUpdated source anchors (first changed area):\nprivate source excerpt\n";
-        assert_eq!(patch_result_summary(result), "Updated src/main.rs");
-        assert!(!patch_result_summary(result).contains("private source excerpt"));
-        assert_eq!(patch_result_summary("Patch rejected: stale revision."), "Patch rejected: stale revision.");
-    }
-
-    #[test]
-    fn streaming_edit_preview_decodes_unfinished_fields_in_any_order() {
-        let preview = partial_edit_preview(r#"{"new_text":"function f() {\n  return 1;\n","old_text":"function f"#).unwrap();
-        assert_eq!(preview.path, None);
-        assert_eq!(preview.fragments[0].new.as_deref(), Some("function f() {\n  return 1;\n"));
-        assert_eq!(preview.fragments[0].old.as_deref(), Some("function f"));
-        let preview = partial_edit_preview(r#"{"edits":[{"old_text":"a","new_text":"b"},{"new_text":"x\n","old_text":"y\u00"#).unwrap();
-        assert_eq!(preview.fragments.len(), 2);
-        assert_eq!(preview.fragments[0].new.as_deref(), Some("b"));
-        assert_eq!(preview.fragments[1].old.as_deref(), Some("y"));
-        assert_eq!(preview.fragments[1].new.as_deref(), Some("x\n"));
-        let preview = partial_edit_preview(r#"{"old_text":"a","new_text":"","path":"script.js"}"#).unwrap();
-        assert_eq!(preview.path.as_deref(), Some("script.js"));
-        assert_eq!(preview.fragments[0].new.as_deref(), Some(""));
-    }
-
-    #[test]
-    fn patch_preview_distinguishes_streaming_and_completed_empty_replacements() {
-        let prefix = r#"{"path":"a.rs","edits":[{"old_text":"old","new_text":""#;
-        let preview = partial_edit_preview(prefix).unwrap();
-        assert_eq!(preview.fragments[0].new.as_deref(), Some(""));
-        assert!(!preview.fragments[0].new_complete);
-        let complete = partial_edit_preview(&format!("{prefix}\"}}]}}")).unwrap();
-        assert_eq!(complete.fragments[0].new.as_deref(), Some(""));
-        assert!(complete.fragments[0].new_complete);
-        assert!(complete.fragments[0].old_complete);
-    }
-
-    #[test]
-    fn patch_preview_keeps_all_completed_edits_at_every_stream_boundary() {
-        let first = serde_json::json!({"old_text":"old\n\"quoted\"","new_text":"new\n😀"});
-        let second = serde_json::json!({"old_text":"second","new_text":"C:\\path\\file"});
-        let first_text = first.to_string();
-        let raw = format!(r#"{{"path":"src/a.rs","edits":[{first_text},{second}]}}"#);
-        let first_end = raw.find(&first_text).unwrap() + first_text.len();
-        for (end, _) in raw.char_indices().filter(|(i, _)| *i >= first_end) {
-            let preview = partial_edit_preview(&raw[..end]).unwrap();
-            assert_eq!(preview.path.as_deref(), Some("src/a.rs"));
-            assert_eq!(preview.fragments[0].old.as_deref(), Some("old\n\"quoted\""));
-            assert_eq!(preview.fragments[0].new.as_deref(), Some("new\n😀"));
-            assert!(preview.fragments[0].old_complete && preview.fragments[0].new_complete);
-        }
-        let preview = partial_edit_preview(&raw).unwrap();
-        assert_eq!(preview.fragments.len(), 2);
-        assert_eq!(preview.fragments[1].new.as_deref(), Some("C:\\path\\file"));
-        assert!(preview.fragments[1].new_complete);
-    }
-
-    #[test]
-    fn patch_start_preserves_streamed_field_order() {
-        let mut chat = session();
-        let raw = r#"{"path":"a.rs","edits":[{"old_text":"old","new_text":"new"}]}"#;
-        chat.tool_draft(8, "apply_patch", raw, Instant::now());
-        let validated = serde_json::from_str::<serde_json::Value>(raw).unwrap().to_string();
-        chat.start_tool(8, "Patch a.rs".into(), validated);
-        assert_eq!(chat.messages[0].text, raw);
-        assert!(!chat.messages[0].tool.as_ref().unwrap().draft);
-        assert!(!partial_edit_preview(&chat.messages[0].text).unwrap().fragments[0].new_first);
-    }
-
-    #[test]
-    fn patch_preview_follows_reverse_field_order_and_incomplete_unicode() {
-        let preview = partial_edit_preview(r#"{"edits":[{"new_text":"new","old_text":"old\uD83D"#).unwrap();
-        assert!(preview.fragments[0].new_first);
-        assert!(preview.fragments[0].new_complete);
-        assert!(!preview.fragments[0].old_complete);
-        assert_eq!(preview.fragments[0].old.as_deref(), Some("old"));
-        assert!(partial_edit_preview(r#"{"path":"src/incom"#).unwrap().path.is_none());
-    }
-
-    #[test]
     fn line_counts_match_physical_source_lines() {
         assert_eq!(source_line_count(""), 0);
         assert_eq!(source_line_count("a\r\nb\r\n"), 2);
@@ -4372,52 +4151,6 @@ mod activity_tests {
         assert_ne!(token_color(&job, "cargo"), token_color(&job, "42"));
         assert_eq!(token_color(&job, "🦀"), token_color(&job, "cargo"));
         assert_eq!(token_color(&job, "abc"), token_color(&job, "cargo"));
-    }
-
-    #[test]
-    fn flat_patch_preview_streams_language_range_and_text() {
-        let raw = r#"{"path":"a.rs","language":"rust","start":3,"end":7,"text":"replacement"#;
-        let preview = partial_edit_preview(raw).unwrap();
-        assert_eq!(preview.language.as_deref(), Some("rust"));
-        assert_eq!(preview.fragments[0].anchor.as_deref(), Some("replace 3 through 7"));
-        assert_eq!(preview.fragments[0].new.as_deref(), Some("replacement"));
-        assert!(!preview.fragments[0].new_complete);
-        let complete = partial_edit_preview(r#"{"start":1,"text":""}"#).unwrap();
-        assert!(complete.fragments[0].new_complete);
-    }
-
-    #[test]
-    fn numeric_patch_ranges_display_in_streaming_preview() {
-        let raw = r#"{"path":"a.rs","ranges":[{"start":3,"end":7}],"texts":["replacement"#;
-        let preview = partial_edit_preview(raw).unwrap();
-        assert_eq!(preview.fragments[0].anchor.as_deref(), Some("replace 3 through 7"));
-        assert_eq!(preview.fragments[0].new.as_deref(), Some("replacement"));
-    }
-
-    #[test]
-    fn planned_edit_preview_pairs_ranges_with_streamed_texts() {
-        let raw = r#"{"path":"a.rs","revision":"rev","ranges":[{"start":"1:aaaaaaaa"},{"start":"5:bbbbbbbb","end":"8:cccccccc"}],"texts":["first","second\npartial"#;
-        let preview = partial_edit_preview(raw).unwrap();
-        assert_eq!(preview.fragments.len(), 2);
-        assert_eq!(preview.fragments[0].anchor.as_deref(), Some("replace 1:aaaaaaaa"));
-        assert_eq!(preview.fragments[0].new.as_deref(), Some("first"));
-        assert!(preview.fragments[0].new_complete);
-        assert_eq!(preview.fragments[1].anchor.as_deref(), Some("replace 5:bbbbbbbb through 8:cccccccc"));
-        assert_eq!(preview.fragments[1].new.as_deref(), Some("second\npartial"));
-        assert!(!preview.fragments[1].new_complete);
-    }
-
-    #[test]
-    fn anchored_edit_preview_counts_long_source_lines_without_visual_wrapping() {
-        let long = format!("const text = \"{}\";", "a".repeat(1024));
-        let replacement = format!("{long}\n\nreturn text;");
-        let args = json!({"path":"app.js","revision":"revision","ranges":[{"start":"12:abcdef12"}],"texts":[replacement]});
-        let preview = partial_edit_preview(&args.to_string()).unwrap();
-        let source = preview.fragments[0].new.as_deref().unwrap();
-        assert_eq!(source_line_count(source), 3);
-        let job = highlighted_job(source, "app.js", true);
-        assert_eq!(job.text, format!("1 │ {long}\n2 │ \n3 │ return text;"));
-        assert_eq!(job.text.lines().count(), source_line_count(source));
     }
 
     #[test]

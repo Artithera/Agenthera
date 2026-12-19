@@ -399,6 +399,47 @@ impl Buffer {
         Ok((start, end, position))
     }
 
+    fn trim_repeated_closing_tags(
+        &self,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) -> Result<String, String> {
+        if text.is_empty() || !markup_source(&self.begin.path) {
+            return Ok(text.to_owned());
+        }
+        let start_line = self
+            .index
+            .binary_search(&start)
+            .map_err(|_| "Edit start is not an original line boundary.")?;
+        let end_line = self
+            .index
+            .binary_search(&end)
+            .map_err(|_| "Edit end is not an original line boundary.")?;
+        let original: Vec<_> = self.begin.original.split_inclusive('\n').collect();
+        let inserted: Vec<_> = text.split_inclusive('\n').collect();
+        let repeats_before = start_line > 0
+            && inserted
+                .first()
+                .zip(original.get(start_line - 1))
+                .is_some_and(|(new, old)| {
+                    closing_markup_tag(new).is_some_and(|tag| {
+                        closing_markup_tag(old).is_some_and(|prior| prior == tag)
+                    })
+                });
+        let repeats_after =
+            inserted
+                .last()
+                .zip(original.get(end_line))
+                .is_some_and(|(new, old)| {
+                    closing_markup_tag(new)
+                        .is_some_and(|tag| closing_markup_tag(old).is_some_and(|next| next == tag))
+                });
+        let first = usize::from(repeats_before);
+        let last = inserted.len().saturating_sub(usize::from(repeats_after));
+        Ok(inserted.get(first..last).unwrap_or_default().concat())
+    }
+
     fn reject_unchanged_context(&self, start: usize, end: usize, text: &str) -> Result<(), String> {
         if text.is_empty() {
             return Ok(());
@@ -432,6 +473,7 @@ impl Buffer {
 
     fn edit_text(&self, start: usize, end: usize, raw: &str) -> Result<String, String> {
         let text = normalize_eol(raw, &self.begin.original);
+        let text = self.trim_repeated_closing_tags(start, end, &text)?;
         if end < self.begin.original.len() && !text.is_empty() && !text.ends_with('\n') {
             return Err("Replacement before another line must end with a newline.".into());
         }
@@ -538,6 +580,17 @@ impl Buffer {
     }
 }
 
+fn markup_source(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "html" | "htm" | "xhtml" | "xml" | "jsx" | "tsx" | "vue" | "svelte"
+    )
+}
+
 fn code_source(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
@@ -587,6 +640,9 @@ fn has_new_duplicate_declaration_block(original: &str, working: &str) -> bool {
 
 fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), String> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if markup_source(path) {
+        validate_markup_closing_tags(original, working)?;
+    }
     match extension.as_str() {
         "rs" => {
             syn::parse_file(working)
@@ -606,6 +662,93 @@ fn validate_candidate(path: &Path, original: &str, working: &str) -> Result<(), 
         return Err(
             "Generated source repeats a declaration block that was not duplicated in the original file. No changes saved. Retry with a narrower range and do not reproduce unchanged code.".into(),
         );
+    }
+    Ok(())
+}
+
+fn closing_markup_tag(line: &str) -> Option<&str> {
+    let tag = line.trim().strip_prefix("</")?.strip_suffix('>')?.trim();
+    (!tag.is_empty()
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.')))
+    .then_some(tag)
+}
+
+fn is_void_markup_element(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn validate_markup_closing_tags(original: &str, working: &str) -> Result<(), String> {
+    fn counts(source: &str) -> std::collections::HashMap<String, (usize, usize)> {
+        let mut result = std::collections::HashMap::new();
+        let mut cursor = 0;
+        while let Some(relative) = source[cursor..].find('<') {
+            let start = cursor + relative;
+            if source[start..].starts_with("<!--") {
+                cursor = source[start + 4..]
+                    .find("-->")
+                    .map_or(source.len(), |end| start + 4 + end + 3);
+                continue;
+            }
+            let mut name_start = start + 1;
+            let closing = source[name_start..].starts_with('/');
+            if closing {
+                name_start += 1;
+            }
+            let Some(first) = source[name_start..].chars().next() else {
+                break;
+            };
+            if !first.is_ascii_alphabetic() && first != '_' {
+                cursor = name_start;
+                continue;
+            }
+            let name_end = source[name_start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.')))
+                .map_or(source.len(), |end| name_start + end);
+            let name = &source[name_start..name_end];
+            let Some(tag_end_rel) = source[name_end..].find('>') else {
+                break;
+            };
+            let tag_end = name_end + tag_end_rel;
+            if closing {
+                result.entry(name.to_owned()).or_insert((0, 0)).1 += 1;
+            } else if !source[name_end..tag_end].trim_end().ends_with('/')
+                && !is_void_markup_element(name)
+            {
+                result.entry(name.to_owned()).or_insert((0, 0)).0 += 1;
+            }
+            cursor = tag_end + 1;
+        }
+        result
+    }
+    let before = counts(original);
+    for (tag, (opened, closed)) in counts(working) {
+        let old = before.get(&tag).copied().unwrap_or_default();
+        let old_unmatched_open = old.0.saturating_sub(old.1);
+        let old_unmatched_close = old.1.saturating_sub(old.0);
+        if opened.saturating_sub(closed) > old_unmatched_open {
+            return Err(format!("Generated markup adds an unmatched opening tag <{tag}>. No changes saved. Preserve its matching closing tag."));
+        }
+        if closed.saturating_sub(opened) > old_unmatched_close {
+            return Err(format!("Generated markup adds an unmatched closing tag </{tag}>. No changes saved. Keep the existing boundary tag outside the edited range instead of duplicating it."));
+        }
     }
     Ok(())
 }
@@ -914,6 +1057,26 @@ mod tests {
     }
 
     #[test]
+    fn incremental_edits_trim_a_closing_tag_repeated_at_the_unchanged_boundary() {
+        let source = "<section>\n  <p>Old</p>\n</section>\n<footer>\n";
+        let mut b = buffer(source, "incremental");
+        b.begin.path = PathBuf::from("index.html");
+        let change = b.edit(edit(2, 3, "  <p>New</p>\n</section>\n")).unwrap();
+        assert_eq!(change.text, "  <p>New</p>\n");
+        assert_eq!(b.working, "<section>\n  <p>New</p>\n</section>\n<footer>\n");
+        let mut crlf = buffer("<section>\r\n  <p>Old</p>\r\n</section>\r\n", "incremental");
+        crlf.begin.path = PathBuf::from("index.html");
+        crlf.edit(edit(2, 3, "  <p>New</p>\n</section>\n")).unwrap();
+        assert_eq!(crlf.working, "<section>\r\n  <p>New</p>\r\n</section>\r\n");
+
+        let mut plain_text = buffer(source, "incremental");
+        let unchanged_tag = plain_text
+            .edit(edit(2, 3, "  <p>New</p>\n</section>\n"))
+            .unwrap();
+        assert!(unchanged_tag.text.ends_with("</section>\n"));
+    }
+
+    #[test]
     fn incremental_edits_reject_unchanged_context_outside_the_range() {
         let source = "fn outer() {\n    let value = 1;\n}\nfn next() {}\n";
         let mut suffix = buffer(source, "incremental");
@@ -1016,6 +1179,44 @@ mod tests {
         a.status = Status::Cancelled;
         assert!(a.approve().is_err());
         assert!(a.append("late").is_err());
+    }
+
+    #[test]
+    fn full_markup_rejects_an_extra_unmatched_closing_tag() {
+        let original = "<section>\n  <p>Old</p>\n</section>\n";
+        let mut invalid = buffer(original, "full");
+        invalid.begin.path = PathBuf::from("index.html");
+        invalid
+            .append("<section>\n  <p>New</p>\n</section>\n</section>\n")
+            .unwrap();
+        let error = invalid.finish().unwrap_err();
+        assert!(error.contains("unmatched closing tag </section>"));
+        assert_eq!(invalid.begin.original.as_ref(), original);
+        let mut unclosed = buffer(original, "full");
+        unclosed.begin.path = PathBuf::from("index.html");
+        unclosed
+            .append("<section>\n  <p>New</p>\n</section>\n<aside>New\n")
+            .unwrap();
+        assert!(unclosed
+            .finish()
+            .unwrap_err()
+            .contains("unmatched opening tag <aside>"));
+
+        let mut balanced = buffer(original, "full");
+        balanced.begin.path = PathBuf::from("index.html");
+        balanced
+            .append("<section>\n  <p>New</p>\n</section>\n<aside>New</aside>\n<img src=\"preview.png\">\n<br>\n")
+            .unwrap();
+        balanced.finish().unwrap();
+
+        let mut jsx = buffer(original, "full");
+        jsx.begin.path = PathBuf::from("component.tsx");
+        jsx.append("<section>\n  <p>New</p>\n</section>\n</section>\n")
+            .unwrap();
+        assert!(jsx
+            .finish()
+            .unwrap_err()
+            .contains("unmatched closing tag </section>"));
     }
 
     #[test]

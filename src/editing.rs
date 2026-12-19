@@ -6,7 +6,7 @@
 use std::{fs, io::Read, path::Path};
 
 pub(crate) fn is_mutation(name: &str) -> bool {
-    matches!(name, "write_file" | "apply_anchored" | "live_edit")
+    matches!(name, "write_file" | "live_edit" | "stage_proposal")
 }
 
 pub(crate) fn read_source(path: &Path, max: usize) -> Result<String, String> {
@@ -29,8 +29,6 @@ pub(crate) fn read_source(path: &Path, max: usize) -> Result<String, String> {
 
 pub(crate) struct Patch {
     pub text: String,
-    pub added: usize,
-    pub removed: usize,
     pub accepted: Vec<usize>,
     pub rejected: Vec<(usize, String)>,
 }
@@ -51,8 +49,13 @@ pub(crate) fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     b.0 < a.1 || (a.0 == a.1 && a.0 == b.0)
 }
 
-pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, usize)>,
-    mut rejected: Vec<(usize, String)>, max: usize, partial: bool) -> Result<Patch, String> {
+pub(crate) fn assemble(
+    original: &str,
+    mut resolved: Vec<(usize, usize, String, usize)>,
+    mut rejected: Vec<(usize, String)>,
+    max: usize,
+    partial: bool,
+) -> Result<Patch, String> {
     if original.len() > max { return Err("File exceeds editing size limit.".into()); }
     resolved.sort_by_key(|r| (r.0, r.1));
     // Reject every member of an overlap, rather than choosing one arbitrarily.
@@ -96,7 +99,11 @@ pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, 
         cursor = end;
     }
     text.push_str(&original[cursor..]);
-    Ok(Patch { text, added, removed, accepted, rejected })
+    Ok(Patch {
+        text,
+        accepted,
+        rejected,
+    })
 }
 
 #[cfg(test)]

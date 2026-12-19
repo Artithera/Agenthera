@@ -326,7 +326,7 @@ impl Decoder {
             if !args.is_object() || args["path"].as_str().is_none_or(|p| p.is_empty()) { break; }
             if call.name == "write_file" {
                 if !args["content"].is_string() { break; }
-            } else if call.name == "apply_anchored" {
+            } else if call.name == "stage_proposal" {
                 if !args["revision"].is_string() || crate::source::validate_patch_count(&args).is_err() { break; }
             } else if call.name == "live_edit" {
                 if !args["instruction"].as_str().is_some_and(|s| !s.trim().is_empty()) { break; }

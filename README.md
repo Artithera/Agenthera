@@ -22,14 +22,14 @@ Run GGUF models through the managed llama.cpp runtime or connect an OpenAI compa
 
 ## Highlights
 
-- **Project aware editing:** Read source with revision aware context, make exact targeted replacements, and inspect live edit previews.
+- **Project aware editing:** Read source with revision aware context, and make existing-file changes through streamed live edits that automatically save after validation.
 - **Local inference:** Manage llama.cpp runtimes and GGUF models, configure GPU offload, context, MoE options, and automatic inference settings.
 - **Agent tools:** Search and inspect files, edit source, run commands, inspect command output, browse public web pages, and work with Git repositories.
 - **Team mode:** Strategist, Practicality, and Critic can investigate a task and review meaningful evidence while the lead agent remains responsible for actions.
 - **Semantic Engine:** Attach persistent rules to files or folders, evaluate changes, and stage proposed edits for approval.
 - **Control and observability:** Review tool activity, configure approvals, inspect runtime logs, and track inference timing and token usage.
 
-Live edit commits require a volume that supports [Transactional NTFS](https://learn.microsoft.com/en-us/windows/win32/fileio/transactional-ntfs-portal). Agenthera refuses to commit a live edit when a filesystem transaction cannot be established. On Linux the agent uses `apply_anchored`. Both `apply_anchored` and `write_file` show their changes in the center editor, including streamed content when the target information arrives first. Their existing approval settings still determine whether a prompt is required.
+Live edits are available on Windows volumes that support [Transactional NTFS](https://learn.microsoft.com/en-us/windows/win32/fileio/transactional-ntfs-portal). A completed live edit is automatically saved after candidate validation and an original file revision check. If the conditional transaction cannot be established, Agenthera refuses to write. Sensitive file reads may still require approval. On Linux, existing source files are read only; `write_file` can still create new files.
 
 ## Time and calculations
 
@@ -39,7 +39,7 @@ The agent can call `current_time` and `calculator` during a normal turn, a live 
 
 `calculator` accepts an `expression` string such as `(12 + 3) * 4` or `sqrt(81)`. It supports `+ - * / % ^`, parentheses, the constants `pi`, `e` and `tau`, and common functions including `sin`, `ln`, `log`, `min`, `max` and `pow`. Trigonometric functions use radians. Integer arithmetic uses signed 128 bit values. Decimal and scientific results use double precision. Conversions that would lose integer precision return an error.
 
-For values needed directly in a file, `write_file` and `apply_anchored` accept `expand_utilities=true`. In the content or replacement text, use `{{agenthera:current_time date}}` or `{{agenthera:calculator 6 * 7}}`. Expansion is disabled by default. The tool result includes the values used. An invalid expression or time format prevents the write.
+For values needed directly in a new file, `write_file` accepts `expand_utilities=true`. In the content, use `{{agenthera:current_time date}}` or `{{agenthera:calculator 6 * 7}}`. Expansion is disabled by default. The tool result includes the values used. An invalid expression or time format prevents the write.
 
 ## Getting started
 
@@ -84,7 +84,7 @@ You can skip the managed runtime and [connect an external model server](https://
 3. Choose a trusted project folder from the project menu in the top bar.
 4. Open files in **Workspace** and ask Agenthera to inspect the project before requesting changes.
 
-The workspace shows the file tree and available agent tools beside source tabs and the agent conversation. Live edits open in a source tab and retain the approval workflow. Use **History**, **Agents**, and **Models** in the navigation bar to access conversations, run logs, semantic rules, and model controls.
+The workspace shows the file tree and available agent tools beside source tabs and the agent conversation. Existing-file changes stream into the center editor and save automatically after validation; `write_file` is reserved for new files. Use **History**, **Agents**, and **Models** in the navigation bar to access conversations, run logs, semantic rules, and model controls.
 
 The source editor opens UTF-8 text files up to 512 KiB. Syntax highlighting is available up to 128 KiB. Manual editing and saving require Windows with filesystem transaction support. On other platforms, source tabs are read only.
 
