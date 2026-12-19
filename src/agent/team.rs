@@ -299,17 +299,24 @@ impl Team<'_> {
             return Ok(());
         }
         let turns = if settings.opening == Opening::Full { settings.peer_replies.min(3) } else { 0 };
-        // Archive a long transcript before cloning it for the three advisors.
-        // The lead's current objective and archive reference remain in context.
+        // Advisors only need the current objective, not a replay of old turns.
+        // Historical details remain available through the lead chat's archive tools.
         let mut compact;
-        let history = if settings.opening == Opening::Full && messages.iter()
-            .map(|m| m["content"].as_str().map_or(0, str::len)).sum::<usize>() > self.capacity as usize * 3 {
-            compact = messages.to_vec();
-            let mut context = self.context_for(&compact, fallback.clone());
-            if context.prepare(&mut compact, &[], settings.budget(self.config.max_tokens), 0).is_ok() {
-                compact.as_slice()
-            } else { &*messages }
-        } else { &*messages };
+        let history = if settings.opening == Opening::Full
+            && messages.iter().map(|message| message["content"].as_str().map_or(0, str::len))
+                .sum::<usize>() > self.capacity as usize * 3
+        {
+            compact = Vec::with_capacity(2);
+            if let Some(system) = messages.first() {
+                compact.push(system.clone());
+            }
+            if let Some(objective) = messages.iter().rev().find(|message| message["role"] == "user") {
+                compact.push(objective.clone());
+            }
+            compact.as_slice()
+        } else {
+            &*messages
+        };
         let limit = (self.capacity as usize / 6).clamp(192, 1536);
         let mut reports = Vec::new();
         let mut remaining = turns;
