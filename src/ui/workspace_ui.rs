@@ -395,8 +395,21 @@ impl Agenthera {
         // it out. This lets a collapse move the header to the bottom immediately.
         let bounds = ui.available_rect_before_wrap();
         let hit_rect = agent_tools_header_rect(bounds, section.is_open());
-        let header_response = ui.interact(hit_rect, section.id(), egui::Sense::click());
-        if header_response.clicked() {
+        let arrow_rect = egui::Rect::from_min_size(
+            hit_rect.min,
+            Vec2::new(ui.spacing().indent, hit_rect.height()),
+        );
+        let label_hit_rect = egui::Rect::from_min_max(
+            egui::pos2(arrow_rect.right(), hit_rect.top()),
+            hit_rect.right_bottom(),
+        );
+        let arrow_response = ui.interact(arrow_rect, section.id(), egui::Sense::click());
+        let label_response = ui.interact(
+            label_hit_rect,
+            section.id().with("label"),
+            egui::Sense::click(),
+        );
+        if arrow_response.clicked() || label_response.clicked() {
             section.toggle(ui);
         }
 
@@ -413,24 +426,17 @@ impl Agenthera {
             Vec2::new(ui.available_width(), AGENT_TOOLS_HEADER_HEIGHT),
             egui::Sense::hover(),
         );
-        if header_response.hovered() {
+        if arrow_response.hovered() || label_response.hovered() {
             ui.painter().rect_filled(
                 header_rect,
                 4.0,
                 ui.visuals().widgets.hovered.bg_fill,
             );
         }
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(
-                header_rect.left() + ui.spacing().indent * 0.5,
-                header_rect.center().y,
-            ),
-            Vec2::splat(ui.spacing().icon_width),
-        );
         egui::containers::collapsing_header::paint_default_icon(
             ui,
             section.openness(ui.ctx()),
-            &header_response.clone().with_new_rect(icon_rect),
+            &arrow_response,
         );
         let label_rect = egui::Rect::from_min_max(
             egui::pos2(header_rect.left() + ui.spacing().indent, header_rect.top()),
