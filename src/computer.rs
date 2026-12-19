@@ -3737,8 +3737,7 @@ mod tests {
                 height: 360
             }
         );
-        let second =
-            image_rect_to_region(&m, first, first.image_size(&m), 64, 36, 64, 36).unwrap();
+        let second = image_rect_to_region(&m, first, first.image_size(&m), 64, 36, 64, 36).unwrap();
         assert_eq!(
             second,
             CaptureRegion {
@@ -3763,8 +3762,7 @@ mod tests {
             dpi_x: 96,
             dpi_y: 96,
         };
-        let preview = Preview::from_rgb_native(RgbImage::new(3840, 2160))
-            .into_quarter_resolution();
+        let preview = Preview::from_rgb_native(RgbImage::new(3840, 2160)).into_quarter_resolution();
         assert_eq!(preview.dimensions(), (960, 540));
         assert_eq!(monitor.image_size(), preview.dimensions());
         assert_eq!(
