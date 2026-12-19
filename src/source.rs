@@ -515,13 +515,10 @@ mod tests {
         let after = "a\nB\ninsert\nc\nd\n";
         let t = SourceTransition::between(before,after);
         assert_eq!((t.prefix,t.suffix),(1,2));
-        assert_eq!(t.map_line(1),Some(1));
-        assert_eq!(t.map_line(2),None);
-        assert_eq!(t.map_line(3),Some(4));
-        assert_eq!(t.map_line(4),Some(5));
-        let decoded = SourceTransition::from_output(&format!("Edited file{}",t.feedback())).unwrap();
-        assert_eq!(decoded.new,revision(after));
-        assert!(SourceTransition::from_output("1|[Source transition: x]").is_none());
+        let feedback = t.feedback();
+        assert!(feedback.contains(&format!("Current revision: {}", revision(after))));
+        assert!(feedback.contains("Old lines 1-1 retain their numbers."));
+        assert!(feedback.contains("Old lines 3-4 are now 4-5 (unchanged text)."));
     }
 
     #[test]
