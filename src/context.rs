@@ -211,7 +211,10 @@ mod tests {
         assert!(used < 4096 * 95 / 100);
         assert_eq!(context.count(), 1);
         assert!(messages[1]["content"].as_str().unwrap().contains(objective));
-        assert!(messages[1]["content"].as_str().unwrap().contains("Wrote 20000 bytes to a.rs"));
+        assert!(messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Wrote 20000 bytes to a.rs"));
         for (i, message) in messages.iter().enumerate() {
             if role(message) == "tool" {
                 assert!(messages[..i].iter().any(|m| m["tool_calls"].as_array().is_some_and(|calls| calls.iter().any(|c| c["id"] == message["tool_call_id"]))));
