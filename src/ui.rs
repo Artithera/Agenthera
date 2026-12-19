@@ -265,21 +265,14 @@ impl Session {
             if tool.draft {
                 tool.name.push_str(name);
                 tool.title = if tool.name.is_empty() { "Preparing tool".into() } else { tool.name.clone() };
-                let computer_prefix = tool.name.is_empty() || "computer".starts_with(&tool.name);
-                if computer_prefix {
-                    message.text = "[Desktop action arguments hidden]".into();
-                } else {
-                    if message.text == "[Desktop action arguments hidden]" { message.text.clear(); }
-                    message.text.push_str(arguments);
-                }
-                message.meter.add(name.len() + if computer_prefix { 0 } else { arguments.len() }, at);
+                message.text.push_str(arguments);
+                message.meter.add(name.len() + arguments.len(), at);
             }
         } else {
             let mut meter = StreamMeter::default();
             meter.add(name.len() + arguments.len(), at);
-            let computer_prefix = name.is_empty() || "computer".starts_with(name);
             self.push_activity(Message {
-                role: "tool".into(), text: if computer_prefix { "[Desktop action arguments hidden]".into() } else { arguments.to_owned() }, subagent: None, expanded: true, meter, animation: Default::default(),
+                role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter, animation: Default::default(),
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
                     name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, computer_image: None, finished_lines: None }),
             });
@@ -1477,6 +1470,7 @@ impl Agenthera {
             });
             let chat_id = self.sessions[self.selected].id.clone();
             let mut expansion_changed = false;
+            let mut screenshot_to_open = None;
             egui::ScrollArea::vertical().id_salt(("chat", &chat_id)).auto_shrink([false, false])
                 .stick_to_bottom(chat.follow).show(ui, |ui| {
                 centered(ui, f32::from(chat.width), |ui| {
@@ -1556,7 +1550,11 @@ impl Agenthera {
                                             if message.expanded {
                                                 // Reserve the image in the outer chat layout. Never put it in
                                                 // the nested activity scroll area that follows streamed text.
-                                                if screenshot { screenshot_attachment(ui, tool); }
+                                                if screenshot {
+                                                    if let Some(image) = screenshot_attachment(ui, tool) {
+                                                        screenshot_to_open = Some((tool.id, format!("Screenshot {}.png", tool.id), image));
+                                                    }
+                                                }
                                                 if cached && writing { preview = write_preview(&message.text); }
                                                 if cached && editing { edit_args = partial_edit_preview(&message.text); }
                                                 let height = if editing { Some(WRITE_ACTIVITY_MAX_HEIGHT) }
@@ -1656,6 +1654,9 @@ impl Agenthera {
                     ui.add_space(12.0);
                 });
             });
+            if let Some((id, title, image)) = screenshot_to_open {
+                self.ide.editor.open_image(id, title, image);
+            }
             if expansion_changed { self.mark_history(self.selected, false); }
         });
     }
@@ -1976,32 +1977,44 @@ fn review_activity(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &mut
     }
 }
 
-fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
+fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) -> Option<egui::ColorImage> {
     let dimensions = if let Some(image) = &tool.computer_image {
         image.resolution()
     } else if let Some(artifact) = &tool.screenshot_artifact {
         if !artifact.valid_size() {
             muted(ui, "Screenshot dimensions are invalid.");
-            return;
+            return None;
         }
         [artifact.width as usize, artifact.height as usize]
     } else {
         if tool.output.is_some() { muted(ui, "No screenshot image was retained."); }
-        return;
+        return None;
     };
     if dimensions[0] == 0 || dimensions[1] == 0 {
         muted(ui, "Screenshot pixels are unavailable.");
-        return;
+        return None;
     }
     let computer = tool.computer_image.is_some();
-    muted(ui, format!("Captured {} · {} × {}", if computer { "desktop (transient, not saved)" } else { "browser screenshot" }, dimensions[0], dimensions[1]));
+    let mut open_in_editor = false;
+    ui.horizontal(|ui| {
+        muted(ui, format!("Captured {} · {} × {}", if computer { "desktop (transient, not saved)" } else { "browser screenshot" }, dimensions[0], dimensions[1]));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            open_in_editor = ui.small_button("Open in editor").clicked();
+        });
+    });
     muted(ui, tool.screenshot_vision.as_deref().unwrap_or("Model image delivery not recorded."));
+    if open_in_editor {
+        if let Some(image) = &tool.computer_image {
+            return Some(image.clone());
+        }
+        return tool.screenshot_artifact.as_ref().and_then(|artifact| artifact.color_image().ok());
+    }
     let original = Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
     let scale = (ui.available_width().max(1.0) / original.x).min(720.0 / original.y).min(1.0);
     let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
         tool.screenshot = None;
-        return;
+        return None;
     }
     if tool.screenshot.is_none() {
         let decoded = if let Some(image) = &tool.computer_image {
@@ -2013,13 +2026,14 @@ fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) {
             Ok(image) => tool.screenshot = Some(ui.ctx().load_texture(format!("preview-{}", tool.id), image, egui::TextureOptions::LINEAR)),
             Err(error) => {
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, error, FontId::proportional(13.0), RED);
-                return;
+                return None;
             }
         }
     }
     if let Some(texture) = &tool.screenshot {
         ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
     }
+    None
 }
 
 fn activity_body_sized(ui: &mut egui::Ui, source_height: Option<f32>, body: impl FnOnce(&mut egui::Ui)) {
@@ -3547,6 +3561,27 @@ mod activity_tests {
         assert!(!chat.messages[0].tool.as_ref().unwrap().draft);
         assert_eq!(chat.messages[0].tool.as_ref().unwrap().live_output, "output");
         assert!(chat.messages[1].tool.as_ref().unwrap().live_output.is_empty());
+    }
+
+    #[test]
+    fn computer_tool_streams_retain_arguments_during_generation_and_history() {
+        let mut chat = session();
+        let now = Instant::now();
+        chat.tool_draft(12, "compu", r#"{"action":"click","#, now);
+        chat.tool_draft(12, "ter", r#" "monitor":1,"x":420,"y":280,"button":"left"}"#, now);
+        let expected = r#"{"action":"click", "monitor":1,"x":420,"y":280,"button":"left"}"#;
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].text, expected);
+        assert_eq!(chat.messages[0].tool.as_ref().unwrap().name, "computer");
+
+        chat.start_tool(12, "Computer: click".into(), expected.into());
+        assert_eq!(chat.messages[0].text, expected);
+        let saved = serde_json::to_string(&chat).unwrap();
+        let restored: Session = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.messages[0].text, expected);
+        assert!(restored.messages[0].text.contains(r#""x":420"#));
+        assert!(restored.messages[0].text.contains(r#""y":280"#));
+        assert!(!saved.contains("[Desktop action arguments hidden]"));
     }
 
     #[test]

@@ -399,6 +399,14 @@ pub(super) struct Editor {
 enum Tab {
     File(File),
     Live(LiveFile),
+    Image(ImageTab),
+}
+
+struct ImageTab {
+    id: u64,
+    title: String,
+    image: egui::ColorImage,
+    texture: Option<egui::TextureHandle>,
 }
 
 struct LiveFile {
@@ -627,10 +635,19 @@ impl File {
 }
 
 impl Tab {
-    fn path(&self) -> &Path {
+    fn path(&self) -> Option<&Path> {
         match self {
-            Self::File(file) => &file.path,
-            Self::Live(live) => &live.file.path,
+            Self::File(file) => Some(&file.path),
+            Self::Live(live) => Some(&live.file.path),
+            Self::Image(_) => None,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::File(file) => file.path.file_name().and_then(|name| name.to_str()).unwrap_or("File"),
+            Self::Live(live) => live.file.path.file_name().and_then(|name| name.to_str()).unwrap_or("File"),
+            Self::Image(image) => &image.title,
         }
     }
 
@@ -641,7 +658,7 @@ impl Tab {
     fn live_id(&self) -> Option<u64> {
         match self {
             Self::Live(live) => Some(live.id),
-            Self::File(_) => None,
+            Self::File(_) | Self::Image(_) => None,
         }
     }
 }
@@ -651,7 +668,7 @@ impl Editor {
         self.tabs.iter().any(Tab::dirty)
     }
     pub fn selected_path(&self) -> Option<&Path> {
-        self.selected.and_then(|i| self.tabs.get(i)).map(Tab::path)
+        self.selected.and_then(|i| self.tabs.get(i)).and_then(Tab::path)
     }
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
@@ -721,6 +738,21 @@ impl Editor {
         }
     }
 
+    pub fn open_image(&mut self, id: u64, title: String, image: egui::ColorImage) {
+        if let Some(index) = self.tabs.iter().position(|tab| matches!(tab, Tab::Image(existing) if existing.id == id)) {
+            if let Tab::Image(existing) = &mut self.tabs[index] {
+                existing.title = title;
+                existing.image = image;
+                existing.texture = None;
+            }
+            self.selected = Some(index);
+        } else {
+            self.tabs.push(Tab::Image(ImageTab { id, title, image, texture: None }));
+            self.selected = Some(self.tabs.len() - 1);
+        }
+        self.notice.clear();
+    }
+
     pub fn begin_live(&mut self, begin: Begin) {
         let path = begin.path.canonicalize().unwrap_or_else(|_| begin.path.clone());
         if !path.starts_with(&self.root) {
@@ -781,7 +813,10 @@ impl Editor {
         let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) else {
             return;
         };
-        let path = self.tabs[index].path().to_owned();
+        let path = match &self.tabs[index] {
+            Tab::Live(live) => live.file.path.clone(),
+            _ => return,
+        };
         match File::read(path) {
             Ok(file) => self.tabs[index] = Tab::File(file),
             Err(_) => self.close(index),
@@ -792,7 +827,10 @@ impl Editor {
         let Some(index) = self.tabs.iter().position(|tab| tab.live_id() == Some(id)) else {
             return;
         };
-        let path = self.tabs[index].path().to_owned();
+        let path = match &self.tabs[index] {
+            Tab::Live(live) => live.file.path.clone(),
+            _ => return,
+        };
         match File::read(path) {
             Ok(file) => {
                 self.tabs[index] = Tab::File(file);
@@ -869,11 +907,7 @@ impl Editor {
                         ui.horizontal(|ui| {
                             for (i, tab) in self.tabs.iter().enumerate() {
                                 let selected = self.selected == Some(i);
-                                let name = tab
-                                    .path()
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("File");
+                                let name = tab.name();
                                 let fill = if selected { BG } else { SIDE };
                                 let response = Frame::default()
                                     .fill(fill)
@@ -882,14 +916,11 @@ impl Editor {
                                     .inner_margin(egui::Margin::symmetric(8, 3))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            let glyph = if tab
-                                                .path()
-                                                .extension()
-                                                .is_some_and(|e| e == "rs")
-                                            {
-                                                Glyph::Rust
-                                            } else {
-                                                Glyph::File
+                                            let glyph = match tab {
+                                                Tab::Image(_) => Glyph::Layers,
+                                                Tab::File(file) if file.path.extension().is_some_and(|e| e == "rs") => Glyph::Rust,
+                                                Tab::Live(live) if live.file.path.extension().is_some_and(|e| e == "rs") => Glyph::Rust,
+                                                _ => Glyph::File,
                                             };
                                             icon(
                                                 ui,
@@ -1015,6 +1046,34 @@ impl Editor {
                 }
             });
         }
+        if let Tab::Image(image) = &mut self.tabs[index] {
+            let [width, height] = image.image.resolution();
+            ui.horizontal(|ui| {
+                icon(ui, Glyph::Layers, 15.0, MUTED);
+                ui.label(RichText::new(&image.title).size(13.0).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{width} × {height} · Read only")).size(12.0).color(MUTED));
+                });
+            });
+            ui.separator();
+            let texture = image.texture.get_or_insert_with(|| ui.ctx().load_texture(
+                format!("editor-image-{}", image.id),
+                image.image.clone(),
+                egui::TextureOptions::LINEAR,
+            ));
+            let original = Vec2::new(width as f32, height as f32);
+            let available = ui.available_size();
+            let scale = (available.x.max(1.0) / original.x.max(1.0))
+                .min(available.y.max(1.0) / original.y.max(1.0))
+                .min(1.0);
+            egui::ScrollArea::both().id_salt(("editor-image", image.id))
+                .auto_shrink([false, false]).show(ui, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.image((texture.id(), original * scale));
+                    });
+                });
+            return None;
+        }
         let mut decision = None;
         let (file, live_id, live_status, live_detail, live_invalid, live_progress, live_counts, mut live_follow, mut live_follow_reanchor, mut live_follow_offset) =
             match &mut self.tabs[index] {
@@ -1028,6 +1087,7 @@ impl Editor {
                     (&mut live.file, Some(id), Some(status), Some(detail), invalid, Some(progress), Some(counts), Some(&mut live.follow), Some(&mut live.follow_reanchor), Some(&mut live.follow_offset))
                 }
                 Tab::File(file) => (file, None, None, None, false, None, None, None, None, None),
+                Tab::Image(_) => unreachable!("image tabs return before file rendering"),
             };
         let save_key = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let mut save = false;
@@ -1373,6 +1433,28 @@ mod tests {
         editor.close(0);
         assert_eq!(editor.selected, Some(0));
         assert!(!editor.dirty());
+    }
+
+    #[test]
+    fn screenshot_images_open_in_center_editor_as_read_only_reusable_tabs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut editor = Editor::default();
+        editor.reset(root);
+        let initial_count = editor.tab_count();
+        let image = egui::ColorImage::new([2, 3], vec![Color32::WHITE; 6]);
+        editor.open_image(41, "Screenshot 41.png".into(), image.clone());
+
+        assert_eq!(editor.tab_count(), initial_count + 1);
+        assert_eq!(editor.selected_path(), None);
+        assert!(!editor.dirty());
+        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
+            if tab.id == 41 && tab.title == "Screenshot 41.png" && tab.image.resolution() == [2, 3]));
+
+        let replacement = egui::ColorImage::new([4, 2], vec![Color32::BLACK; 8]);
+        editor.open_image(41, "Screenshot 41.png".into(), replacement);
+        assert_eq!(editor.tab_count(), initial_count + 1);
+        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
+            if tab.id == 41 && tab.image.resolution() == [4, 2] && tab.texture.is_none()));
     }
 
     #[test]
