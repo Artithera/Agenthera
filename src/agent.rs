@@ -5641,8 +5641,6 @@ mod tests {
         );
     }
 
-
-
     #[test]
     fn deadline_watchdog_cancels_expired_tasks() {
         let cancel = Arc::new(AtomicBool::new(false));
