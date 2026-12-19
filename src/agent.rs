@@ -622,19 +622,19 @@ mod computer_tool_tests {
         assert!(instructions.contains("then use click_target"));
         assert!(instructions.contains("complete visible rectangle as bounds"));
         assert!(instructions.contains("isolated app client area"));
-        assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
-        assert!(instructions.contains("Verify the expected state change after each action"));
-        assert!(instructions.contains("fresh UI Automation inventory"));
+        assert!(parameters["reset"]["description"].as_str().unwrap().contains("full selected monitor or application viewport"));
+        assert!(instructions.contains("Verify the expected UI state change after every action"));
+        assert!(instructions.contains("fresh UI Automation IDs"));
         assert!(instructions.contains("visual coordinates"));
         assert!(instructions.contains("exact target_id"));
         assert!(parameters["x"]["description"]
             .as_str()
             .unwrap()
-            .contains("With a rectangle, x is its top-left edge"));
+            .contains("With a click rectangle, x is its top-left edge"));
         assert!(parameters["y"]["description"]
             .as_str()
             .unwrap()
-            .contains("With a rectangle, y is its top-left edge"));
+            .contains("With a click rectangle, y is its top-left edge"));
         assert!(instructions.contains("inspect it and use the new ID before the next action"));
         assert!(instructions.contains("screenshot_id"));
         assert!(instructions.contains("expires after 30 seconds"));
@@ -5854,18 +5854,18 @@ mod tests {
         assert!(description.contains("action=monitors"));
         assert!(description.contains("screenshot_id"));
         assert!(description.contains("confidence >= 0.65"));
-        assert!(description.contains("per-monitor DPI aware"));
+        assert!(description.contains("per-monitor DPI awareness"));
         assert!(description.contains("one orientation composite"));
         assert!(description.contains("composite is for inspection only"));
         assert!(description.contains("single-display screenshot, also attached at 25% of native width and height"));
-        assert!(description.contains("without monitor to capture"));
+        assert!(description.contains("Omit monitor only for"));
         assert!(description.contains("windows/window"));
         assert!(description.contains("windows/window"));
         assert!(description.contains("isolated app client area"));
-        assert!(description.contains("selected native screenshot"));
+        assert!(description.contains("latest attached screenshot"));
         assert!(description.contains("Zoom crops are visual-only"));
-        assert!(description.contains("post-action screenshots"));
-        assert!(description.contains("Verify the expected state change"));
+        assert!(description.contains("Each input returns one fresh screenshot"));
+        assert!(description.contains("Verify the expected UI state change"));
         assert!(description.contains("Escape revokes control"));
         let schema = computer_tool()["function"]["parameters"]["properties"].clone();
         assert!(
