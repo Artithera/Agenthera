@@ -987,7 +987,6 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
                 )
             }
         }
-        "targets" => format_accessible_targets(&shared, window_target.as_ref(), &monitor, frame)?,
         "move" => {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
