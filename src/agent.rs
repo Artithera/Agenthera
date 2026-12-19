@@ -1647,7 +1647,12 @@ impl TurnWork {
         })
     }
 
-    fn reuse_read(root: &Path, job: &ToolJob, config: &Config, messages: &[Value]) -> Option<String> {
+    fn reuse_read(
+        root: &Path,
+        job: &ToolJob,
+        config: &Config,
+        messages: &[Value],
+    ) -> Option<String> {
         if job.name != "read_file" || config.semantic.is_some() { return None; }
         let args = job.args.as_ref().ok()?;
         if args["refresh"] == true { return None; }
@@ -2930,7 +2935,9 @@ impl<'a> FilePreviews<'a> {
         let target = writable(root, path).ok()?;
         let relative = target.strip_prefix(root).ok()?;
         if review::sensitive_read(Path::new(path)) || review::sensitive_read(relative) { return None; }
-        if fs::symlink_metadata(&target).is_ok() { return None; }
+        if fs::symlink_metadata(&target).is_ok() {
+            return None;
+        }
         let original = String::new();
         let range = 0..0;
         let size = original.len() - range.len();
@@ -4502,7 +4509,12 @@ mod tests {
             work.observe(std::slice::from_ref(&job), std::slice::from_ref(&result));
             assert_eq!(work.stalled, n);
         }
-        let edit = ToolJob { id: "b".into(), name: "live_edit".into(), args: Ok(json!({"path":"a.rs","instruction":"Change the value"})), activity_id: 2 };
+        let edit = ToolJob {
+            id: "b".into(),
+            name: "live_edit".into(),
+            args: Ok(json!({"path":"a.rs","instruction":"Change the value"})),
+            activity_id: 2,
+        };
         let changed = JobResult { message: json!({"content":"Edited a.rs"}), success: true, image: None };
         work.observe(&[edit], &[changed]);
         assert_eq!(work.stalled, 0);
@@ -4685,7 +4697,10 @@ mod tests {
         assert!(record("live_edit", json!({"path":"a.rs"}), true).is_some());
         assert_eq!(record("screenshot", json!({}), true), Some("tests"));
         assert_eq!(record("screenshot", json!({"expect_text":"OK"}), true), None);
-        assert_eq!(record("live_edit", json!({"path":"a.rs"}), true), Some("tests and smoke check"));
+        assert_eq!(
+            record("live_edit", json!({"path":"a.rs"}), true),
+            Some("tests and smoke check")
+        );
         assert_eq!(record("run_command", json!({"purpose":"verify"}), true), None);
         assert_eq!(record("run_command", json!({"purpose":"verify"}), false), Some("tests and smoke check"));
     }
@@ -4711,7 +4726,11 @@ mod tests {
             ),
             None
         );
-        assert!(record("live_edit", json!({"path":"styles.css"}), true, None).unwrap().contains("screenshot"));
+        assert!(
+            record("live_edit", json!({"path":"styles.css"}), true, None)
+                .unwrap()
+                .contains("screenshot")
+        );
     }
 
     #[test]
@@ -6124,7 +6143,10 @@ mod tests {
 
         let write = by_name("write_file");
         assert!(write["function"]["description"].as_str().unwrap().contains("never overwrites"));
-        assert!(write["function"]["description"].as_str().unwrap().contains("live_edit"));
+        assert!(write["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("live_edit"));
 
         if cfg!(windows) {
             let live = by_name("live_edit");
