@@ -1581,7 +1581,7 @@ mod tests {
                 && tab.screens[0].image.resolution() == [2, 3]
                 && tab.screens[1].image.resolution() == [4, 2]));
 
-        let replacement = egui::ColorImage::new([8, 5], vec![Color32::GRAY; 40]);
+        let replacement = egui::ColorImage::new([8, 5], vec![Color32::from_gray(128); 40]);
         editor.open_computer_images(vec![("Monitor 1 · Portrait".into(), replacement)]);
         assert_eq!(editor.tab_count(), count);
         assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::ComputerPreview(tab)
