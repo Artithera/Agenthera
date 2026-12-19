@@ -512,14 +512,14 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             }
         }
         "move" => {
-            let mapped = point(args, "x", "y", &monitor, region, image_size, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, region, desktop_origin, &shared)?;
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             format!("Moved pointer to screenshot coordinate ({}, {}) on monitor {}.\n{}",
                 mapped.screenshot.0, mapped.screenshot.1, monitor.index,
                 coordinate_diagnostic(&monitor, mapped)?)
         }
         "click" | "double_click" | "right_click" => {
-            let mapped = point(args, "x", "y", &monitor, region, image_size, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, region, desktop_origin, &shared)?;
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             let b = if action == "right_click" { 3 } else {
                 match args["button"].as_str().unwrap_or("left") {
@@ -540,8 +540,8 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                 if count == 2 {" twice"} else {""}, coordinate_diagnostic(&monitor, mapped)?)
         }
         "drag" => {
-            let start = point(args, "from_x", "from_y", &monitor, region, image_size, desktop_origin, &shared)?;
-            let end = point(args, "x", "y", &monitor, region, image_size, desktop_origin, &shared)?;
+            let start = point(args, "from_x", "from_y", &monitor, region, desktop_origin, &shared)?;
+            let end = point(args, "x", "y", &monitor, region, desktop_origin, &shared)?;
             let input = Held::Button(1);
             move_to(start.desktop.0, start.desktop.1)?;
             hold(&shared, input)?;
@@ -560,7 +560,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                 coordinate_diagnostic(&monitor, start)?, coordinate_diagnostic(&monitor, end)?)
         }
         "scroll" => {
-            let mapped = point(args, "x", "y", &monitor, region, image_size, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, region, desktop_origin, &shared)?;
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             let direction = args["direction"].as_str().unwrap_or("down");
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1,20) as u32;
@@ -791,7 +791,6 @@ fn point(
     y: &str,
     monitor: &Monitor,
     region: CaptureRegion,
-    image_size: (u32, u32),
     desktop_origin: (i32, i32),
     shared: &Shared,
 ) -> Result<MappedPoint, String> {
@@ -804,7 +803,7 @@ fn point(
     let desktop = map_view_image_point(
         monitor,
         region,
-        image_size,
+        region.image_size(),
         screenshot.0,
         screenshot.1,
         desktop_origin,
