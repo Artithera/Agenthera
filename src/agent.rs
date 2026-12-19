@@ -2398,7 +2398,9 @@ fn format_tool_error(name: &str, error: &str) -> String {
             "Error: {error}\n[Agenthera tool failure: tool=computer; category=not_found. {STALE_APPLICATION_WINDOW_RECOVERY}]"
         );
     }
-    if name == "screenshot" && error.starts_with("Screenshot captured; rendered text assertion failed:") {
+    if name == "screenshot"
+        && error.starts_with("Screenshot captured; rendered text assertion failed:")
+    {
         return format!(
             "Error: {error}\n[Agenthera tool failure: tool=screenshot; category=execution. The browser captured the page, but the requested visible-text assertion did not pass. Inspect the attached screenshot and diagnostic. A single-line expect_text is one contiguous phrase; use a literal newline between independent snippets (for example: Goby\\nAbout Me\\nProjects). If the screenshot visibly contains the labels, correct only the assertion and recapture. Change page content only when the screenshot shows it is missing. A separate command test does not clear this failed assertion. Do not claim verification until a later screenshot reports Render smoke check passed.]"
         );
@@ -6199,7 +6201,10 @@ mod tests {
         };
         verification.record(root, &failed_screenshot, &failed_result);
         assert!(verification.rendered, "the browser did capture an image");
-        assert!(verification.smoked, "the captured render is distinct from its text assertion");
+        assert!(
+            verification.smoked,
+            "the captured render is distinct from its text assertion"
+        );
         assert!(verification.text_assertion_pending);
 
         let command_test = ToolJob {
@@ -6232,7 +6237,10 @@ mod tests {
             image: Some(Vec::new()),
         };
         verification.record(root, &visual_only, &passing_visual);
-        assert!(verification.text_assertion_pending, "omitting expect_text must not waive a failed assertion");
+        assert!(
+            verification.text_assertion_pending,
+            "omitting expect_text must not waive a failed assertion"
+        );
 
         let passing_assertion = ToolJob {
             id: "screenshot-passed".into(),
@@ -6272,10 +6280,15 @@ mod tests {
         assert!(!names.contains("edit_file") && !names.contains("apply_patch"));
         assert!(!names.contains("apply_anchored"));
         assert_eq!(names.contains("live_edit"), cfg!(windows));
-        let screenshot = tools.iter().find(|t| t["function"]["name"] == "screenshot").unwrap();
+        let screenshot = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "screenshot")
+            .unwrap();
         let screenshot_description = screenshot["function"]["description"].as_str().unwrap();
         assert!(screenshot_description.contains("single-line value is one contiguous phrase"));
-        assert!(screenshot_description.contains("A captured image with a failed text assertion is not a passing verification"));
+        assert!(screenshot_description.contains(
+            "A captured image with a failed text assertion is not a passing verification"
+        ));
         let read = tools.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
         assert_eq!(read["function"]["parameters"]["properties"]["offset"]["type"], "integer");
         assert_eq!(read["function"]["parameters"]["properties"]["binary"]["type"], "boolean");
