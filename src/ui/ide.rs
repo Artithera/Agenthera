@@ -1469,14 +1469,18 @@ mod tests {
         editor.open_computer_image(first);
         let count = editor.tab_count();
         assert_eq!(count, 1);
-        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
-            if tab.id == u64::MAX && tab.title == "Computer Use · Latest" && tab.image.resolution() == [2, 3]));
+        assert!(
+            matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
+            if tab.id == u64::MAX && tab.title == "Computer Use · Latest" && tab.image.resolution() == [2, 3])
+        );
 
         let replacement = egui::ColorImage::new([4, 2], vec![Color32::BLACK; 8]);
         editor.open_computer_image(replacement);
         assert_eq!(editor.tab_count(), count);
-        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
-            if tab.id == u64::MAX && tab.image.resolution() == [4, 2] && tab.texture.is_none()));
+        assert!(
+            matches!(&editor.tabs[editor.selected.unwrap()], Tab::Image(tab)
+            if tab.id == u64::MAX && tab.image.resolution() == [4, 2] && tab.texture.is_none())
+        );
     }
 
     #[test]
