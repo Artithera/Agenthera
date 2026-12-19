@@ -2,7 +2,9 @@
 // Licensed under AGPL-3.0-only with additional terms under Section 7.
 
 use crate::screenshot::Preview;
-use crate::window::{self, NativeWindow};
+#[path = "window.rs"]
+mod window;
+use self::window::NativeWindow;
 use image::{Rgb, RgbImage};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
