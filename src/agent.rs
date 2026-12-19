@@ -576,7 +576,8 @@ mod computer_tool_tests {
         assert_eq!(parameters["height"]["minimum"], 2);
         assert_eq!(parameters["reset"]["type"], "boolean");
         let instructions = definition["function"]["description"].as_str().unwrap();
-        assert!(instructions.contains("each display must remain a distinct image"));
+        assert!(instructions.contains("composes them into one desktop-wide image"));
+        assert!(instructions.contains("25% of its original width and height"));
         assert!(instructions.contains("UI Automation"));
         assert!(instructions.contains("action=click_target"));
         assert!(instructions.contains("Pixel-point clicks without a rectangle"));
@@ -5751,7 +5752,7 @@ mod tests {
             schema["monitor"]["description"]
                 .as_str()
                 .unwrap()
-                .contains("matching monitor index for subsequent screenshots")
+                .contains("capture only that display at native resolution")
         );
         assert_eq!(schema["settle_ms"]["minimum"], 0);
         assert_eq!(schema["settle_ms"]["maximum"], 5000);
