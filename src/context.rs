@@ -1349,7 +1349,7 @@ mod tests {
         let result = read_archive_range(
             &root,
             Some(&id.chat_id),
-            &json!({"archive":archive,"start_line":1,"end_line":12}),
+            &json!({"archive":archive,"start_line":1,"end_line":40}),
             4096,
         )
         .unwrap();
