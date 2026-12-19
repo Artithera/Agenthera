@@ -999,7 +999,7 @@ Use monitor-local physical screenshot pixels. The runtime translates monitor ori
     let archive_identity = config.active_chat_id.clone().zip(config.active_chat_title.clone())
         .map(|(chat_id, chat_name)| crate::context::ArchiveIdentity { chat_id, chat_name });
     let embedding = crate::context::embedding_config(config);
-    let mut context = crate::context::Context::new_for_chat(
+    let mut context = crate::context::Context::new_for_chat_with_embedding(
         capacity, &messages, fallback, Some(&root), archive_identity, Some(embedding),
     );
     let mut overflow_retries = 0;
