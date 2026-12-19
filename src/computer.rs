@@ -523,7 +523,11 @@ fn require_fresh_window_inventory(action: &str, required: bool) -> Result<(), St
     }
 }
 
-pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
+fn capture_all_monitors_by_default(args: &Value) -> bool {
+    args.get("monitor").is_none_or(Value::is_null)
+}
+
+pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String> {
     let shared = current()?;
     let _gate = shared.gate.lock().map_err(|_| "Computer action lock unavailable.")?;
     check(&shared)?;
@@ -552,6 +556,12 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     };
 
     let requested_window = args.get("window_id").and_then(Value::as_str);
+    if action == "monitors" && capture_all_monitors_by_default(args) {
+        if requested_window.is_some() {
+            return Err("Do not pass window_id for a desktop-wide action.".into());
+        }
+        return capture_all_monitors(&shared, &monitors, desktop_origin, args);
+    }
     if action == "windows" {
         if requested_window.is_some() || args.get("monitor").is_some_and(|value| !value.is_null()) {
             return Err(
@@ -568,7 +578,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
         if recovered_stale_selection {
             report.push_str("\nThe previously selected application window ID was stale and its selection was cleared. Match the intended application by title or process, then select a current window_id from this inventory with action=window. Never reuse the stale ID. If the app is absent, report that before considering desktop-wide discovery.");
         }
-        return Ok((report, None));
+        return Ok((report, Vec::new()));
     }
 
     let window_target = match action {
@@ -673,7 +683,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             return Ok((format!(
                 "No new screenshot was captured for {target_label} at native viewport ({}, {}) {}x{} because that exact view is already available from the previous Computer Use action. Continue using that image. Set refresh:true only when the target may have changed outside Agenthera or you need a genuinely fresh capture.",
                 frame.region.x, frame.region.y, frame.region.width, frame.region.height
-            ), None));
+            ), Vec::new()));
         }
     }
 
@@ -994,8 +1004,114 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     } else {
         report
     };
-    Ok((report, Some(preview)))
+    Ok((report, vec![(target_label, preview)]))
 }
+fn capture_all_monitors(
+    shared: &Shared,
+    monitors: &[Monitor],
+    desktop_origin: (i32, i32),
+    args: &Value,
+) -> Result<(String, Vec<(String, Preview)>), String> {
+    const MAX_TOTAL_MONITOR_PIXELS: u64 = 80_000_000;
+    let total_pixels = monitors.iter().try_fold(0u64, |total, monitor| {
+        let pixels = u64::from(monitor.width as u32)
+            .checked_mul(u64::from(monitor.height as u32))
+            .ok_or("Monitor dimensions overflow the screenshot budget.")?;
+        total.checked_add(pixels).ok_or("Combined monitor dimensions overflow the screenshot budget.")
+    })?;
+    if total_pixels > MAX_TOTAL_MONITOR_PIXELS {
+        return Err(format!(
+            "Capturing all {} monitors at native resolution would require {total_pixels} pixels, exceeding the {} pixel safety budget. Select a specific monitor with action=monitors, monitor=N.",
+            monitors.len(), MAX_TOTAL_MONITOR_PIXELS
+        ));
+    }
+
+    wait_for_settle(shared, settle_delay_ms("monitors", args)?)?;
+    check(shared)?;
+
+    *shared
+        .selected_window
+        .lock()
+        .map_err(|_| "Computer selected window state unavailable.")? = None;
+    shared
+        .viewports
+        .lock()
+        .map_err(|_| "Computer viewport state unavailable.")?
+        .retain_monitors(monitors);
+    shared
+        .capture_history
+        .lock()
+        .map_err(|_| "Computer screenshot history unavailable.")?
+        .retain_monitors(monitors);
+
+    let cursor = cursor_position().ok().map(|(x, y)| {
+        (x.saturating_add(desktop_origin.0), y.saturating_add(desktop_origin.1))
+    });
+    let mut images = Vec::with_capacity(monitors.len());
+    let mut details = Vec::with_capacity(monitors.len());
+
+    for monitor in monitors {
+        check(shared)?;
+        let region = CaptureRegion::full(monitor)?;
+        let mut preview = capture(monitor, region, desktop_origin)?;
+        let frame = ViewportFrame {
+            region,
+            image_size: preview.dimensions(),
+        };
+        shared
+            .viewports
+            .lock()
+            .map_err(|_| "Computer viewport state unavailable.")?
+            .set(monitor.clone(), frame);
+        shared
+            .capture_history
+            .lock()
+            .map_err(|_| "Computer screenshot history unavailable.")?
+            .record(monitor.clone(), region);
+
+        if let Some((cursor_x, cursor_y)) = cursor {
+            let local_x = cursor_x.saturating_sub(monitor.x);
+            let local_y = cursor_y.saturating_sub(monitor.y);
+            if local_x >= 0
+                && local_y >= 0
+                && local_x < monitor.width
+                && local_y < monitor.height
+            {
+                preview.mark_pointer(local_x as u32, local_y as u32);
+            }
+        }
+
+        details.push(format!(
+            "Image {} corresponds to monitor {}: {} at desktop position ({}, {}), native resolution {}x{}.",
+            images.len() + 1,
+            monitor.index,
+            monitor.name,
+            monitor.x,
+            monitor.y,
+            monitor.width,
+            monitor.height
+        ));
+        images.push((format!("Monitor {} · {}", monitor.index, monitor.name), preview));
+    }
+
+    *shared
+        .monitor_inventory_required
+        .lock()
+        .map_err(|_| "Computer display inventory state unavailable.")? = false;
+    *shared
+        .window_refresh_required
+        .lock()
+        .map_err(|_| "Computer window recovery state unavailable.")? = false;
+
+    let report = format!(
+        "Detected {} active display monitor(s) and captured every monitor at native resolution. Each screenshot is attached separately and remains in its own coordinate frame; image order maps to the monitor indices below. Use monitor: N on subsequent screenshot, view and input actions to target one display. Coordinates are local pixels in that monitor's native-resolution screenshot, not global desktop coordinates.\n{}\n{}",
+        monitors.len(),
+        details.join("\n"),
+        monitor_report(monitors)
+    );
+    Ok((report, images))
+}
+
 const MAX_SETTLE_MS: u64 = 5_000;
 
 fn settle_delay_ms(action: &str, args: &Value) -> Result<u64, String> {
@@ -2426,6 +2542,14 @@ mod tests {
         assert!(map_image_point(&monitor, (1920, 1080), -1, 0).is_err());
         assert!(map_image_point(&monitor, (1920, 1080), 1920, 0).is_err());
         assert!(map_image_point(&monitor, (1920, 1080), 0, 1080).is_err());
+    }
+
+    #[test]
+    fn monitors_capture_all_by_default_and_allow_explicit_single_monitor() {
+        assert!(capture_all_monitors_by_default(&serde_json::json!({"action":"monitors"})));
+        assert!(capture_all_monitors_by_default(&serde_json::json!({"action":"monitors","monitor":null})));
+        assert!(!capture_all_monitors_by_default(&serde_json::json!({"action":"monitors","monitor":0})));
+        assert!(!capture_all_monitors_by_default(&serde_json::json!({"action":"monitors","monitor":1})));
     }
 
     #[test]

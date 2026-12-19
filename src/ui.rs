@@ -95,9 +95,9 @@ struct ToolCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     screenshot_vision: Option<String>,
     #[serde(skip)]
-    screenshot: Option<egui::TextureHandle>,
+    screenshots: Vec<egui::TextureHandle>,
     #[serde(skip)]
-    computer_image: Option<egui::ColorImage>,
+    computer_images: Vec<(String, egui::ColorImage)>,
     #[serde(skip)]
     finished_lines: Option<usize>,
 }
@@ -274,7 +274,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: arguments.to_owned(), subagent: None, expanded: true, meter, animation: Default::default(),
                 tool: Some(ToolCard { id, title: if name.is_empty() { "Preparing tool".into() } else { name.to_owned() },
-                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, computer_image: None, finished_lines: None }),
+                    name: name.to_owned(), draft: true, live_output: String::new(), output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshots: Vec::new(), computer_images: Vec::new(), finished_lines: None }),
             });
         }
     }
@@ -287,7 +287,7 @@ impl Session {
             role: "tool".into(), text: String::new(), subagent: None, expanded: false, meter: StreamMeter::default(), animation: Default::default(),
             tool: Some(ToolCard { id, title: name.clone(), name, draft: false, live_output: String::new(),
                 output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(),
-                arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, computer_image: None, finished_lines: None }),
+                arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshots: Vec::new(), computer_images: Vec::new(), finished_lines: None }),
         });
     }
 
@@ -327,7 +327,7 @@ impl Session {
             self.push_activity(Message {
                 role: "tool".into(), text: detail, subagent: None, expanded: true, meter: StreamMeter::default(), animation: Default::default(),
                 tool: Some(ToolCard { id, title, name: String::new(), draft: false, live_output: String::new(),
-                    output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshot: None, computer_image: None, finished_lines: None }),
+                    output: None, success: false, review: None, output_meter: StreamMeter::default(), reviewers: Vec::new(), arguments: None, screenshot_artifact: None, screenshot_vision: None, screenshots: Vec::new(), computer_images: Vec::new(), finished_lines: None }),
             });
         }
     }
@@ -350,7 +350,7 @@ impl Session {
             message.expanded = true;
             let card = message.tool.as_mut().unwrap();
             card.screenshot_artifact = Some(artifact);
-            card.screenshot = None;
+            card.screenshots.clear();
             true
         } else { false }
     }
@@ -1077,14 +1077,14 @@ impl Agenthera {
                         self.activities.push(format!("Screenshot attachment {id} could not be matched to its active tool card."));
                     }
                 }
-                Event::ComputerScreenshot { id, image } => {
+                Event::ComputerScreenshot { id, images } => {
                     if let Some(card) = self.sessions[self.selected].active_tool(id) {
-                        card.computer_image = Some(image);
-                        card.screenshot = None;
+                        card.computer_images = images;
+                        card.screenshots.clear();
                     }
                 }
                 Event::ScreenshotVision { id, detail } => {
-                    if let Some(card) = self.sessions[self.selected].messages.iter_mut().rev().filter_map(|m| m.tool.as_mut()).find(|t| t.id == id && (t.screenshot_artifact.is_some() || t.computer_image.is_some())) {
+                    if let Some(card) = self.sessions[self.selected].messages.iter_mut().rev().filter_map(|m| m.tool.as_mut()).find(|t| t.id == id && (t.screenshot_artifact.is_some() || !t.computer_images.is_empty())) {
                         card.screenshot_vision = Some(detail);
                     }
                     self.mark_history(self.selected, true);
@@ -1509,7 +1509,7 @@ impl Agenthera {
                                 let writing = message.tool.as_ref().is_some_and(|tool| tool.name == "write_file" || tool.title.starts_with("Write "));
                                 let patching = message.tool.as_ref().is_some_and(|tool| is_patch_tool(&tool.name, &tool.title));
                                 let editing = message.tool.as_ref().is_some_and(|tool| matches!(tool.name.as_str(), "edit_file" | "apply_patch" | "apply_anchored") || tool.title.starts_with("Edit ") || tool.title.starts_with("Patch "));
-                                let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || tool.computer_image.is_some() || tool.name == "computer" || tool.title.starts_with("Screenshot "));
+                                let screenshot = message.tool.as_ref().is_some_and(|tool| tool.screenshot_artifact.is_some() || !tool.computer_images.is_empty() || tool.name == "computer" || tool.title.starts_with("Screenshot "));
                                 let card_width = width;
                                 centered(ui, card_width, |ui| {
                                     let review_count = message.tool.as_ref().map_or(0, |t| t.reviewers.len());
@@ -1523,7 +1523,7 @@ impl Agenthera {
                                                 None => ("Running", PURPLE),
                                                 Some(output) if tool.success && output.starts_with("Partially ") => ("Partial", PURPLE),
                                                 Some(_) if tool.success => ("Completed", GREEN),
-                                                Some(_) if tool.screenshot_artifact.is_some() || tool.computer_image.is_some() => ("Captured · Check failed", RED),
+                                                Some(_) if tool.screenshot_artifact.is_some() || !tool.computer_images.is_empty() => ("Captured · Check failed", RED),
                                                 Some(_) => ("Failed", RED),
                                             };
                                             let metrics = tool.output_meter.label(true).or_else(|| message.meter.label(false));
@@ -1610,7 +1610,7 @@ impl Agenthera {
                                                         } else { plain_output(ui, "result", output); }
                                                     }
                                                 });
-                                            } else { tool.screenshot = None; }
+                                            } else { tool.screenshots.clear(); }
                                         } else {
                                             activity_header(ui, &mut message.expanded, "Reasoning / progress", MUTED, None, message.meter.label(false).as_deref());
                                             if message.expanded {
@@ -1976,60 +1976,99 @@ fn review_activity(ui: &mut egui::Ui, cache: &mut CommonMarkCache, message: &mut
 }
 
 fn screenshot_attachment(ui: &mut egui::Ui, tool: &mut ToolCard) -> Option<egui::ColorImage> {
-    let dimensions = if let Some(image) = &tool.computer_image {
-        image.resolution()
+    let computer = !tool.computer_images.is_empty();
+    let image_count = if computer {
+        tool.computer_images.len()
     } else if let Some(artifact) = &tool.screenshot_artifact {
         if !artifact.valid_size() {
             muted(ui, "Screenshot dimensions are invalid.");
             return None;
         }
-        [artifact.width as usize, artifact.height as usize]
+        1
     } else {
         if tool.output.is_some() { muted(ui, "No screenshot image was retained."); }
         return None;
     };
-    if dimensions[0] == 0 || dimensions[1] == 0 {
-        muted(ui, "Screenshot pixels are unavailable.");
+    let first_dimensions = if computer {
+        tool.computer_images.first().map(|(_, image)| image.resolution())
+    } else {
+        tool.screenshot_artifact.as_ref().map(|artifact| [artifact.width as usize, artifact.height as usize])
+    };
+    if image_count == 0 || first_dimensions.is_none() {
+        if tool.output.is_some() { muted(ui, "Screenshot pixels are unavailable."); }
         return None;
     }
-    let computer = tool.computer_image.is_some();
+
     let mut open_in_editor = false;
     ui.horizontal(|ui| {
-        muted(ui, format!("Captured {} · {} × {}", if computer { "desktop (transient, not saved)" } else { "browser screenshot" }, dimensions[0], dimensions[1]));
+        if computer {
+            muted(ui, format!("Captured {image_count} native-resolution desktop screenshot(s) · transient, not saved"));
+        } else {
+            muted(ui, "Captured browser screenshot");
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             open_in_editor = ui.small_button("Open in editor").clicked();
         });
     });
     muted(ui, tool.screenshot_vision.as_deref().unwrap_or("Model image delivery not recorded."));
     if open_in_editor {
-        if let Some(image) = &tool.computer_image {
-            return Some(image.clone());
+        if computer {
+            return tool.computer_images.first().map(|(_, image)| image.clone());
         }
         return tool.screenshot_artifact.as_ref().and_then(|artifact| artifact.color_image().ok());
     }
-    let original = Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
-    let scale = (ui.available_width().max(1.0) / original.x).min(720.0 / original.y).min(1.0);
-    let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        tool.screenshot = None;
-        return None;
-    }
-    if tool.screenshot.is_none() {
-        let decoded = if let Some(image) = &tool.computer_image {
-            Ok(image.clone())
-        } else {
-            tool.screenshot_artifact.as_ref().ok_or_else(|| "Screenshot pixels are unavailable.".to_owned()).and_then(|artifact| artifact.color_image())
-        };
-        match decoded {
-            Ok(image) => tool.screenshot = Some(ui.ctx().load_texture(format!("preview-{}", tool.id), image, egui::TextureOptions::LINEAR)),
-            Err(error) => {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, error, FontId::proportional(13.0), RED);
-                return None;
+
+    if tool.screenshots.len() != image_count {
+        tool.screenshots.clear();
+        if computer {
+            for (index, (_, image)) in tool.computer_images.iter().enumerate() {
+                tool.screenshots.push(ui.ctx().load_texture(
+                    format!("preview-{}-{index}", tool.id),
+                    image.clone(),
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        } else if let Some(artifact) = &tool.screenshot_artifact {
+            match artifact.color_image() {
+                Ok(image) => tool.screenshots.push(ui.ctx().load_texture(
+                    format!("preview-{}", tool.id),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )),
+                Err(error) => {
+                    muted(ui, error);
+                    return None;
+                }
             }
         }
     }
-    if let Some(texture) = &tool.screenshot {
-        ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+
+    let render = |ui: &mut egui::Ui, label: &str, dimensions: [usize; 2], texture: &egui::TextureHandle| {
+        if dimensions[0] == 0 || dimensions[1] == 0 {
+            muted(ui, "Screenshot pixels are unavailable.");
+            return;
+        }
+        muted(ui, format!("{label} · {} × {}", dimensions[0], dimensions[1]));
+        let original = Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
+        let scale = (ui.available_width().max(1.0) / original.x)
+            .min(720.0 / original.y)
+            .min(1.0);
+        let (rect, _) = ui.allocate_exact_size(original * scale, egui::Sense::hover());
+        if ui.is_rect_visible(rect) {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    };
+    if computer {
+        for ((label, image), texture) in tool.computer_images.iter().zip(&tool.screenshots) {
+            render(ui, label, image.resolution(), texture);
+        }
+    } else if let (Some(dimensions), Some(texture)) = (first_dimensions, tool.screenshots.first()) {
+        render(ui, "Browser screenshot", dimensions, texture);
     }
     None
 }
