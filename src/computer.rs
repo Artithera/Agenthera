@@ -847,7 +847,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "click" | "double_click" | "right_click" => {
-            let mapped = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             let button = if action == "right_click" {
@@ -910,8 +910,8 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             }
         }
         "drag" => {
-            let start = point(args, "from_x", "from_y", &monitor, &monitors, frame, desktop_origin, &shared)?;
-            let end = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
+            let start = point(args, "from_x", "from_y", &monitor, frame, desktop_origin, &shared)?;
+            let end = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(end.screenshot);
             let input = Held::Button(1);
             move_pointer_slerp(&shared, start.desktop)?;
@@ -928,7 +928,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "scroll" => {
-            let mapped = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
+            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             let direction = args["direction"].as_str().unwrap_or("down");
