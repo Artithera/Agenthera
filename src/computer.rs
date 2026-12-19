@@ -91,6 +91,50 @@ fn stitched_monitor_image_rect(frame: StitchedFrame, monitor: &Monitor) -> (i32,
     let bottom = (f64::from(monitor.y - frame.desktop_origin.1 + monitor.height) * sy).round() as i32;
     (left, top, right - left, bottom - top)
 }
+fn stitched_rect_to_monitor(
+    frame: StitchedFrame,
+    monitor: &Monitor,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+) -> Result<(u32, u32, u32, u32), String> {
+    if x < 0 || y < 0 || width < 8 || height < 8
+        || x.checked_add(width).is_none_or(|right| right > i64::from(frame.image_size.0))
+        || y.checked_add(height).is_none_or(|bottom| bottom > i64::from(frame.image_size.1)) {
+        return Err(format!(
+            "Stitched crop must be at least 8x8 pixels and fully inside the {}x{} composite.",
+            frame.image_size.0, frame.image_size.1
+        ));
+    }
+    let scale_left = x * i64::from(frame.native_size.0) / i64::from(frame.image_size.0);
+    let scale_top = y * i64::from(frame.native_size.1) / i64::from(frame.image_size.1);
+    let right_pixel = x + width;
+    let bottom_pixel = y + height;
+    let scale_right = (right_pixel * i64::from(frame.native_size.0)
+        + i64::from(frame.image_size.0) - 1) / i64::from(frame.image_size.0);
+    let scale_bottom = (bottom_pixel * i64::from(frame.native_size.1)
+        + i64::from(frame.image_size.1) - 1) / i64::from(frame.image_size.1);
+    let desktop_left = i64::from(frame.desktop_origin.0) + scale_left;
+    let desktop_top = i64::from(frame.desktop_origin.1) + scale_top;
+    let desktop_right = i64::from(frame.desktop_origin.0) + scale_right;
+    let desktop_bottom = i64::from(frame.desktop_origin.1) + scale_bottom;
+    if desktop_left < i64::from(monitor.x) || desktop_top < i64::from(monitor.y)
+        || desktop_right > i64::from(monitor.x) + i64::from(monitor.width)
+        || desktop_bottom > i64::from(monitor.y) + i64::from(monitor.height) {
+        return Err(format!(
+            "The stitched crop intersects a monitor edge or desktop gap. Select only pixels inside monitor {}'s listed stitched rectangle.",
+            monitor.index
+        ));
+    }
+    Ok((
+        u32::try_from(desktop_left - i64::from(monitor.x)).map_err(|_| "Stitched crop x is outside the monitor.")?,
+        u32::try_from(desktop_top - i64::from(monitor.y)).map_err(|_| "Stitched crop y is outside the monitor.")?,
+        u32::try_from(desktop_right - desktop_left).map_err(|_| "Stitched crop width is outside the monitor.")?,
+        u32::try_from(desktop_bottom - desktop_top).map_err(|_| "Stitched crop height is outside the monitor.")?,
+    ))
+}
+
 fn stitched_point_to_monitor(frame: StitchedFrame, monitor: &Monitor, x: i32, y: i32) -> Result<(i32, i32), String> {
     if x < 0 || y < 0 || x as u32 >= frame.image_size.0 || y as u32 >= frame.image_size.1 {
         return Err(format!("Stitched screenshot coordinates ({x}, {y}) are outside bounds {}x{}.", frame.image_size.0, frame.image_size.1));
@@ -789,23 +833,35 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             }
             let reset = args["reset"].as_bool().unwrap_or(false);
             let base = frame;
+            let coordinate_space = args.get("coordinate_space").and_then(Value::as_str).unwrap_or("monitor");
             let (crop_x, crop_y, crop_width, crop_height) = if reset {
                 (0, 0, base.image_size.0, base.image_size.1)
             } else {
                 let parse = |key: &str| -> Result<i64, String> {
                     args.get(key).and_then(Value::as_i64)
-                        .ok_or_else(|| format!("action=view requires integer {key} in the stable full viewport screenshot frame."))
+                        .ok_or_else(|| format!("action=view requires integer {key} in the stable screenshot coordinate frame."))
                 };
                 let x = parse("x")?;
                 let y = parse("y")?;
                 let width = parse("width")?;
                 let height = parse("height")?;
-                (
-                    u32::try_from(x).map_err(|_| "Crop x is outside the screenshot coordinate range.")?,
-                    u32::try_from(y).map_err(|_| "Crop y is outside the screenshot coordinate range.")?,
-                    u32::try_from(width).map_err(|_| "Crop width is outside the screenshot coordinate range.")?,
-                    u32::try_from(height).map_err(|_| "Crop height is outside the screenshot coordinate range.")?,
-                )
+                let rectangle = if coordinate_space == "stitched" {
+                    if base.region != CaptureRegion::full(&monitor)?
+                        || base.image_size != (monitor.width as u32, monitor.height as u32) {
+                        return Err("Stitched view coordinates are only valid against the initial stitched monitors image.".into());
+                    }
+                    stitched_rect_to_monitor(stitched_frame(&monitors)?, &monitor, x, y, width, height)?
+                } else if coordinate_space == "monitor" {
+                    (
+                        u32::try_from(x).map_err(|_| "Crop x is outside the screenshot coordinate range.")?,
+                        u32::try_from(y).map_err(|_| "Crop y is outside the screenshot coordinate range.")?,
+                        u32::try_from(width).map_err(|_| "Crop width is outside the screenshot coordinate range.")?,
+                        u32::try_from(height).map_err(|_| "Crop height is outside the screenshot coordinate range.")?,
+                    )
+                } else {
+                    return Err("coordinate_space must be monitor or stitched.".into());
+                };
+                rectangle
             };
             let region = if reset {
                 CaptureRegion::full(&monitor)?
@@ -901,7 +957,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
                 target_description, coordinate_diagnostic(&monitor, mapped)?)
         }
         "drag" => {
-            let start = point(args, "from_x", "from_y", &monitor, frame, desktop_origin, &shared)?;
+            let start = point(args, "from_x", "from_y", &monitor, &monitors, frame, desktop_origin, &shared)?;
             let end = point(args, "x", "y", &monitor, &monitors, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(end.screenshot);
             let input = Held::Button(1);
@@ -2444,6 +2500,8 @@ mod tests {
         assert_eq!((px, py, pw, ph), (1280, 720, 1920, 1080));
         assert_eq!(stitched_point_to_monitor(frame, primary, px + 960, py + 540).unwrap(), (960, 540));
         assert!(stitched_point_to_monitor(frame, primary, 100, 100).is_err());
+        assert_eq!(stitched_rect_to_monitor(frame, primary, 1280, 720, 100, 100).unwrap(), (0, 0, 100, 100));
+        assert!(stitched_rect_to_monitor(frame, primary, 100, 100, 100, 100).is_err());
     }
 
     #[test]
