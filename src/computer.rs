@@ -865,7 +865,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "click" | "double_click" | "right_click" => {
-            let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
+            let mapped = click_point(args, &monitor, frame, desktop_origin, &shared)?;
             expected_pointer_pixel = Some(mapped.screenshot);
             move_pointer_slerp(&shared, mapped.desktop)?;
             let button = if action == "right_click" {
@@ -897,8 +897,9 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             )
         }
         "click_target" => {
-            let target_id = args["target_id"].as_str()
-                .ok_or("computer.target_id is required for action=click_target.")?;
+            let target_id = args["target_id"].as_str().ok_or(
+                "computer.target_id is required for action=click_target. It must be the exact opaque ID copied from the latest action=targets result, not a control name or description. When no UIA ID is available, use action=click with bounds:{x,y,width,height}.",
+            )?;
             let button = match args["button"].as_str().unwrap_or("left") {
                 "left" => 1, "middle" => 2, "right" => 3,
                 _ => return Err("button must be left, middle or right.".into()),
@@ -2065,6 +2066,54 @@ fn screenshot_bounds_center(bounds: &Value, image_size: (u32, u32)) -> Result<(i
     ))
 }
 
+fn normalize_visual_click_args(args: &Value) -> Result<Value, String> {
+    if args.get("bounds").is_some() {
+        return Ok(args.clone());
+    }
+
+    let has_width = args.get("width").is_some();
+    let has_height = args.get("height").is_some();
+    if !has_width && !has_height {
+        return Ok(args.clone());
+    }
+    if !has_width || !has_height {
+        return Err(
+            "A visual click rectangle requires both width and height. Prefer bounds:{x,y,width,height}; when using the compact form, x/y are the rectangle's top-left and width/height define its size.".into(),
+        );
+    }
+
+    // Accept the compact rectangle form emitted by older model prompts.
+    // Without this normalization, x/y would be treated as the top-left point
+    // and width/height silently ignored, causing systematic corner clicks.
+    let mut normalized = args.clone();
+    normalized["bounds"] = serde_json::json!({
+        "x": args["x"],
+        "y": args["y"],
+        "width": args["width"],
+        "height": args["height"],
+    });
+    Ok(normalized)
+}
+
+fn click_point(
+    args: &Value,
+    monitor: &Monitor,
+    frame: ViewportFrame,
+    desktop_origin: (i32, i32),
+    shared: &Shared,
+) -> Result<MappedPoint, String> {
+    let normalized = normalize_visual_click_args(args)?;
+    point(
+        &normalized,
+        "x",
+        "y",
+        monitor,
+        frame,
+        desktop_origin,
+        shared,
+    )
+}
+
 fn point(
     args: &Value,
     x: &str,
@@ -3023,6 +3072,47 @@ mod tests {
                 "missing UI Automation behavior: {pattern}"
             );
         }
+    }
+
+    #[test]
+    fn compact_visual_click_rectangles_are_centered_instead_of_clicking_their_top_left() {
+        let args = serde_json::json!({
+            "action": "click",
+            "x": 72,
+            "y": 61,
+            "width": 110,
+            "height": 28
+        });
+        let normalized = normalize_visual_click_args(&args).unwrap();
+        assert_eq!(
+            screenshot_bounds_center(&normalized["bounds"], (1920, 1080)).unwrap(),
+            (127, 75)
+        );
+    }
+
+    #[test]
+    fn explicit_bounds_take_precedence_over_compact_click_dimensions() {
+        let args = serde_json::json!({
+            "action": "click",
+            "x": 10,
+            "y": 20,
+            "width": 30,
+            "height": 40,
+            "bounds": { "x": 100, "y": 200, "width": 20, "height": 10 }
+        });
+        let normalized = normalize_visual_click_args(&args).unwrap();
+        assert_eq!(
+            screenshot_bounds_center(&normalized["bounds"], (1920, 1080)).unwrap(),
+            (110, 205)
+        );
+    }
+
+    #[test]
+    fn incomplete_compact_click_rectangle_is_rejected() {
+        let args = serde_json::json!({ "action": "click", "x": 72, "y": 61, "width": 110 });
+        assert!(normalize_visual_click_args(&args)
+            .unwrap_err()
+            .contains("requires both width and height"));
     }
 
     #[test]
