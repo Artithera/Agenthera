@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -277,21 +278,25 @@ pub(crate) struct EmbeddingConfig {
 }
 
 pub(crate) fn embedding_config(config: &crate::agent::Config) -> EmbeddingConfig {
+    let endpoint = if config.context_embedding_endpoint.trim().is_empty() {
+        config.endpoint.clone()
+    } else {
+        config.context_embedding_endpoint.trim().to_owned()
+    };
     let model = if config.context_embedding_model.trim().is_empty() {
         config.model.clone()
     } else {
         config.context_embedding_model.trim().to_owned()
     };
-    let api_key = if config.managed {
-        config.api_key.clone()
-    } else {
-        std::env::var("AGENTHERA_API_KEY").ok()
-    };
-    EmbeddingConfig {
-        endpoint: config.endpoint.clone(),
-        model,
-        api_key,
-    }
+    let api_key = std::env::var("AGENTHERA_EMBEDDING_API_KEY").ok().filter(|key| !key.is_empty())
+        .or_else(|| {
+            if endpoint.trim_end_matches('/') == config.endpoint.trim_end_matches('/') {
+                if config.managed { config.api_key.clone() } else { std::env::var("AGENTHERA_API_KEY").ok() }
+            } else {
+                None
+            }
+        });
+    EmbeddingConfig { endpoint, model, api_key }
 }
 
 impl EmbeddingConfig {
