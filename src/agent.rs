@@ -5472,7 +5472,9 @@ mod tests {
         assert!(description.contains("action=window"));
         assert!(description.contains("only its client area"));
         assert!(description.contains("selected window_id active"));
-        assert!(description.contains("every action except monitors and overview must include the selected monitor index"));
+        assert!(description.contains(
+            "every action except monitors and overview must include the selected monitor index"
+        ));
         assert!(description.contains("Alt+Tab"));
         assert!(description.contains("do not call action=screenshot before each input"));
         assert!(description.contains("fresh screenshot returned by that same action"));
