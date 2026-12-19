@@ -29,8 +29,6 @@ pub(crate) fn read_source(path: &Path, max: usize) -> Result<String, String> {
 
 pub(crate) struct Patch {
     pub text: String,
-    pub added: usize,
-    pub removed: usize,
     pub accepted: Vec<usize>,
     pub rejected: Vec<(usize, String)>,
 }
@@ -96,7 +94,7 @@ pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, 
         cursor = end;
     }
     text.push_str(&original[cursor..]);
-    Ok(Patch { text, added, removed, accepted, rejected })
+    Ok(Patch { text, accepted, rejected })
 }
 
 #[cfg(test)]
