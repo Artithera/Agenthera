@@ -568,7 +568,7 @@ mod computer_tool_tests {
         assert_eq!(parameters["height"]["minimum"], 8);
         assert_eq!(parameters["reset"]["type"], "boolean");
         let instructions = definition["function"]["description"].as_str().unwrap();
-        assert!(instructions.contains("each display remains a distinct image"));
+        assert!(instructions.contains("each display must remain a distinct image"));
         assert!(instructions.contains("UI Automation"));
         assert!(instructions.contains("action=click_target"));
         assert!(instructions.contains("pixel coordinates"));
