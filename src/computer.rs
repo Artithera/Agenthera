@@ -2203,6 +2203,11 @@ mod tests {
             desktop_point,
         ).unwrap();
         assert_eq!(full_frame_point, (448, 252));
+        let reported_transform = (
+            320 + ((2 * zoom_local_point.0 + 1) * 640 / (2 * zoom_frame.image_size.0 as i32)),
+            180 + ((2 * zoom_local_point.1 + 1) * 360 / (2 * zoom_frame.image_size.1 as i32)),
+        );
+        assert_eq!(reported_transform, (448, 252));
         assert_eq!(
             map_view_image_point(
                 &monitor,
