@@ -375,7 +375,7 @@ fn validate_visual_target(args: &Value) -> Result<(), String> {
     if !rectangle { return Ok(()); }
     let target = args.get("target").and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .ok_or("Rectangle based visual clicks require a target label, for example target=\\"Save button\\". No input was sent.")?;
+        .ok_or("Rectangle based visual clicks require a target label (for example, Save button). No input was sent.")?;
     if target.chars().count() > 120 || target.chars().any(char::is_control) {
         return Err("target must be a single-line label of at most 120 characters. No input was sent.".into());
     }
