@@ -123,6 +123,44 @@ impl Preview {
         self.0.dimensions()
     }
 
+    pub(crate) fn mark_pointer(&mut self, x: u32, y: u32) {
+        let (width, height) = self.0.dimensions();
+        if x >= width || y >= height {
+            return;
+        }
+
+        let mut paint = |px: i32, py: i32, color: [u8; 3]| {
+            if px >= 0 && py >= 0 && px < width as i32 && py < height as i32 {
+                self.0.put_pixel(px as u32, py as u32, image::Rgb(color));
+            }
+        };
+
+        // Outline the marker first so it stays visible over both light and dark UI.
+        for offset in -16i32..=16 {
+            for thickness in -2i32..=2 {
+                paint(x as i32 + thickness, y as i32 + offset, [0, 0, 0]);
+                paint(x as i32 + offset, y as i32 + thickness, [0, 0, 0]);
+            }
+        }
+        for offset in -15i32..=15 {
+            if offset.abs() >= 5 {
+                paint(x as i32, y as i32 + offset, [0, 255, 255]);
+                paint(x as i32 + offset, y as i32, [0, 255, 255]);
+            }
+        }
+        for dy in -5i32..=5 {
+            for dx in -5i32..=5 {
+                let distance = dx * dx + dy * dy;
+                if distance <= 25 {
+                    paint(x as i32 + dx, y as i32 + dy, [0, 0, 0]);
+                }
+                if distance <= 9 {
+                    paint(x as i32 + dx, y as i32 + dy, [255, 230, 0]);
+                }
+            }
+        }
+    }
+
     pub(crate) fn color_image(&self) -> egui::ColorImage {
         egui::ColorImage::from_rgb(
             [self.0.width() as usize, self.0.height() as usize],
@@ -915,6 +953,28 @@ mod tests {
         assert_eq!(Preview::scaled_monitor_resolution(800, 600), (800, 600));
         let preview = Preview::from_rgb_monitor(image::RgbImage::new(1920, 1080));
         assert_eq!(preview.dimensions(), (1280, 720));
+    }
+
+    #[test]
+    fn pointer_marker_is_drawn_at_the_requested_image_pixel_without_resizing() {
+        let mut preview = Preview::from_rgb_native(RgbImage::from_pixel(
+            40,
+            30,
+            image::Rgb([40, 40, 40]),
+        ));
+        preview.mark_pointer(20, 15);
+        assert_eq!(preview.dimensions(), (40, 30));
+        assert_eq!(preview.0.get_pixel(20, 15).0, [255, 230, 0]);
+        assert_eq!(preview.0.get_pixel(20, 4).0, [0, 255, 255]);
+        assert_eq!(preview.0.get_pixel(4, 15).0, [0, 255, 255]);
+    }
+
+    #[test]
+    fn pointer_marker_clips_cleanly_at_image_edges() {
+        let mut preview = Preview::test_image();
+        preview.mark_pointer(0, 0);
+        assert_eq!(preview.dimensions(), (2, 2));
+        assert_eq!(preview.0.get_pixel(0, 0).0, [255, 230, 0]);
     }
 
     #[test]
