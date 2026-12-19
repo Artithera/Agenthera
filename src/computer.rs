@@ -924,6 +924,17 @@ mod tests{
     }
 
     #[test]
+    fn second_monitor_screenshot_coordinates_map_to_the_second_display() {
+        let monitors = order_monitors(vec![
+            Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true },
+            Monitor { index: 0, name: "secondary".into(), x: 1920, y: 0, width: 1920, height: 1080, primary: false },
+        ]).unwrap();
+        let secondary = select_monitor(&monitors, &serde_json::json!({"monitor": 1}), "click").unwrap();
+        assert_eq!(secondary.name, "secondary");
+        assert_eq!(map_image_point(&secondary, (1024, 576), 512, 288).unwrap(), (2880, 540));
+    }
+
+    #[test]
     fn screenshot_pixel_center_mapping_handles_fractional_and_rounded_resolutions() {
         let monitor = Monitor { index: 0, name: "primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
         assert_eq!(map_image_point(&monitor, (1024, 576), 1, 1).unwrap(), (2, 2));
