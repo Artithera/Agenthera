@@ -12,6 +12,8 @@ use std::{
 
 use serde::Deserialize;
 
+const FULL_REWRITE_MAX_BYTES: usize = 2_400;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Strategy {
     Full,
@@ -153,14 +155,17 @@ impl Plan {
             return Err("Increase model context capacity for live editing.".into());
         }
         let whole = original.len() <= budget && start.is_none() && end.is_none();
-        // Prefer one complete, self contained replacement for small files.
-        // Line range edits are reserved for sources too large to send whole.
+        // Full mode is an explicit opt-in for tiny, complete-file rewrites.
+        // Auto and localized edits always use the safer line-addressed protocol.
         let strategy = match requested {
-            "auto" if whole && original.len() <= 2400 => Strategy::Full,
-            "auto" => Strategy::Incremental,
-            "full" if whole => Strategy::Full,
-            "full" => return Err("Full editing requires the complete file to fit the context. Use incremental editing.".into()),
-            "incremental" => Strategy::Incremental,
+            "auto" | "incremental" => Strategy::Incremental,
+            "full" if !whole => return Err(
+                "Full editing requires an unbounded complete-file rewrite with no selected line range. Use incremental editing for localized changes.".into(),
+            ),
+            "full" if original.len() <= FULL_REWRITE_MAX_BYTES => Strategy::Full,
+            "full" => return Err(format!(
+                "Full editing is reserved for explicit complete-file rewrites no larger than {FULL_REWRITE_MAX_BYTES} bytes. Use incremental editing.",
+            )),
             _ => return Err("Unknown live editing strategy.".into()),
         };
         if strategy == Strategy::Full {
@@ -1235,7 +1240,7 @@ mod tests {
     }
 
     #[test]
-    fn small_localized_requests_use_a_validated_full_replacement() {
+    fn auto_uses_incremental_for_small_localized_changes() {
         let plan = Plan::new(
             "fn run() {}\n",
             "auto",
@@ -1245,7 +1250,33 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(plan.strategy, Strategy::Full);
+        assert_eq!(plan.strategy, Strategy::Incremental);
+    }
+
+    #[test]
+    fn full_requires_an_explicit_small_unbounded_whole_file_rewrite() {
+        let small = "x".repeat(FULL_REWRITE_MAX_BYTES);
+        let full = Plan::new(&small, "full", 8192, "Rewrite the entire document", None, None).unwrap();
+        assert_eq!(full.strategy, Strategy::Full);
+
+        let too_large = "x".repeat(FULL_REWRITE_MAX_BYTES + 1);
+        let error = Plan::new(&too_large, "full", 8192, "Rewrite the entire document", None, None)
+            .unwrap_err();
+        assert!(error.contains("no larger than 2400 bytes"));
+
+        let localized = Plan::new(
+            "fn run() {}\n",
+            "full",
+            8192,
+            "Change the function",
+            Some(1),
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(localized.contains("no selected line range"));
+
+        let auto = Plan::new(&small, "auto", 8192, "Rewrite the entire document", None, None).unwrap();
+        assert_eq!(auto.strategy, Strategy::Incremental);
     }
 
     #[test]

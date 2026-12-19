@@ -35,6 +35,16 @@ Automatic retries are limited to transient failures of idempotent public web GET
 
 Computer Use calls are sequential. Exact duplicate calls in one response are suppressed before the second action can run. A failed-action cache is invalidated only by a new monitor enumeration or a fresh image from the same monitor, not by unrelated successful actions on another display.
 
+## Live edit strategies and previews
+
+Existing-file changes use the streamed `live_edit` transaction. Its default `auto` strategy is incremental and line-addressed. This keeps localized edits bounded to an original source window instead of asking the model to regenerate an entire file.
+
+- Use `auto` or `incremental` for localized edits and ordinary maintenance.
+- `full` is an explicit opt-in reserved for intentional rewrites of an entire file no larger than 2,400 bytes. It cannot be combined with `start_line` or `end_line`.
+- The center editor applies revision-ordered preview changes. Full-document previews are reconciled against the final completed response before validation and commit.
+- When a model continuation replays a short complete line, de-duplicate that line at the stream boundary. Matching punctuation or fragments inside a line must not be removed.
+- A failed or cancelled live edit restores the on-disk source; only a validated candidate is committed.
+
 ## Budgets
 
 A turn is bounded by:

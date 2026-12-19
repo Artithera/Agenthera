@@ -482,9 +482,9 @@ fn tools() -> Vec<Value> {
         tool("search_files", "Locate symbols, text or references across files. Literal, not regex. Read matches before editing; skips sensitive/generated paths.",
             json!({"path":path,"query":{"type":"string","description":"Nonempty single-line literal."},"extension":{"type":"string","description":"Optional extension, e.g. rs."},"case_sensitive":{"type":"boolean","default":true},"max_results":{"type":"integer","minimum":1,"maximum":100}}), &["path","query"]),
 
-        tool("live_edit", "Edit an existing file in a streamed buffer. Provide path and a concrete natural-language instruction, not replacement JSON. For incremental strategy, the generated response itself MUST be strict JSON objects, one per line, with start/end/text; example: {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. No Markdown fences, prose or arrays. Ranges are one-based half-open against the original snapshot. Use full only when the whole file fits; incremental is preferred for large files. Validated edits are automatically saved after candidate validation and an unchanged original file revision check; sensitive file reads may still require approval.",
+        tool("live_edit", "Edit an existing file in a streamed buffer. Provide path and a concrete natural-language instruction, not replacement JSON. Auto uses the safer incremental protocol. For incremental strategy, the generated response itself MUST be strict JSON objects, one per line, with start/end/text; example: {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. No Markdown fences, prose or arrays. Ranges are one-based half-open against the original snapshot. Full is an explicit opt-in only for an intentional complete-file rewrite of at most 2,400 bytes, with no selected line range; never use it for localized changes or simply because a file fits the context. Validated edits are automatically saved after candidate validation and an unchanged original file revision check; sensitive file reads may still require approval.",
             json!({"path":path,"instruction":{"type":"string","description":"Concrete change to make in this existing file. This is an instruction to Agenthera, not the JSON edit payload."},
-                "strategy":{"type":"string","enum":["auto","full","incremental"],"description":"Default auto. Incremental emits strict JSON objects with start, end and text, one per line. Use full only when the complete file fits."},
+                "strategy":{"type":"string","enum":["auto","full","incremental"],"description":"Default auto (incremental). Use full only for an intentional complete-file rewrite of a file no larger than 2,400 bytes, with no selected line range. Do not use full for localized edits."},
                 "start_line":{"type":"integer","minimum":1,"description":"Optional first original source line to include."},
                 "end_line":{"type":"integer","minimum":1,"description":"Optional last original source line to include, inclusive."}}), &["path","instruction"]),
         tool("write_file", "Create a new file and missing parent directories (512 KiB max). This tool never overwrites. Before creating, use list_files when existence is uncertain. If the target exists, read_file it and use live_edit to make the change; never retry write_file for an existing path. Provide path, language, and exactly one of content or instruction.",
@@ -838,7 +838,7 @@ fn run(
     // Socket read/write limits instead apply to inactivity, not elapsed generation.
     let http = model_http(Duration::from_secs(config.timeout_secs.clamp(30, 3600)));
     let edit_guidance = if cfg!(windows) {
-        "Use live_edit for every existing-file change; provide a natural-language instruction. Validated edits are automatically saved."
+        "Use live_edit for every existing-file change; provide a natural-language instruction. Auto is incremental. Reserve strategy=full for an intentional complete-file rewrite of at most 2,400 bytes, without a selected line range; never use full for a localized edit. Validated edits are automatically saved."
     } else {
         "Existing files are read-only on this platform. Do not attempt to edit them; write_file is only for new files."
     };
@@ -3188,11 +3188,26 @@ fn continuation_overlap(previous: &str, next: &str) -> usize {
     }
 
     let max = previous.len().min(next.len());
-    for length in (8..=max).rev() {
-        if previous.is_char_boundary(previous.len() - length)
-            && next.is_char_boundary(length)
-            && previous.ends_with(&next[..length])
+    for length in (1..=max).rev() {
+        let start = previous.len() - length;
+        if !previous.is_char_boundary(start)
+            || !next.is_char_boundary(length)
+            || !previous.ends_with(&next[..length])
         {
+            continue;
+        }
+
+        // Large overlaps remain useful even when they begin mid-line. For
+        // short overlaps, require an exact, non-whitespace whole-line replay
+        // so ordinary repeated punctuation inside a line is not discarded.
+        let short_line_replay = length < 8
+            && (start == 0 || previous[..start].ends_with('\n'))
+            && !next[..length].trim().is_empty()
+            && (next[..length].ends_with('\n')
+                || length == next.len()
+                || next[length..].starts_with('\n')
+                || next[length..].starts_with("\r\n"));
+        if length >= 8 || short_line_replay {
             return length;
         }
     }
@@ -6159,6 +6174,21 @@ mod tests {
     }
 
     #[test]
+    fn continuation_overlap_deduplicates_short_replayed_complete_lines() {
+        assert_eq!(continuation_overlap("if ready {\n}\n", "}\nelse {"), 2);
+        assert_eq!(continuation_overlap("<section>\n</p>\n", "</p>\nnext"), 5);
+        assert_eq!(continuation_overlap("first\n}\n", "}"), 1);
+        assert_eq!(continuation_overlap("prefix\nclosing\n", "closing\nnext"), 8);
+    }
+
+    #[test]
+    fn continuation_overlap_preserves_partial_line_matches() {
+        assert_eq!(continuation_overlap("const value = 1;", "1; + suffix"), 0);
+        assert_eq!(continuation_overlap("alpha }", "} tail"), 0);
+        assert_eq!(continuation_overlap("text\n", "xt\nnext"), 0);
+    }
+
+    #[test]
     fn tools_have_unique_names_and_schemas() {
         let tools = tools();
         let names: std::collections::HashSet<_> = tools.iter()
@@ -6167,6 +6197,12 @@ mod tests {
         assert!(!names.contains("edit_file") && !names.contains("apply_patch"));
         assert!(!names.contains("apply_anchored"));
         assert_eq!(names.contains("live_edit"), cfg!(windows));
+        let live_edit = tools.iter().find(|t| t["function"]["name"] == "live_edit").unwrap();
+        let live_description = live_edit["function"]["description"].as_str().unwrap();
+        assert!(live_description.contains("Auto uses the safer incremental protocol"));
+        assert!(live_description.contains("Full is an explicit opt-in"));
+        assert!(live_edit["function"]["parameters"]["properties"]["strategy"]["description"]
+            .as_str().unwrap().contains("2,400 bytes"));
         let read = tools.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
         assert_eq!(read["function"]["parameters"]["properties"]["offset"]["type"], "integer");
         assert_eq!(read["function"]["parameters"]["properties"]["binary"]["type"], "boolean");
