@@ -575,18 +575,18 @@ mod computer_tool_tests {
         assert!(instructions.contains("application windows"));
         assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
         assert!(instructions.contains("Verify the expected UI state change"));
-        assert!(instructions.contains("native UI Automation action pattern"));
+        assert!(instructions.contains("native UI Automation pattern"));
         assert!(instructions.contains("visual bounds"));
         assert!(instructions.contains("element ID"));
         assert!(instructions.contains("spherical interpolation (SLERP)"));
         assert!(parameters["x"]["description"]
             .as_str()
             .unwrap()
-            .contains("geometric center"));
+             .contains("center of bounds"));
         assert!(parameters["y"]["description"]
             .as_str()
             .unwrap()
-            .contains("geometric center"));
+             .contains("center of bounds"));
         assert!(instructions.contains("not an independent screenshot-alignment"));
     }
 }
@@ -5717,26 +5717,26 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(description.contains("action=monitors"));
-        assert!(description.contains("stitches the screens into one virtual-desktop image"));
+        assert!(description.contains("captures every active display as a separate native-resolution image"));
         assert!(description.contains(
-            "Every newly captured screenshot replaces the previous image in model context."
+            "A new capture replaces the entire previous capture set in model context"
         ));
         assert!(description.contains("without a monitor argument"));
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
         assert!(description.contains("app-scoped client area"));
-        assert!(description.contains("latest full target screenshot for the selected monitor"));
+        assert!(description.contains("latest full screenshot of the selected monitor"));
         assert!(description.contains("Zoom is visual-only"));
         assert!(description.contains("post-action screenshot"));
         assert!(description.contains("Verify the expected UI state change"));
-        assert!(description.contains("fresh visual retargeting"));
+        assert!(description.contains("visually retargeting"));
         assert!(description.contains("Esc to revoke control"));
         let schema = computer_tool()["function"]["parameters"]["properties"].clone();
         assert!(
             schema["monitor"]["description"]
                 .as_str()
                 .unwrap()
-                .contains("Required for target discovery and all screenshot, view and input actions on multi-display systems")
+                .contains("matching monitor index for subsequent screenshots")
         );
         assert_eq!(schema["settle_ms"]["minimum"], 0);
         assert_eq!(schema["settle_ms"]["maximum"], 5000);
