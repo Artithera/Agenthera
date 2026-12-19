@@ -511,7 +511,7 @@ fn computer_tool() -> Value {
             "action":{"type":"string","enum":["start","stop","windows","window","monitors","overview","screenshot","view","targets","click_target","click","double_click","right_click","move","drag","scroll","type","keypress","wait"]},
             "monitor":{"type":"integer","minimum":0,"description":"Monitor index returned by action=monitors. Omit it on action=monitors to capture every active display at native resolution; provide it to capture or target one display. Required for subsequent single-monitor screenshot and input actions on multi-display systems. Do not combine with window_id."},
             "window_id":{"type":"string","minLength":1,"description":"Exact session scoped ID returned by action=windows. Select it first with action=window to foreground the app and capture its client area. Keep the selected ID for subsequent actions; do not combine with monitor."},
-            "x":{"type":"integer","minimum":0,"description":"Pixel x in the stable full target screenshot. For action=view, this is the crop's left edge in that full frame; for pointer actions, it is the pointer target in the same frame. Choose the geometric center of the recognized control's visible clickable bounds, not a corner or edge."},"y":{"type":"integer","minimum":0,"description":"Pixel y in the stable full target screenshot. For action=view, this is the crop's top edge in that full frame; for pointer actions, it is the pointer target in the same frame. Choose the geometric center of the recognized control's visible clickable bounds, not a corner or edge."},
+            "x":{"type":"integer","minimum":0,"description":"Pixel x in the stable full target screenshot. For action=view, this is the crop's left edge. For pointer actions, use the center of the target; when providing bounds, x/y are calculated by Agenthera."},"y":{"type":"integer","minimum":0,"description":"Pixel y in the stable full target screenshot. For action=view, this is the crop's top edge. For pointer actions, use the center of the target; when providing bounds, x/y are calculated by Agenthera."},
             "width":{"type":"integer","minimum":8,"description":"For action=view, crop width in pixels of the stable full target screenshot."},"height":{"type":"integer","minimum":8,"description":"For action=view, crop height in pixels of the stable full target screenshot."},
             "reset":{"type":"boolean","default":false,"description":"For action=view, restore the full native viewport of the selected monitor or application window. When true, x, y, width and height are ignored."},
             "from_x":{"type":"integer","minimum":0,"description":"Drag start x pixel in the stable full target screenshot."},"from_y":{"type":"integer","minimum":0,"description":"Drag start y pixel in the stable full target screenshot."},
@@ -543,6 +543,7 @@ mod computer_tool_tests {
         assert!(actions.iter().any(|action| action == "click_target"));
         assert_eq!(parameters["target_id"]["type"], "string");
         assert_eq!(parameters["bounds"]["type"], "object");
+        assert_eq!(parameters["bounds"]["properties"]["width"]["minimum"], 2);
         assert_eq!(parameters["window_id"]["type"], "string");
         assert_eq!(parameters["width"]["minimum"], 8);
         assert_eq!(parameters["height"]["minimum"], 8);
