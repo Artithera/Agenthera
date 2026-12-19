@@ -596,10 +596,11 @@ fn long_history_keeps_the_current_task_and_drops_old_payloads() {
     fs::create_dir(&dir).unwrap();
     config.workspace = dir.display().to_string();
     config.workspace_memory = false;
+    config.context_capacity = 65536;
     let (tx, rx) = mpsc::sync_channel(256);
     agent::launch(config,vec![
         json!({"role":"user","content":"Old request"}),
-        json!({"role":"assistant","content":"irrelevant ".repeat(5000)}),
+        json!({"role":"assistant","content":"irrelevant ".repeat(20_000)}),
         json!({"role":"user","content":"Current task: review the parser."}),
     ], tx, Arc::new(AtomicBool::new(false)));
     for answer in ["Inspect invalid input", "Check the grammar", "PASS", "Done"] {
