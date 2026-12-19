@@ -5701,7 +5701,9 @@ mod tests {
             .to_owned();
         assert!(description.contains("action=monitors"));
         assert!(description.contains("stitches the screens into one virtual-desktop image"));
-        assert!(description.contains("Every newly captured screenshot replaces the previous image in model context."));
+        assert!(description.contains(
+            "Every newly captured screenshot replaces the previous image in model context."
+        ));
         assert!(description.contains("without a monitor argument"));
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
