@@ -1303,9 +1303,11 @@ mod tests {
         context.embedding = Some(embedding.clone());
         context.prepare(&mut messages, &[], Some(512), 0).unwrap();
         assert_eq!(messages.len(), 2);
-        assert_eq!(context.last_archive(), Some(
-            format!(".agenthera/contexts/{}/{}", id.chat_id, archives[0].name).as_str()
-        ));
+        let expected = format!(
+            ".agenthera/contexts/{}/{}",
+            id.chat_id, archives[0].name
+        );
+        assert_eq!(context.last_archive(), Some(expected.as_str()));
         assert_eq!(archive_files(&directory).unwrap().len(), 1);
         let database = load_vector_database(&directory, &embedding.provider()).unwrap();
         assert!(!database.records.is_empty());
