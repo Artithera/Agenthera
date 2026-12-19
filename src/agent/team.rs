@@ -280,6 +280,12 @@ pub(super) struct Team<'a> {
 }
 
 impl Team<'_> {
+    fn context_for(&self, messages: &[Value], fallback: Option<String>) -> Context {
+        let identity = self.config.active_chat_id.clone().zip(self.config.active_chat_title.clone())
+            .map(|(chat_id, chat_name)| crate::context::ArchiveIdentity { chat_id, chat_name });
+        Context::new_for_chat(self.capacity, messages, fallback, Some(self.root), identity)
+    }
+
     pub fn consult(&mut self, messages: &mut [Value], fallback: &mut Option<String>, tools: &[Value]) -> Result<(), String> {
         check_cancel(self.cancel)?;
         let settings = self.config.team_settings;
@@ -288,13 +294,13 @@ impl Team<'_> {
             return Ok(());
         }
         let turns = if settings.opening == Opening::Full { settings.peer_replies.min(3) } else { 0 };
-        // Compact a long transcript once before cloning it for the three
-        // advisors. Keep the lead's history intact for its own tool budget.
+        // Archive a long transcript before cloning it for the three advisors.
+        // The lead's current objective and archive reference remain in context.
         let mut compact;
         let history = if settings.opening == Opening::Full && messages.iter()
             .map(|m| m["content"].as_str().map_or(0, str::len)).sum::<usize>() > self.capacity as usize * 3 {
             compact = messages.to_vec();
-            let mut context = Context::new(self.capacity, &compact, fallback.clone());
+            let mut context = self.context_for(&compact, fallback.clone());
             if context.prepare(&mut compact, &[], settings.budget(self.config.max_tokens), 0).is_ok() {
                 compact.as_slice()
             } else { &*messages }
@@ -355,13 +361,13 @@ impl Team<'_> {
         let advice = synthesis(limit);
         latest["content"] = json!(format!("{}{advice}", latest["content"].as_str().unwrap_or("")));
 
-        // Keep a shorter version through compaction only when the original
-        // objective, tool schemas and normal output reserve still fit.
+        // Keep a shorter version only when the original objective, tool schemas
+        // and normal output reserve still fit after durable archival.
         if let Some(base) = fallback {
             let short = format!("{base}{}", synthesis(limit.min(256)));
             let budget = output_budget(self.config.max_tokens);
             let mut minimal = vec![messages[0].clone(), json!({"role":"user","content":short})];
-            if Context::new(self.capacity, &minimal, None).prepare(&mut minimal, tools, budget, 0).is_ok() {
+            if self.context_for(&minimal, None).prepare(&mut minimal, tools, budget, 0).is_ok() {
                 *base = short;
             }
         }
@@ -715,7 +721,7 @@ impl Team<'_> {
         let proposals = format!("{proposals}\n\n{}", speaker.guidance());
         let latest = messages.iter_mut().rfind(|m| m["role"] == "user").ok_or("Missing team objective.")?;
         latest["content"] = json!(format!("{}{proposals}", latest["content"].as_str().unwrap_or("")));
-        let mut context = Context::new(self.capacity, &messages, fallback.map(|s| format!("{s}{proposals}")));
+        let mut context = self.context_for(&messages, fallback.map(|s| format!("{s}{proposals}")));
         let budget = self.config.team_settings.budget(self.config.max_tokens).map(|n| if retry { n.min(192) } else { n });
         let prompt = context.prepare(&mut messages, definitions, budget, 0)?;
         let mut request = model_request(self.config, &messages, false)?;
