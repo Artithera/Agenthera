@@ -454,12 +454,7 @@ impl Agenthera {
                     .min_scrolled_height(available_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let limit = if self.ide.tools_expanded {
-                            usize::MAX
-                        } else {
-                            8
-                        };
-                        let tools: Vec<_> = self.ide.tools.iter().take(limit).cloned().collect();
+                        let tools = self.ide.tools.clone();
                         ui.columns(2, |columns| {
                             for (index, (tool, description)) in tools.iter().enumerate() {
                                 let column = &mut columns[index % 2];
@@ -489,20 +484,6 @@ impl Agenthera {
                                 });
                             }
                         });
-                        if self.ide.tools.len() > 8
-                            && ui
-                                .add_sized(
-                                    [ui.available_width(), 24.0],
-                                    egui::Button::new(if self.ide.tools_expanded {
-                                        "Show fewer tools  ▴"
-                                    } else {
-                                        "View all tools  ▾"
-                                    }),
-                                )
-                                .clicked()
-                        {
-                            self.ide.tools_expanded = !self.ide.tools_expanded;
-                        }
                     });
             });
         } else {
