@@ -637,7 +637,7 @@ impl Team<'_> {
         let mut left = if retry { 0 } else { budget.min(18usize.saturating_sub(self.discussion.research_used.get())) };
         let definitions: Vec<_> = super::tools().into_iter().filter(|t| {
             match t["function"]["name"].as_str() {
-                Some("list_files" | "read_file" | "search_files") => true,
+                Some("list_files" | "read_file" | "search_files" | "search_context" | "read_context") => true,
                 Some("web_search" | "web_open") => self.config.web_browsing,
                 _ => false,
             }
