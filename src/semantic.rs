@@ -534,7 +534,19 @@ struct Live { id: u64, elapsed: f64, tokens: u64, rate: f64, context: u64, read:
 struct View {
     rules: Arc<Rules>, state: Arc<State>, armed: bool, ready: bool, live: Option<Live>, notice: String,
 }
-enum Command { Connection(Option<Box<Config>>), Arm(bool), Reload, Save(Rule), Remove(String), Run(String), Cancel(u64), Apply(u64), Reject(u64), Recover(u64), Shutdown }
+enum Command {
+    Connection(Option<Box<Config>>),
+    Arm(bool),
+    Reload,
+    Save(Rule),
+    Remove(String),
+    Run(String),
+    Cancel(u64),
+    Apply(u64),
+    Reject(u64),
+    Recover(u64),
+    Shutdown,
+}
 fn enqueue(store: &Store, state: &mut State, rule: &Rule, reason: &str, context: Context) -> Result<(), String> {
     if state.jobs.iter().any(|j| j.rule == rule.id && j.status.open()) { return Ok(()); }
     while state.jobs.len() >= MAX_JOBS {
@@ -551,7 +563,12 @@ fn enqueue(store: &Store, state: &mut State, rule: &Rule, reason: &str, context:
 }
 fn set_view(view: &Arc<Mutex<View>>, value: View) { if let Ok(mut target) = view.lock() { *target = value; } }
 
-fn worker(root: PathBuf, gate: Arc<AtomicBool>, rx: mpsc::Receiver<Command>, view: Arc<Mutex<View>>) -> Result<(), String> {
+fn worker(
+    root: PathBuf,
+    gate: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Command>,
+    view: Arc<Mutex<View>>,
+) -> Result<(), String> {
     use notify::{Config as WatchConfig, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
     let store = Store::open(root)?;
     let mut rules = store.load_rules()?;
