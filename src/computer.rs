@@ -428,9 +428,23 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
             *slot().lock().map_err(|_| "Computer control state unavailable.")? =
                 Some(Session { shared, watcher: Some(watcher) });
             #[cfg(windows)]
-            if let Err(error) = show_control_overlay(&enumerate_monitors()?) {
-                revoke();
-                return Err(error);
+            {
+                let overlay = enumerate_monitors().and_then(|monitors| {
+                    if active() {
+                        show_control_overlay(&monitors)
+                    } else {
+                        Err("Computer control was revoked during startup.".into())
+                    }
+                });
+                if let Err(error) = overlay {
+                    revoke();
+                    return Err(error);
+                }
+                if !active() {
+                    hide_control_overlay();
+                    revoke();
+                    return Err("Computer control was revoked during startup.".into());
+                }
             }
             Ok(())
         }
@@ -1130,6 +1144,20 @@ fn capture_all_monitors(
 ) -> Result<(String, Vec<(String, Preview)>), String> {
     if monitors.is_empty() {
         return Err("No active display monitors were detected.".into());
+    }
+    let total_pixels = monitors.iter().try_fold(0u64, |total, monitor| {
+        let width = u64::try_from(monitor.width)
+            .map_err(|_| "A monitor has an invalid width.")?;
+        let height = u64::try_from(monitor.height)
+            .map_err(|_| "A monitor has an invalid height.")?;
+        total
+            .checked_add(width.checked_mul(height).ok_or("Monitor pixel count overflowed.")?)
+            .ok_or("Aggregate monitor pixel count overflowed.")
+    })?;
+    if total_pixels > 80_000_000 {
+        return Err(format!(
+            "Initial capture set exceeds the 80 million pixel budget ({total_pixels} pixels). Capture one monitor at a time."
+        ));
     }
     *shared
         .selected_window
