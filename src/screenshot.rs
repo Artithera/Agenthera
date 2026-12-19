@@ -75,10 +75,6 @@ pub struct Capture {
 pub struct Preview(RgbImage);
 
 impl Preview {
-    pub(crate) fn scaled_resolution(width: u32, height: u32) -> (u32, u32) {
-        Self::scaled_resolution_within(width, height, 1024, 768)
-    }
-
     pub(crate) fn scaled_monitor_resolution(width: u32, height: u32) -> (u32, u32) {
         Self::scaled_resolution_within(width, height, 1280, 720)
     }
@@ -112,11 +108,6 @@ impl Preview {
                 image::imageops::FilterType::Triangle,
             ))
         }
-    }
-
-    pub(crate) fn from_rgb(image: RgbImage) -> Self {
-        let dimensions = Self::scaled_resolution(image.width(), image.height());
-        Self::resize_to(image, dimensions)
     }
 
     pub(crate) fn from_rgb_monitor(image: RgbImage) -> Self {
@@ -914,13 +905,6 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("data:image/jpeg;base64,"));
-    }
-
-    #[test]
-    fn preview_dimensions_are_shared_with_desktop_coordinate_mapping() {
-        assert_eq!(Preview::scaled_resolution(1920, 1080), (1024, 576));
-        assert_eq!(Preview::scaled_resolution(1280, 720), (1024, 576));
-        assert_eq!(Preview::scaled_resolution(800, 600), (800, 600));
     }
 
     #[test]
