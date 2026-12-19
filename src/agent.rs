@@ -1975,8 +1975,24 @@ fn wait_approval(tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, screenshot_r
 
 // Every executable command must pass through this gate, irrespective of team
 // mode or file auto-approval. Review cannot grant additional OS permissions.
-fn review_command(config:&Config,root:&Path,cwd:&Path,program:&str,args:&[String],objective:&str,
-    resolved:&Path,verified:bool,plan_detail:&str,tx:&mpsc::SyncSender<Event>,cancel:&AtomicBool,activity_id:u64,approval_gate:&Mutex<()>) -> Result<(),String>{
+struct CommandReview<'a> {
+    config: &'a Config,
+    root: &'a Path,
+    cwd: &'a Path,
+    program: &'a str,
+    args: &'a [String],
+    objective: &'a str,
+    resolved: &'a Path,
+    verified: bool,
+    plan_detail: &'a str,
+    tx: &'a mpsc::SyncSender<Event>,
+    cancel: &'a AtomicBool,
+    activity_id: u64,
+    approval_gate: &'a Mutex<()>,
+}
+
+fn review_command(request: CommandReview<'_>) -> Result<(), String> {
+    let CommandReview { config, root, cwd, program, args, objective, resolved, verified, plan_detail, tx, cancel, activity_id, approval_gate } = request;
     let _guard=approval_gate.lock().map_err(|_|"Approval gate poisoned.")?;
     check_cancel(cancel)?;
     let assessment=review::resolved_command(config.review,root,cwd,program,args,resolved,verified);
@@ -1990,7 +2006,10 @@ fn review_command(config:&Config,root:&Path,cwd:&Path,program:&str,args:&[String
         detail:format!("Review exact command before execution.\n{local_detail}")});
     status(tx,format!("Independent reviewer assessing {program}"));
     let _=tx.send(Event::ToolReview{id:activity_id,detail:format!("{local_detail}\nReview in progress...")});
-    let result=review_agent::spawn(config,root,program,args,objective,cwd,&assessment,plan_detail,cancel,id,tx.clone());
+    let result=review_agent::spawn(review_agent::ReviewRequest {
+        config, root, program, args, objective, cwd, local: &assessment, execution_plan: plan_detail,
+        cancel, id, events: tx.clone(),
+    });
     let (allowed,denied,detail,success,tokens,completion_tokens,reviewer_risk,recommendation,reviewer_reason)=match result{
         Ok(result)=>{
             if let Some(n)=result.usage{let _=tx.send(Event::Tokens(n));}
@@ -2881,7 +2900,10 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 {
                     let plan = crate::sandbox::HostPlan::new(root, &cwd, program, &args)?;
                     let resolved=PathBuf::from(plan.executable_path());
-                    review_command(config,root,&cwd,program,&args,objective,&resolved,true,&plan.description(),tx,cancel,activity_id,approval_gate)?;
+                    review_command(CommandReview {
+                        config, root, cwd: &cwd, program, args: &args, objective, resolved: &resolved, verified: true,
+                        plan_detail: &plan.description(), tx, cancel, activity_id, approval_gate,
+                    })?;
                     check_cancel(cancel)?;
                     if existing(root, cwd_value)? != cwd || plan != crate::sandbox::HostPlan::new(root, &cwd, program, &args)? {
                         return Err("Host executable or working directory changed after approval.".into());
@@ -2903,7 +2925,10 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                 return Err("Host backend is currently available only on Windows. Use sandbox.".into());
             }
             let plan = crate::sandbox::Plan::new(root, &cwd, program, &args, config.sandbox_workspace_writes)?;
-            review_command(config,root,&cwd,program,&args,objective,plan.review_path(),plan.identity_verified(),&plan.description(),tx,cancel,activity_id,approval_gate)?;
+            review_command(CommandReview {
+                config, root, cwd: &cwd, program, args: &args, objective, resolved: plan.review_path(),
+                verified: plan.identity_verified(), plan_detail: &plan.description(), tx, cancel, activity_id, approval_gate,
+            })?;
             check_cancel(cancel)?;
             if existing(root, cwd_value)? != cwd || !plan.revalidate(root, &cwd, program, &args)? {
                 return Err("Command directory or executable changed after review; submit a new command.".into());
@@ -4679,8 +4704,11 @@ mod tests {
             let root=root.clone();let command_args=args.clone();
             let worker=thread::spawn(move||{
                 let cancel=AtomicBool::new(false);
-                let result=review_command(&config,&root,&root,program,&command_args,"Inspect files",
-                    &executable,true,"Fixture execution plan",&tx,&cancel,1,&Mutex::new(()));
+                let result=review_command(CommandReview {
+                    config: &config, root: &root, cwd: &root, program, args: &command_args, objective: "Inspect files",
+                    resolved: &executable, verified: true, plan_detail: "Fixture execution plan",
+                    tx: &tx, cancel: &cancel, activity_id: 1, approval_gate: &Mutex::new(()),
+                });
                 let _=done.send(result);
             });
             let start=Instant::now();
