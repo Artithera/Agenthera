@@ -936,7 +936,7 @@ mod tests {
         assert!(saved.contains("src/main.rs"));
         assert!(saved.contains("[Source revision: abc123]"));
         assert!(saved.contains("fn main() {}"));
-        let vector_path = root.join(".agenthera/contexts").join(&id.chat_id).join("vectors.json");
+        let vector_path = root.join(".agenthera/contexts").join(&id.chat_id).join("vectors.db");
         let vector_db: VectorDatabase = serde_json::from_slice(&fs::read(vector_path).unwrap()).unwrap();
         assert!(!vector_db.records.is_empty());
         assert_eq!(vector_db.provider, embedding.provider());
