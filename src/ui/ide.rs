@@ -1222,7 +1222,7 @@ impl Editor {
                 } else {
                     match status {
                         Status::Generating => "Agent editing",
-                        Status::Ready => "Awaiting approval",
+                        Status::Ready => "Ready",
                         Status::Approved => "Saving",
                         Status::Committed => "Saved",
                         Status::Unchanged => "Unchanged",
