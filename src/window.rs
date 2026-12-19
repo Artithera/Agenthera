@@ -163,24 +163,19 @@ mod platform {
             return 1;
         }
         let title_length = GetWindowTextLengthW(window);
-        if title_length <= 0 {
-            return 1;
-        }
-        let mut title_buffer = vec![0u16; title_length as usize + 1];
+        let mut title_buffer = vec![0u16; title_length.max(0) as usize + 1];
         let copied = GetWindowTextW(
             window,
             title_buffer.as_mut_ptr(),
             title_buffer.len() as c_int,
         );
-        if copied <= 0 {
-            return 1;
-        }
-        let title = String::from_utf16_lossy(&title_buffer[..copied as usize])
-            .trim()
-            .to_owned();
-        if title.is_empty() {
-            return 1;
-        }
+        let title = if copied > 0 {
+            String::from_utf16_lossy(&title_buffer[..copied as usize])
+                .trim()
+                .to_owned()
+        } else {
+            String::new()
+        };
 
         let mut client = Rect::default();
         if GetClientRect(window, &mut client) == 0 {
@@ -201,11 +196,17 @@ mod platform {
 
         let mut process_id = 0;
         GetWindowThreadProcessId(window, &mut process_id);
+        let process = process_name(process_id);
+        let title = if title.is_empty() {
+            format!("[Untitled window: {process}]")
+        } else {
+            title
+        };
         let windows = &mut *(parameter as *mut Vec<NativeWindow>);
         windows.push(NativeWindow {
             id: native_id(window as usize as u64, process_id),
             title,
-            process: process_name(process_id),
+            process,
             pid: process_id,
             x: origin.x,
             y: origin.y,
@@ -485,10 +486,7 @@ mod platform {
                 if id == 0 {
                     continue;
                 }
-                let title = title(display, id);
-                if title.is_empty() {
-                    continue;
-                }
+                let mut title = title(display, id);
 
                 let mut geometry_root = 0;
                 let mut x = 0;
@@ -526,13 +524,17 @@ mod platform {
                     continue;
                 }
                 let pid = process_id(display, id);
+                let process = process_name(pid);
+                if title.is_empty() {
+                    title = format!("[Untitled window: {process}]");
+                }
                 let hidden_atom = atom(display, "_NET_WM_STATE_HIDDEN", false);
                 let minimized = property_longs(display, id, "_NET_WM_STATE", 64)
                     .is_some_and(|states| states.contains(&hidden_atom));
                 result.push(NativeWindow {
                     id: native_id(id as u64, pid),
                     title,
-                    process: process_name(pid),
+                    process,
                     pid,
                     x: root_x.saturating_add(desktop_origin.0),
                     y: root_y.saturating_add(desktop_origin.1),
