@@ -119,6 +119,78 @@ impl Preview {
         Self(image)
     }
 
+    pub(crate) fn quarter_resolution(width: u32, height: u32) -> (u32, u32) {
+        (
+            width.saturating_add(2).checked_div(4).unwrap_or(1).max(1),
+            height.saturating_add(2).checked_div(4).unwrap_or(1).max(1),
+        )
+    }
+
+    pub(crate) fn from_display_previews(
+        displays: Vec<(i32, i32, Preview)>,
+    ) -> Result<Self, String> {
+        const SCALE: i64 = 4;
+        const MAX_COMPOSITE_PIXELS: u64 = 25_000_000;
+        if displays.is_empty() {
+            return Err("Cannot compose an empty desktop capture.".into());
+        }
+
+        let min_x = displays.iter().map(|(x, _, _)| i64::from(*x)).min().unwrap();
+        let min_y = displays.iter().map(|(_, y, _)| i64::from(*y)).min().unwrap();
+        let mut placements = Vec::with_capacity(displays.len());
+        let mut canvas_width = 0u64;
+        let mut canvas_height = 0u64;
+
+        for (x, y, preview) in &displays {
+            let (native_width, native_height) = preview.dimensions();
+            if native_width == 0 || native_height == 0 {
+                return Err("A display capture has invalid image dimensions.".into());
+            }
+            let (width, height) = Self::quarter_resolution(native_width, native_height);
+            let left = (i64::from(*x) - min_x + SCALE / 2) / SCALE;
+            let top = (i64::from(*y) - min_y + SCALE / 2) / SCALE;
+            let right = u64::try_from(left)
+                .ok()
+                .and_then(|left| left.checked_add(u64::from(width)))
+                .ok_or("Desktop composite width overflowed.")?;
+            let bottom = u64::try_from(top)
+                .ok()
+                .and_then(|top| top.checked_add(u64::from(height)))
+                .ok_or("Desktop composite height overflowed.")?;
+            canvas_width = canvas_width.max(right);
+            canvas_height = canvas_height.max(bottom);
+            placements.push((left, top, width, height));
+        }
+
+        let pixels = canvas_width
+            .checked_mul(canvas_height)
+            .ok_or("Desktop composite pixel count overflowed.")?;
+        if pixels == 0 || pixels > MAX_COMPOSITE_PIXELS {
+            return Err(format!(
+                "Desktop composite exceeds the 25 million pixel limit ({pixels} pixels)."
+            ));
+        }
+        let width = u32::try_from(canvas_width)
+            .map_err(|_| "Desktop composite width exceeds the supported range.")?;
+        let height = u32::try_from(canvas_height)
+            .map_err(|_| "Desktop composite height exceeds the supported range.")?;
+        let mut composite = RgbImage::from_pixel(width, height, image::Rgb([14, 16, 20]));
+
+        for ((_, _, preview), (left, top, scaled_width, scaled_height)) in
+            displays.into_iter().zip(placements)
+        {
+            let scaled = image::imageops::resize(
+                &preview.0,
+                scaled_width,
+                scaled_height,
+                image::imageops::FilterType::Triangle,
+            );
+            image::imageops::overlay(&mut composite, &scaled, left, top);
+        }
+
+        Ok(Self(composite))
+    }
+
     pub(crate) fn dimensions(&self) -> (u32, u32) {
         self.0.dimensions()
     }
@@ -982,6 +1054,83 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("data:image/jpeg;base64,"));
+    }
+
+    #[test]
+    fn desktop_composite_quarters_each_display_and_preserves_layout() {
+        let left = Preview::from_rgb_native(RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([255, 0, 0]),
+        ));
+        let right = Preview::from_rgb_native(RgbImage::from_pixel(
+            16,
+            8,
+            image::Rgb([0, 0, 255]),
+        ));
+        let composite = Preview::from_display_previews(vec![
+            (-8, -4, left),
+            (0, -4, right),
+        ]).unwrap();
+
+        assert_eq!(composite.dimensions(), (6, 2));
+        assert_eq!(composite.0.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(composite.0.get_pixel(1, 1).0, [255, 0, 0]);
+        assert_eq!(composite.0.get_pixel(2, 0).0, [0, 0, 255]);
+        assert_eq!(composite.0.get_pixel(5, 1).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn desktop_composite_preserves_gaps_between_displays() {
+        let first = Preview::from_rgb_native(RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([255, 0, 0]),
+        ));
+        let second = Preview::from_rgb_native(RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([0, 255, 0]),
+        ));
+        let composite = Preview::from_display_previews(vec![
+            (0, 0, first),
+            (16, 0, second),
+        ]).unwrap();
+
+        assert_eq!(composite.dimensions(), (6, 2));
+        assert_eq!(composite.0.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(composite.0.get_pixel(2, 0).0, [14, 16, 20]);
+        assert_eq!(composite.0.get_pixel(4, 0).0, [0, 255, 0]);
+    }
+
+    #[test]
+    fn monitor_quarter_resolution_uses_one_quarter_per_axis() {
+        assert_eq!(Preview::quarter_resolution(1920, 1080), (480, 270));
+        assert_eq!(Preview::quarter_resolution(2560, 1440), (640, 360));
+        assert_eq!(Preview::quarter_resolution(1921, 1081), (480, 270));
+    }
+
+    #[test]
+    fn desktop_composite_is_attached_as_one_image() {
+        let left = Preview::from_rgb_native(RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([255, 0, 0]),
+        ));
+        let right = Preview::from_rgb_native(RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([0, 0, 255]),
+        ));
+        let composite = Preview::from_display_previews(vec![
+            (0, 0, left),
+            (8, 0, right),
+        ]).unwrap();
+        let message = image_messages(&[("Entire desktop · all displays (25% scale)".into(), &composite)]);
+        let content = message["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert!(content[0]["text"].as_str().unwrap().contains("Entire desktop"));
+        assert!(content[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
     }
 
     #[test]
