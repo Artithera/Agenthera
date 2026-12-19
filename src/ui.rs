@@ -227,9 +227,10 @@ impl Session {
     }
     fn model_history(&self) -> Vec<serde_json::Value> {
         let mut history = Vec::new();
-        for message in self
+        for (message_index, message) in self
             .messages
             .iter()
+            .enumerate()
             .skip(self.archived_through.min(self.messages.len()))
         {
             match message.role.as_str() {
@@ -248,7 +249,7 @@ impl Session {
                         }));
                         continue;
                     }
-                    let id = format!("ui-tool-{}", tool.id);
+                    let id = format!("ui-tool-{message_index}-{}", tool.id);
                     let raw_arguments = tool.arguments.as_deref().unwrap_or(&message.text);
                     let arguments = serde_json::from_str::<serde_json::Value>(raw_arguments)
                         .ok()
@@ -3456,7 +3457,7 @@ mod activity_tests {
             r#"{"path":"src/main.rs"}"#
         );
         assert_eq!(history[3]["role"], "tool");
-        assert_eq!(history[3]["tool_call_id"], "ui-tool-42");
+        assert_eq!(history[3]["tool_call_id"], "ui-tool-2-42");
         assert!(history[3]["content"]
             .as_str()
             .unwrap()
