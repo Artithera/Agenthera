@@ -138,7 +138,9 @@ impl Preview {
         // Keep the control center unobstructed; the short broken arms show the
         // pointer location without covering a small icon beneath the hotspot.
         for offset in -9i32..=9 {
-            if offset.abs() < 4 { continue; }
+            if offset.abs() < 4 {
+                continue;
+            }
             paint(x as i32 - 1, y as i32 + offset, [0, 0, 0]);
             paint(x as i32 + 1, y as i32 + offset, [0, 0, 0]);
             paint(x as i32 + offset, y as i32 - 1, [0, 0, 0]);
