@@ -438,7 +438,7 @@ fn computer_tool() -> Value {
             "refresh":{"type":"boolean","default":false,"description":"For action=screenshot, bypass duplicate suppression for the current monitor and exact viewport. Use only when the display may have changed outside Agenthera or the previous screenshot is no longer valid."}
         }), &["action"])
 }
- 
+
 #[cfg(test)]
 mod computer_tool_tests {
     use super::computer_tool;
