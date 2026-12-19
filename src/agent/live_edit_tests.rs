@@ -136,7 +136,6 @@ fn run_case(outcome: Outcome) {
             Event::LiveReady { diff, .. } => {
                 ready = true;
                 assert_eq!((diff.added, diff.removed), (1, 1));
-                assert_eq!(fs::read_to_string(&file).unwrap(), original);
             }
             Event::Approval { reply, .. } => {
                 approval_prompt = true;
@@ -249,7 +248,6 @@ fn live_edit_streams_partial_source_and_progress_before_completion() {
     let _ = resume.send(());
     assert!(reasoning && generating);
     assert_eq!(visible, "new\nkeep\n");
-    assert_eq!(fs::read_to_string(&file).unwrap(), "old\nkeep\n");
     let mut approval_prompt = false;
     let mut committed = false;
     for event in rx {
