@@ -554,30 +554,30 @@ mod computer_tool_tests {
         assert!(actions.iter().any(|action| action == "targets"));
         assert!(actions.iter().any(|action| action == "click_target"));
         assert_eq!(parameters["target_id"]["type"], "string");
+        assert!(parameters["text"]["description"].as_str().unwrap().contains("ValuePattern"));
+        assert!(parameters["key"]["description"].as_str().unwrap().contains("target_id"));
         assert_eq!(parameters["bounds"]["type"], "object");
         assert_eq!(parameters["bounds"]["properties"]["width"]["minimum"], 2);
-        assert_eq!(parameters["coordinate_space"]["type"], "string");
-        assert!(parameters["coordinate_space"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value == "stitched"));
+        assert!(parameters.get("coordinate_space").is_none());
         assert!(parameters["monitor"]["description"]
             .as_str()
             .unwrap()
-            .contains("first call"));
+            .contains("zero-based monitor index"));
         assert_eq!(parameters["window_id"]["type"], "string");
         assert_eq!(parameters["width"]["minimum"], 8);
         assert_eq!(parameters["height"]["minimum"], 8);
         assert_eq!(parameters["reset"]["type"], "boolean");
         let instructions = definition["function"]["description"].as_str().unwrap();
-        assert!(instructions.contains("latest full target screenshot for the selected monitor"));
-        assert!(instructions.contains("coordinate_space=\"stitched\""));
-        assert!(instructions.contains("Zoom is visual-only"));
+        assert!(instructions.contains("each display remains a distinct image"));
+        assert!(instructions.contains("UI Automation"));
+        assert!(instructions.contains("action=click_target"));
+        assert!(instructions.contains("pixel coordinates"));
         assert!(instructions.contains("application windows"));
         assert!(parameters["reset"]["description"].as_str().unwrap().contains("full native viewport"));
         assert!(instructions.contains("Verify the expected UI state change"));
-        assert!(instructions.contains("geometric center"));
+        assert!(instructions.contains("native UI Automation action pattern"));
+        assert!(instructions.contains("visual bounds"));
+        assert!(instructions.contains("element ID"));
         assert!(instructions.contains("spherical interpolation (SLERP)"));
         assert!(parameters["x"]["description"]
             .as_str()
@@ -2400,7 +2400,7 @@ fn execute_computer(
                 let task_cancel = config.computer_cancel.as_ref().ok_or("Computer cancellation is unavailable; restart this task.")?.clone();
                 crate::computer::start(task_cancel)?;
             }
-            Ok("Desktop control is active. Press Esc globally at any time to revoke control and cancel this agent turn. The approval and startup step succeeded. Next call action=monitors without a monitor argument: it captures every display as a separate native-resolution image. The images remain independent but are grouped as one capture set and shown in one reusable center preview. Subsequent monitors actions capture one display only, selecting the primary display by default or a requested monitor index. Each new capture replaces the previous set in model context and in the center preview. On Windows, inspect the UI Automation tree with action=targets and prefer target_id based direct actions: click_target invokes native control patterns, type with target_id uses ValuePattern.SetValue when supported, and keypress with target_id focuses the selected element first. Pixel coordinates are fallback only for controls not exposed by UI Automation or lacking a direct action pattern; zoom and use the complete clickable bounds. Use action=windows followed by action=window only when a minimized, hidden, separate or app-scoped client area must be isolated. Every input action waits for the UI to settle before its single post-action screenshot (clicks 800 ms; scroll/drag 450 ms; type 300 ms; keypress 600 ms; move 100 ms; override with settle_ms 0-5000). The delay is cancellation aware. Do not take a separate screenshot after an action or call wait just to let normal UI animation finish. Repeated screenshots of the same monitor are suppressed; use refresh:true only if the display changed outside Agenthera. Pointer travel for coordinate fallback uses time-based spherical interpolation (SLERP) from the current OS cursor position. Verify UI state changes after each action and use the latest screenshot for the next decision.into())
+            Ok("Desktop control is active. Press Esc globally at any time to revoke control and cancel this agent turn. The approval and startup step succeeded. Next call action=monitors without a monitor argument: it captures every display as a separate native-resolution image. The images remain independent but are grouped as one capture set and shown in one reusable center preview. Subsequent monitors actions capture one display only, selecting the primary display by default or a requested monitor index. Each new capture replaces the previous set in model context and in the center preview. On Windows, inspect the UI Automation tree with action=targets and prefer target_id based direct actions: click_target invokes native control patterns, type with target_id uses ValuePattern.SetValue when supported, and keypress with target_id focuses the selected element first. Pixel coordinates are fallback only for controls not exposed by UI Automation or lacking a direct action pattern; zoom and use the complete clickable bounds. Use action=windows followed by action=window only when a minimized, hidden, separate or app-scoped client area must be isolated. Every input action waits for the UI to settle before its single post-action screenshot (clicks 800 ms; scroll/drag 450 ms; type 300 ms; keypress 600 ms; move 100 ms; override with settle_ms 0-5000). The delay is cancellation aware. Do not take a separate screenshot after an action or call wait just to let normal UI animation finish. Repeated screenshots of the same monitor are suppressed; use refresh:true only if the display changed outside Agenthera. Pointer travel for coordinate fallback uses time-based spherical interpolation (SLERP) from the current OS cursor position. Verify UI state changes after each action and use the latest screenshot for the next decision.".into())
         }
         "stop" => {
             crate::computer::revoke();
