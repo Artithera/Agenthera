@@ -61,9 +61,26 @@ fn request(server: &TcpListener) -> (TcpStream, Value) {
 
 fn mock_embeddings() -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let worker = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
+        // The same default-context smoke test crosses 95% on some platforms
+        // but not others because platform tool schemas differ. Do not let an
+        // unused mock embedding server keep the test process alive.
+        let started = Instant::now();
+        let (mut socket, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && started.elapsed() < Duration::from_secs(10) =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(error) => panic!("Mock embeddings listener failed: {error}"),
+            }
+        };
         let mut reader = BufReader::new(socket.try_clone().unwrap());
         let mut length = 0usize;
         for line in reader.by_ref().lines() {
