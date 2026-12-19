@@ -612,11 +612,11 @@ mod computer_tool_tests {
         assert!(parameters["x"]["description"]
             .as_str()
             .unwrap()
-            .contains("rectangle's left edge"));
+            .contains("With a rectangle, x is its top-left edge"));
         assert!(parameters["y"]["description"]
             .as_str()
             .unwrap()
-            .contains("rectangle's top edge"));
+            .contains("With a rectangle, y is its top-left edge"));
         assert!(instructions.contains("not an independent screenshot-alignment"));
         assert!(instructions.contains("screenshot_id"));
         assert!(instructions.contains("expires after 30 seconds"));
