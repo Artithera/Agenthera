@@ -554,8 +554,14 @@ mod computer_tool_tests {
         assert!(actions.iter().any(|action| action == "targets"));
         assert!(actions.iter().any(|action| action == "click_target"));
         assert_eq!(parameters["target_id"]["type"], "string");
-        assert!(parameters["text"]["description"].as_str().unwrap().contains("ValuePattern"));
-        assert!(parameters["key"]["description"].as_str().unwrap().contains("target_id"));
+        assert!(parameters["text"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("ValuePattern"));
+        assert!(parameters["key"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("target_id"));
         assert_eq!(parameters["bounds"]["type"], "object");
         assert_eq!(parameters["bounds"]["properties"]["width"]["minimum"], 2);
         assert!(parameters.get("coordinate_space").is_none());
@@ -5717,7 +5723,8 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(description.contains("action=monitors"));
-        assert!(description.contains("captures every active display as a separate native-resolution image"));
+        assert!(description
+            .contains("captures every active display as a separate native-resolution image"));
         assert!(description.contains(
             "Every new screenshot replaces the previous capture set in model context"
         ));
