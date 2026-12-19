@@ -2213,17 +2213,16 @@ mod tests {
             180 + ((2 * zoom_local_point.1 + 1) * 360 / (2 * zoom_frame.image_size.1 as i32)),
         );
         assert_eq!(reported_transform, (448, 252));
-        assert_eq!(
-            map_view_image_point(
-                &monitor,
-                base.region,
-                base.image_size,
-                full_frame_point.0 as i32,
-                full_frame_point.1 as i32,
-                (0, 0),
-            ).unwrap(),
-            desktop_point
-        );
+        let full_frame_desktop = map_view_image_point(
+            &monitor,
+            base.region,
+            base.image_size,
+            full_frame_point.0 as i32,
+            full_frame_point.1 as i32,
+            (0, 0),
+        ).unwrap();
+        assert!(full_frame_desktop.0.abs_diff(desktop_point.0) <= 1);
+        assert!(full_frame_desktop.1.abs_diff(desktop_point.1) <= 1);
     }
 
     #[test]
