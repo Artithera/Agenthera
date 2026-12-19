@@ -425,15 +425,27 @@ pub fn read_agent_checked(
     publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
     preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
 ) -> Result<Completion, String> {
-    read_agent_with_probabilities(reader, event_stream, cancel, sequential_writes, publish, tool_delta, preflight, |_| {})
+    read_agent_with_probabilities(reader, event_stream, cancel, sequential_writes, AgentCallbacks { publish, tool_delta, preflight, probabilities: |_| {} })
 }
 
-pub(crate) fn read_agent_with_probabilities(
+pub(crate) struct AgentCallbacks<P, T, F, V> {
+    pub publish: P,
+    pub tool_delta: T,
+    pub preflight: F,
+    pub probabilities: V,
+}
+
+pub(crate) fn read_agent_with_probabilities<P, T, F, V>(
     reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
-    mut publish: impl FnMut(bool, &str), mut tool_delta: impl FnMut(usize, &str, &str),
-    mut preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
-    mut probabilities: impl FnMut(Vec<TokenProbability>),
-) -> Result<Completion, String> {
+    callbacks: AgentCallbacks<P, T, F, V>,
+) -> Result<Completion, String>
+where
+    P: FnMut(bool, &str),
+    T: FnMut(usize, &str, &str),
+    F: FnMut(usize, &str, &str) -> Result<(), String>,
+    V: FnMut(Vec<TokenProbability>),
+{
+    let AgentCallbacks { mut publish, mut tool_delta, mut preflight, mut probabilities } = callbacks;
     let mut reader = BufReader::new(reader.take(LIMIT + 1));
     if !event_stream {
         let mut body = String::new();
@@ -567,10 +579,12 @@ mod tests {
         let mut received = Vec::new();
         let result = read_agent_with_probabilities(
             response.as_bytes(), false, &AtomicBool::new(false), false,
-            |_, text| visible.push_str(text),
-            |_, _, _| {},
-            |_, _, _| Ok(()),
-            |tokens| received.extend(tokens),
+            AgentCallbacks {
+                publish: |_, text| visible.push_str(text),
+                tool_delta: |_, _, _| {},
+                preflight: |_, _, _| Ok(()),
+                probabilities: |tokens| received.extend(tokens),
+            },
         ).unwrap();
         assert_eq!(result.answer, "Hello world");
         assert_eq!(visible, "Hello world");
@@ -599,16 +613,18 @@ mod tests {
         let mut checked = 0;
         let result = read_agent_with_probabilities(
             response.as_bytes(), false, &AtomicBool::new(false), false,
-            |_, _| {},
-            |index, name, args| drafts.push((index, name.to_owned(), args.to_owned())),
-            |index, name, args| {
-                assert_eq!(index, 0);
-                assert_eq!(name, "read_file");
-                assert_eq!(args, r#"{"path":"Cargo.toml"}"#);
-                checked += 1;
-                Ok(())
+            AgentCallbacks {
+                publish: |_, _| {},
+                tool_delta: |index, name, args| drafts.push((index, name.to_owned(), args.to_owned())),
+                preflight: |index, name, args| {
+                    assert_eq!(index, 0);
+                    assert_eq!(name, "read_file");
+                    assert_eq!(args, r#"{"path":"Cargo.toml"}"#);
+                    checked += 1;
+                    Ok(())
+                },
+                probabilities: |_| {},
             },
-            |_| {},
         ).unwrap();
         assert_eq!(result.calls.len(), 1);
         assert_eq!(drafts.len(), 1);
