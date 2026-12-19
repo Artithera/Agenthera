@@ -68,6 +68,7 @@ struct Shared {
     viewports: Arc<Mutex<ViewportState>>,
     selected_window: Arc<Mutex<Option<String>>>,
     window_refresh_required: Arc<Mutex<bool>>,
+    window_inventory_required: Arc<Mutex<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -363,6 +364,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
+        window_inventory_required: Arc::new(Mutex::new(true)),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -498,6 +500,14 @@ fn stale_application_window_error(error: &str) -> bool {
     lower.contains("application window id") && lower.contains("no longer available")
 }
 
+fn require_initial_window_inventory(action: &str, required: bool) -> Result<(), String> {
+    if required && action != "windows" {
+        Err("A fresh application window inventory is required at the start of every Computer Use session. The next action must be computer(action=\"windows\") without window_id or monitor. After inspecting the inventory, select the requested app with action=window or use action=monitors for a desktop-wide task.".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn require_fresh_window_inventory(action: &str, required: bool) -> Result<(), String> {
     if required && action != "windows" {
         Err("The previous application window ID is stale. The next Computer Use action must be computer(action=\"windows\") without window_id or monitor. Do not take a monitor screenshot or send desktop input until the application inventory has been refreshed.".into())
@@ -511,6 +521,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     let _gate = shared.gate.lock().map_err(|_| "Computer action lock unavailable.")?;
     check(&shared)?;
     let action = args["action"].as_str().ok_or("computer.action is required.")?;
+    let inventory_required = *shared.window_inventory_required.lock()
+        .map_err(|_| "Computer window inventory state unavailable.")?;
+    require_initial_window_inventory(action, inventory_required)?;
     let refresh_required = *shared.window_refresh_required.lock()
         .map_err(|_| "Computer window recovery state unavailable.")?;
     require_fresh_window_inventory(action, refresh_required)?;
@@ -537,6 +550,8 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             );
         }
         let windows = window::enumerate(desktop_origin)?;
+        *shared.window_inventory_required.lock()
+            .map_err(|_| "Computer window inventory state unavailable.")? = false;
         let recovered_stale_selection = {
             let mut required = shared.window_refresh_required.lock()
                 .map_err(|_| "Computer window recovery state unavailable.")?;
@@ -2367,6 +2382,15 @@ mod tests {
     }
 
     #[test]
+    fn new_sessions_require_window_inventory_before_monitor_or_input_actions() {
+        assert!(require_initial_window_inventory("monitors", true).is_err());
+        assert!(require_initial_window_inventory("screenshot", true).is_err());
+        assert!(require_initial_window_inventory("click", true).is_err());
+        assert!(require_initial_window_inventory("windows", true).is_ok());
+        assert!(require_initial_window_inventory("monitors", false).is_ok());
+    }
+
+    #[test]
     fn stale_window_selection_requires_fresh_inventory_before_other_actions() {
         assert!(stale_application_window_error(
             "Application window ID \"0x20422\" is no longer available."
@@ -2391,6 +2415,7 @@ mod tests {
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
+        window_inventory_required: Arc::new(Mutex::new(false)),
         };
         emergency(&shared);
         assert!(!shared.active.load(Ordering::Acquire));
@@ -2410,6 +2435,7 @@ mod tests {
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
+        window_inventory_required: Arc::new(Mutex::new(false)),
         };
         let held = drain_held(&shared);
         assert_eq!(held.len(), 2);
@@ -2526,6 +2552,7 @@ mod tests {
         viewports: Arc::new(Mutex::new(ViewportState::default())),
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
+        window_inventory_required: Arc::new(Mutex::new(false)),
         };
         let cancel_thread = {
             let task_cancel = task_cancel.clone();
