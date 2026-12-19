@@ -959,6 +959,42 @@ mod interaction_tests {
     use super::*;
     use crate::ui::ui_test_support::{frame, pointer_button};
 
+    fn agent_tools_layout_fixture(
+        ui: &mut egui::Ui,
+        open: bool,
+    ) -> (egui::Rect, egui::Rect, Option<egui::Rect>) {
+        let bounds = ui.available_rect_before_wrap();
+        let spacer = agent_tools_top_spacer(
+            bounds.height(),
+            ui.spacing().item_spacing.y,
+            open,
+        );
+        if spacer > 0.0 {
+            ui.add_space(spacer);
+        }
+        let (header, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), AGENT_TOOLS_HEADER_HEIGHT),
+            egui::Sense::hover(),
+        );
+        let body = if open {
+            let height = ui.available_height().max(1.0);
+            Some(
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.allocate_space(Vec2::new(ui.available_width(), height * 2.0));
+                    })
+                    .response
+                    .rect,
+            )
+        } else {
+            None
+        };
+        (bounds, header, body)
+    }
+
     fn title_bar_fixture(ui: &mut egui::Ui) -> (egui::Response, egui::Response) {
         egui::Panel::top("test_title_bar")
             .resizable(false)
@@ -972,6 +1008,45 @@ mod interaction_tests {
                 }).inner;
                 (title, button)
             }).inner
+    }
+
+    #[test]
+    fn expanded_agent_tools_body_fills_remaining_section_height() {
+        let ctx = egui::Context::default();
+        let (bounds, header, body) = frame(&ctx, vec![], |ui| {
+            agent_tools_layout_fixture(ui, true)
+        });
+        let body = body.expect("expanded Agent Tools should allocate a body");
+        assert!((header.top() - bounds.top()).abs() < 1.0);
+        assert!(body.top() >= header.bottom());
+        assert!(
+            (body.bottom() - bounds.bottom()).abs() < 2.0,
+            "expanded body should reach the bottom of its section: body={body:?}, bounds={bounds:?}"
+        );
+    }
+
+    #[test]
+    fn collapsed_agent_tools_header_sits_at_section_bottom() {
+        let ctx = egui::Context::default();
+        let (bounds, header, body) = frame(&ctx, vec![], |ui| {
+            agent_tools_layout_fixture(ui, false)
+        });
+        assert!(body.is_none(), "collapsed Agent Tools should not retain a body");
+        assert!(
+            (header.bottom() - bounds.bottom()).abs() < 1.0,
+            "collapsed header should sit at the bottom of its section: header={header:?}, bounds={bounds:?}"
+        );
+    }
+
+    #[test]
+    fn agent_tools_header_hit_region_tracks_open_and_closed_position() {
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(280.0, 320.0));
+        let expanded = agent_tools_header_rect(bounds, true);
+        let collapsed = agent_tools_header_rect(bounds, false);
+        assert!((expanded.top() - bounds.top()).abs() < f32::EPSILON);
+        assert!((collapsed.bottom() - bounds.bottom()).abs() < f32::EPSILON);
+        assert_eq!(expanded.height(), AGENT_TOOLS_HEADER_HEIGHT);
+        assert_eq!(collapsed.height(), AGENT_TOOLS_HEADER_HEIGHT);
     }
 
     #[test]
