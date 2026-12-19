@@ -50,6 +50,30 @@ struct Shared {
     task_cancel: Arc<AtomicBool>,
     gate: Arc<Mutex<()>>,
     held: Arc<Mutex<Vec<Held>>>,
+    capture_history: Arc<Mutex<CaptureHistory>>,
+}
+
+#[derive(Default)]
+struct CaptureHistory {
+    monitors: Vec<Monitor>,
+}
+
+impl CaptureHistory {
+    fn suppresses(&self, monitor: &Monitor, refresh: bool) -> bool {
+        !refresh && self.monitors.iter().any(|cached| cached == monitor)
+    }
+
+    fn record(&mut self, monitor: Monitor) {
+        if let Some(cached) = self.monitors.iter_mut().find(|cached| **cached == monitor) {
+            *cached = monitor;
+            return;
+        }
+        const MAX_CACHED_MONITORS: usize = 16;
+        if self.monitors.len() == MAX_CACHED_MONITORS {
+            self.monitors.remove(0);
+        }
+        self.monitors.push(monitor);
+    }
 }
 
 struct Session { shared: Shared, watcher: Option<thread::JoinHandle<()>> }
@@ -110,6 +134,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
     let shared = Shared {
         active: Arc::new(AtomicBool::new(true)), cancelled: Arc::new(AtomicBool::new(false)),
         task_cancel, gate: Arc::new(Mutex::new(())), held: Arc::new(Mutex::new(Vec::new())),
+        capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -239,7 +264,7 @@ fn watch_escape(shared: Shared, ready: mpsc::SyncSender<Result<(), String>>) {
     }
 }
 
-pub fn perform(args: &Value) -> Result<(String, Preview), String> {
+pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     let shared = current()?;
     let _gate = shared.gate.lock().map_err(|_| "Computer action lock unavailable.")?;
     check(&shared)?;
@@ -247,6 +272,21 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
     let monitors = enumerate_monitors()?;
     let monitor = select_monitor(&monitors, args, action)?;
     let image_size = monitor.image_size();
+    let settle_ms = settle_delay_ms(action, args)?;
+
+    if action == "screenshot" {
+        let refresh = args["refresh"].as_bool().unwrap_or(false);
+        let history = shared
+            .capture_history
+            .lock()
+            .map_err(|_| "Computer screenshot history unavailable.")?;
+        if history.suppresses(&monitor, refresh) {
+            return Ok((format!(
+                "No new screenshot was captured for monitor {} because the most recent screenshot for this display is already available from the previous Computer Use action. Continue using that image. Set refresh:true only when the display may have changed outside Agenthera or you need a genuinely fresh capture.",
+                monitor.index
+            ), None));
+        }
+    }
     let report = match action {
         "monitors" => format!(
             "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
@@ -337,9 +377,57 @@ pub fn perform(args: &Value) -> Result<(String, Preview), String> {
         }
         _ => return Err(format!("Unsupported computer action: {action}.")),
     };
+    wait_for_settle(&shared, settle_ms)?;
     check(&shared)?;
     let preview = if action == "overview" { capture_overview()? } else { capture(&monitor)? };
-    Ok((report, preview))
+    if action != "overview" {
+        shared
+            .capture_history
+            .lock()
+            .map_err(|_| "Computer screenshot history unavailable.")?
+            .record(monitor);
+    }
+    let report = if settle_ms > 0 {
+        format!("{report}\nWaited {settle_ms} ms for the interface to settle before capturing the post action screenshot.")
+    } else {
+        report
+    };
+    Ok((report, Some(preview)))
+}
+
+const MAX_SETTLE_MS: u64 = 5_000;
+
+fn settle_delay_ms(action: &str, args: &Value) -> Result<u64, String> {
+    if let Some(value) = args.get("settle_ms").filter(|value| !value.is_null()) {
+        let milliseconds = value
+            .as_u64()
+            .ok_or("settle_ms must be an integer between 0 and 5000.")?;
+        if milliseconds > MAX_SETTLE_MS {
+            return Err(format!("settle_ms must be between 0 and {MAX_SETTLE_MS}."));
+        }
+        return Ok(milliseconds);
+    }
+
+    Ok(match action {
+        "click" | "double_click" | "right_click" => 800,
+        "scroll" | "drag" => 450,
+        "type" => 300,
+        "keypress" => 600,
+        "move" => 100,
+        _ => 0,
+    })
+}
+
+fn wait_for_settle(shared: &Shared, milliseconds: u64) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(milliseconds);
+    loop {
+        check(shared)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
 }
 
 fn select_monitor(monitors: &[Monitor], args: &Value, action: &str) -> Result<Monitor, String> {
@@ -1047,14 +1135,36 @@ mod tests {
         assert!(map_image_point(&monitor, (1024, 576), 0, 576).is_err());
     }
 
-    #[test] fn emergency_escape_cancels_agent_task(){let t=Arc::new(AtomicBool::new(false));let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),task_cancel:t.clone(),gate:Arc::new(Mutex::new(())),held:Arc::new(Mutex::new(Vec::new()))};emergency(&s);assert!(!s.active.load(Ordering::Acquire));assert!(s.cancelled.load(Ordering::Acquire));assert!(t.load(Ordering::Acquire));}
-    #[test] fn emergency_stop_drains_held_inputs_without_leaving_state(){
-        let s=Shared{active:Arc::new(AtomicBool::new(true)),cancelled:Arc::new(AtomicBool::new(false)),
-            task_cancel:Arc::new(AtomicBool::new(false)),gate:Arc::new(Mutex::new(())),
-            held:Arc::new(Mutex::new(vec![Held::Key(42),Held::Button(1)]))};
-        let held=drain_held(&s);
-        assert_eq!(held.len(),2);
-        assert!(s.held.lock().unwrap().is_empty());
+    #[test]
+    fn emergency_escape_cancels_agent_task() {
+        let task_cancel = Arc::new(AtomicBool::new(false));
+        let shared = Shared {
+            active: Arc::new(AtomicBool::new(true)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            task_cancel: task_cancel.clone(),
+            gate: Arc::new(Mutex::new(())),
+            held: Arc::new(Mutex::new(Vec::new())),
+            capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        };
+        emergency(&shared);
+        assert!(!shared.active.load(Ordering::Acquire));
+        assert!(shared.cancelled.load(Ordering::Acquire));
+        assert!(task_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn emergency_stop_drains_held_inputs_without_leaving_state() {
+        let shared = Shared {
+            active: Arc::new(AtomicBool::new(true)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            task_cancel: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(Mutex::new(())),
+            held: Arc::new(Mutex::new(vec![Held::Key(42), Held::Button(1)])),
+            capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        };
+        let held = drain_held(&shared);
+        assert_eq!(held.len(), 2);
+        assert!(shared.held.lock().unwrap().is_empty());
     }
     #[cfg(target_os = "linux")]
     #[test] fn x11_text_mapper_handles_space_and_punctuation(){
@@ -1062,5 +1172,113 @@ mod tests {
         assert_eq!(x11_char('\\'),("backslash".into(),false));
         assert_eq!(x11_char('!'),("1".into(),true));
     }
+    #[test]
+    fn settle_defaults_and_explicit_overrides_are_bounded() {
+        assert_eq!(
+            settle_delay_ms("click", &serde_json::json!({})).unwrap(),
+            800
+        );
+        assert_eq!(
+            settle_delay_ms("double_click", &serde_json::json!({})).unwrap(),
+            800
+        );
+        assert_eq!(
+            settle_delay_ms("scroll", &serde_json::json!({})).unwrap(),
+            450
+        );
+        assert_eq!(
+            settle_delay_ms("drag", &serde_json::json!({})).unwrap(),
+            450
+        );
+        assert_eq!(
+            settle_delay_ms("type", &serde_json::json!({})).unwrap(),
+            300
+        );
+        assert_eq!(
+            settle_delay_ms("keypress", &serde_json::json!({})).unwrap(),
+            600
+        );
+        assert_eq!(
+            settle_delay_ms("move", &serde_json::json!({})).unwrap(),
+            100
+        );
+        assert_eq!(
+            settle_delay_ms("screenshot", &serde_json::json!({})).unwrap(),
+            0
+        );
+        assert_eq!(
+            settle_delay_ms("click", &serde_json::json!({"settle_ms":0})).unwrap(),
+            0
+        );
+        assert_eq!(
+            settle_delay_ms("click", &serde_json::json!({"settle_ms":5000})).unwrap(),
+            5000
+        );
+        assert!(settle_delay_ms("click", &serde_json::json!({"settle_ms":5001})).is_err());
+        assert!(settle_delay_ms("click", &serde_json::json!({"settle_ms":-1})).is_err());
+    }
+
+    #[test]
+    fn screenshot_history_suppresses_only_cached_monitor_unless_refreshed() {
+        let primary = Monitor {
+            index: 0,
+            name: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let secondary = Monitor {
+            index: 1,
+            name: "secondary".into(),
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: false,
+        };
+        let changed = Monitor {
+            width: 2560,
+            ..secondary.clone()
+        };
+        let mut history = CaptureHistory::default();
+
+        assert!(!history.suppresses(&primary, false));
+        history.record(primary.clone());
+        assert!(history.suppresses(&primary, false));
+        assert!(!history.suppresses(&primary, true));
+        assert!(!history.suppresses(&secondary, false));
+        history.record(secondary.clone());
+        assert!(history.suppresses(&secondary, false));
+        assert!(history.suppresses(&primary, false));
+        assert!(!history.suppresses(&changed, false));
+    }
+
+    #[test]
+    fn settling_wait_observes_cancellation_before_capture() {
+        let task_cancel = Arc::new(AtomicBool::new(false));
+        let shared = Shared {
+            active: Arc::new(AtomicBool::new(true)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            task_cancel: task_cancel.clone(),
+            gate: Arc::new(Mutex::new(())),
+            held: Arc::new(Mutex::new(Vec::new())),
+            capture_history: Arc::new(Mutex::new(CaptureHistory::default())),
+        };
+        let cancel_thread = {
+            let task_cancel = task_cancel.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(25));
+                task_cancel.store(true, Ordering::Release);
+            })
+        };
+        let started = Instant::now();
+        let error = wait_for_settle(&shared, 1000).unwrap_err();
+        cancel_thread.join().unwrap();
+        assert!(error.contains("Escape was pressed or the session was revoked"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
     #[test] fn wait_interval_is_bounded(){assert!(!(10..=30_000).contains(&9));assert!((10..=30_000).contains(&500));assert!(!(10..=30_000).contains(&30_001));}
 }
