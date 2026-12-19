@@ -119,6 +119,65 @@ impl Preview {
         Self(image)
     }
 
+    pub(crate) fn stitched_resolution(width: u32, height: u32) -> (u32, u32) {
+        const MAX_EDGE: f64 = 8192.0;
+        const MAX_PIXELS: f64 = 24_000_000.0;
+        if width == 0 || height == 0 {
+            return (0, 0);
+        }
+        let width_f = f64::from(width);
+        let height_f = f64::from(height);
+        let scale = 1.0_f64
+            .min(MAX_EDGE / width_f)
+            .min(MAX_EDGE / height_f)
+            .min((MAX_PIXELS / (width_f * height_f)).sqrt());
+        let mut output_width = (width_f * scale).round().max(1.0) as u32;
+        let mut output_height = (height_f * scale).round().max(1.0) as u32;
+        while u64::from(output_width) * u64::from(output_height) > MAX_PIXELS as u64 {
+            if output_width >= output_height { output_width -= 1; } else { output_height -= 1; }
+        }
+        (output_width, output_height)
+    }
+
+    pub(crate) fn stitch(
+        images: &[(&Preview, i32, i32)],
+        desktop_origin: (i32, i32),
+        native_size: (u32, u32),
+    ) -> Result<Self, String> {
+        if images.is_empty() || native_size.0 == 0 || native_size.1 == 0 {
+            return Err("Cannot stitch an empty or invalid desktop capture.".into());
+        }
+        let (output_width, output_height) = Self::stitched_resolution(native_size.0, native_size.1);
+        let mut canvas = RgbImage::from_pixel(output_width, output_height, image::Rgb([16, 18, 22]));
+        for (preview, desktop_x, desktop_y) in images {
+            let (source_width, source_height) = preview.dimensions();
+            if source_width == 0 || source_height == 0 {
+                return Err("A monitor screenshot has invalid dimensions.".into());
+            }
+            let x = i64::from(*desktop_x) - i64::from(desktop_origin.0);
+            let y = i64::from(*desktop_y) - i64::from(desktop_origin.1);
+            if x < 0 || y < 0
+                || x + i64::from(source_width) > i64::from(native_size.0)
+                || y + i64::from(source_height) > i64::from(native_size.1)
+            {
+                return Err("A monitor screenshot lies outside the virtual desktop bounds.".into());
+            }
+            let left = (x as f64 * f64::from(output_width) / f64::from(native_size.0)).round() as u32;
+            let top = (y as f64 * f64::from(output_height) / f64::from(native_size.1)).round() as u32;
+            let right = ((x + i64::from(source_width)) as f64
+                * f64::from(output_width) / f64::from(native_size.0)).round() as u32;
+            let bottom = ((y + i64::from(source_height)) as f64
+                * f64::from(output_height) / f64::from(native_size.1)).round() as u32;
+            let target_width = right.saturating_sub(left).max(1);
+            let target_height = bottom.saturating_sub(top).max(1);
+            let resized = image::imageops::resize(
+                &preview.0, target_width, target_height, image::imageops::FilterType::Triangle,
+            );
+            image::imageops::replace(&mut canvas, &resized, i64::from(left), i64::from(top));
+        }
+        Ok(Self(canvas))
+    }
+
     pub(crate) fn dimensions(&self) -> (u32, u32) {
         self.0.dimensions()
     }
@@ -1014,6 +1073,25 @@ mod tests {
         preview.mark_pointer(0, 0);
         assert_eq!(preview.dimensions(), (2, 2));
         assert_eq!(preview.0.get_pixel(0, 0).0, [0, 0, 0]);
+    }
+
+    #[test]
+    fn stitched_preview_preserves_monitor_layout_and_marks_gaps() {
+        let left = Preview::from_rgb_native(RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0])));
+        let right = Preview::from_rgb_native(RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 255])));
+        let stitched = Preview::stitch(&[(&left, -2, 0), (&right, 1, 0)], (-2, 0), (5, 2)).unwrap();
+        assert_eq!(stitched.dimensions(), (5, 2));
+        assert_eq!(*stitched.0.get_pixel(0, 0), image::Rgb([255, 0, 0]));
+        assert_eq!(*stitched.0.get_pixel(2, 0), image::Rgb([16, 18, 22]));
+        assert_eq!(*stitched.0.get_pixel(4, 0), image::Rgb([0, 0, 255]));
+    }
+
+    #[test]
+    fn stitched_preview_scales_large_virtual_desktops_with_aspect_ratio() {
+        let dimensions = Preview::stitched_resolution(16_000, 4_000);
+        assert!(dimensions.0 <= 8192 && dimensions.1 <= 8192);
+        assert!(u64::from(dimensions.0) * u64::from(dimensions.1) <= 24_000_000);
+        assert!((f64::from(dimensions.0) / f64::from(dimensions.1) - 4.0).abs() < 0.01);
     }
 
     #[test]
