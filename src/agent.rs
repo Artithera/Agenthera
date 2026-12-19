@@ -453,7 +453,7 @@ mod computer_tool_tests {
         assert_eq!(parameters["height"]["minimum"], 8);
         assert_eq!(parameters["reset"]["type"], "boolean");
         let instructions = definition["function"]["description"].as_str().unwrap();
-        assert!(instructions.contains("native display resolution"));
+        assert!(instructions.contains("maps that exact image frame to its native display region"));
         assert!(instructions.contains("may be nested"));
         assert!(instructions.contains("reset:true"));
     }
@@ -5474,7 +5474,7 @@ mod tests {
         assert!(description.contains("Use move only when repositioning the pointer without clicking."));
         assert!(description.contains("call action=start first"));
         assert!(description.contains("only then call action=monitors"));
-        assert!(description.contains("not native display pixels or global desktop coordinates"));
+        assert!(description.contains("never reuse coordinates from earlier screenshots or substitute native display/global desktop coordinates"));
         assert!(description.contains("inspect the other listed monitor indices"));
         assert!(description.contains("never repeat identical failed arguments"));
     }
