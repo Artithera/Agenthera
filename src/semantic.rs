@@ -256,23 +256,69 @@ struct State {
     next_id: u64, jobs: Vec<Job>, hashes: BTreeMap<String, String>, last_run: BTreeMap<String, u64>,
     variables: BTreeMap<String, String>,
 }
-struct Store { root: PathBuf, dir: PathBuf, _lock: fs::File }
+struct Store { root: PathBuf, dir: PathBuf, _lock: Mutex<Option<fs::File>> }
 impl Store {
+    fn open_lock(dir: &Path) -> Result<fs::File, String> {
+        let lock = dir.join("semantic.lock");
+        if fs::symlink_metadata(&lock).is_ok_and(|m| linked(&m) || !m.is_file()) {
+            return Err("Invalid semantic lock file.".into());
+        }
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(lock).map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|_| "Another Agenthera instance owns this workspace's Semantic Engine.")?;
+        Ok(file)
+    }
     fn open(root: PathBuf) -> Result<Self, String> {
         let dir = root.join(".agenthera");
-        if !dir.exists() { match fs::create_dir(&dir) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}, Err(e) => return Err(e.to_string()) } }
-        if linked(&fs::symlink_metadata(&dir).map_err(|e| e.to_string())?) || dir.canonicalize().ok().as_deref() != Some(dir.as_path()) { return Err("Semantic storage is redirected.".into()); }
-        let lock = dir.join("semantic.lock");
-        if fs::symlink_metadata(&lock).is_ok_and(|m| linked(&m) || !m.is_file()) { return Err("Invalid semantic lock file.".into()); }
-        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock).map_err(|e| e.to_string())?;
-        file.try_lock().map_err(|_| "Another Agenthera instance owns this workspace's Semantic Engine.")?;
-        Ok(Self { root, dir, _lock: file })
+        let lock = match fs::symlink_metadata(&dir) {
+            Ok(meta) if linked(&meta) || !meta.is_dir() => return Err("Semantic storage is redirected or invalid.".into()),
+            Ok(_) => {
+                if dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
+                    return Err("Semantic storage is redirected.".into());
+                }
+                Some(Self::open_lock(&dir)?)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok(Self { root, dir, _lock: Mutex::new(lock) })
+    }
+    fn ensure_storage(&self) -> Result<(), String> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&self.dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        let meta = fs::symlink_metadata(&self.dir).map_err(|e| e.to_string())?;
+        if linked(&meta) || !meta.is_dir() || self.dir.canonicalize().ok().as_deref() != Some(self.dir.as_path()) {
+            return Err("Semantic storage is redirected or invalid.".into());
+        }
+        let mut lock = self._lock.lock().map_err(|_| "Semantic lock is unavailable.")?;
+        if lock.is_none() { *lock = Some(Self::open_lock(&self.dir)?); }
+        Ok(())
     }
     fn path(&self, name: &str) -> Result<PathBuf, String> {
-        if self.dir.canonicalize().ok().as_deref() != Some(self.dir.as_path()) { return Err("Semantic storage moved.".into()); }
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) if linked(&meta) || !meta.is_dir() || self.dir.canonicalize().ok().as_deref() != Some(self.dir.as_path()) => {
+                return Err("Semantic storage moved or was redirected.".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
         let path = self.dir.join(name);
-        if fs::symlink_metadata(&path).is_ok_and(|m| linked(&m) || !m.is_file()) { return Err("Invalid semantic storage file.".into()); }
-        Ok(path)
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if linked(&meta) || !meta.is_file() => Err("Invalid semantic storage file.".into()),
+            Ok(_) => Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+            Err(e) => Err(e.to_string()),
+        }
     }
     fn load_rules(&self) -> Result<Rules, String> {
         let path = self.path("semantic.toml")?;
@@ -282,6 +328,7 @@ impl Store {
         validate(&rules)?; Ok(rules)
     }
     fn save_rules(&self, rules: &Rules) -> Result<(), String> {
+        self.ensure_storage()?;
         validate(rules)?;
         agent::write_atomic(&self.path("semantic.toml")?, toml::to_string_pretty(rules).map_err(|e| e.to_string())?.as_bytes())
     }
@@ -291,6 +338,7 @@ impl Store {
         serde_json::from_slice(&read_bounded(&path, MAX_STATE as usize)?).map_err(|e| format!("Invalid semantic state (not overwritten): {e}"))
     }
     fn save(&self, state: &State) -> Result<(), String> {
+        self.ensure_storage()?;
         let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_STATE { return Err("Semantic history exceeds storage limit.".into()); }
         agent::write_private(&self.path("semantic-state.json")?, &bytes)
@@ -754,27 +802,36 @@ fn worker(root: PathBuf, gate: Arc<AtomicBool>, rx: mpsc::Receiver<Command>, vie
 pub struct Engine {
     root: Option<PathBuf>, gate: Arc<AtomicBool>, tx: Option<mpsc::SyncSender<Command>>,
     view: Arc<Mutex<View>>, editor: Option<Rule>, watch_text: String, uses_text: String,
-    connection_at: Instant, notice: String,
+    connection_at: Instant, notice: String, worker: Option<thread::JoinHandle<()>>,
 }
 impl Engine {
     pub fn new(gate: Arc<AtomicBool>) -> Self { Self { root: None, gate, tx: None, view: Arc::new(Mutex::new(View::default())),
-        editor: None, watch_text: String::new(), uses_text: String::new(), connection_at: Instant::now() - Duration::from_secs(2), notice: String::new() } }
+        editor: None, watch_text: String::new(), uses_text: String::new(), connection_at: Instant::now() - Duration::from_secs(2), notice: String::new(), worker: None } }
     fn send(&mut self, command: Command) {
         if self.tx.as_ref().is_none_or(|tx| tx.try_send(command).is_err()) { self.notice = "Semantic Engine unavailable or command queue busy.".into(); }
         else { self.notice.clear(); }
     }
+    pub fn close(&mut self) {
+        if let Some(tx) = self.tx.take() { let _ = tx.send(Command::Shutdown); }
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() { self.notice = "Semantic Engine worker failed to stop cleanly.".into(); }
+        }
+        self.root = None;
+        self.editor = None;
+        self.view = Arc::new(Mutex::new(View::default()));
+    }
     pub fn open(&mut self, path: &Path) {
         let root = path.canonicalize().ok().filter(|p| p.is_dir());
-        if root == self.root { return; }
-        if let Some(tx) = self.tx.take() { let _ = tx.try_send(Command::Shutdown); }
-        self.root = root.clone(); self.editor = None; self.view = Arc::new(Mutex::new(View::default()));
+        if root == self.root && self.tx.is_some() { return; }
+        self.close();
+        self.root = root.clone();
         let Some(root) = root else { return; };
         let (tx, rx) = mpsc::sync_channel(64);
         self.tx = Some(tx);
         let view = self.view.clone(); let gate = self.gate.clone();
-        thread::spawn(move || {
+        self.worker = Some(thread::spawn(move || {
             if let Err(error) = worker(root, gate, rx, view.clone()) { set_view(&view, View { notice: error, ..Default::default() }); }
-        });
+        }));
         self.connection_at = Instant::now() - Duration::from_secs(2);
     }
     pub fn poll(&mut self, config: Option<Config>) {
@@ -910,6 +967,22 @@ impl Drop for Engine { fn drop(&mut self) { if let Some(tx) = self.tx.take() { l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_a_project_does_not_recreate_wiped_metadata() {
+        let root = std::env::temp_dir().join(format!("agenthera-semantic-lazy-{}", crate::history::new_id()));
+        fs::create_dir_all(&root).unwrap();
+        let store = Store::open(root.clone()).unwrap();
+        assert!(!root.join(".agenthera").exists());
+        assert!(store.load_rules().unwrap().rules.is_empty());
+        assert!(store.load_state().unwrap().jobs.is_empty());
+        assert!(!root.join(".agenthera").exists());
+        store.save_rules(&Rules::default()).unwrap();
+        assert!(root.join(".agenthera/semantic.toml").is_file());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn portable_scopes_and_sensitive_paths() {
         assert!(safe_relative("../outside").is_err());

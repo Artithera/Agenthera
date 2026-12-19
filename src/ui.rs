@@ -451,6 +451,10 @@ struct DeleteConversation {
     anchor: egui::Pos2,
     remove_history: bool,
 }
+struct WipeProjectDialog {
+    anchor: egui::Pos2,
+    error: Option<String>,
+}
 struct Approval {
     title: String, detail: String, reply: mpsc::Sender<bool>,
     screenshot_root: Option<std::path::PathBuf>, save_error: Option<String>,
@@ -492,6 +496,7 @@ pub struct Agenthera {
     workspace_input: String,
     rename: Option<(usize, String)>,
     delete: Option<DeleteConversation>,
+    wipe_project: Option<WipeProjectDialog>,
     draft: String,
     markdown: CommonMarkCache,
     composer: crate::composer::Composer,
@@ -636,7 +641,7 @@ impl Agenthera {
             settings_search: String::new(), log_filter: String::new(), chat_settings: prefs.chat,
             profile: crate::profile::Profile::load(&cc.egui_ctx), profile_path: String::new(),
             sessions, archived_sessions, selected, history, history_dirty, history_index_dirty, history_due: Instant::now(), history_notice, history_search: String::new(), projects, workspace_input,
-            rename: None, delete: None, draft: String::new(),
+            rename: None, delete: None, wipe_project: None, draft: String::new(),
             markdown: CommonMarkCache::default(), composer: crate::composer::Composer::default(),
             settings: false, right_tab: 0, activities: Vec::new(), files: crate::workspace_tree::WorkspaceTree::default(), rx: None, pending_send: None,
             live_answer: None, live_reasoning: None,
@@ -749,7 +754,8 @@ impl Agenthera {
     }
 
     fn switch_project(&mut self, requested: &str) -> Result<(), String> {
-        if self.busy() || self.rename.is_some() || self.delete.is_some() || self.semantic.active() || self.inference_gate.load(Ordering::Acquire) {
+        if self.busy() || self.rename.is_some() || self.delete.is_some() || self.wipe_project.is_some()
+            || self.semantic.active() || self.inference_gate.load(Ordering::Acquire) {
             return Err("Finish the active task or dialog before switching projects.".into());
         }
         let workspace = history::workspace_path(requested)?;
@@ -809,7 +815,7 @@ impl Agenthera {
     }
 
     fn new_session(&mut self) {
-        if self.busy() { return; }
+        if self.busy() || self.wipe_project.is_some() { return; }
         self.capture_current();
         self.history_dirty.insert(self.sessions[self.selected].id.clone());
         self.sessions.push(session());
@@ -855,7 +861,7 @@ impl Agenthera {
     }
 
     fn start(&mut self) {
-        if self.busy() || self.rename.is_some() || self.delete.is_some() || self.draft.trim().is_empty() { return; }
+        if self.busy() || self.rename.is_some() || self.delete.is_some() || self.wipe_project.is_some() || self.draft.trim().is_empty() { return; }
         if self.config.managed && self.runtime.connection.is_none() {
             if self.runtime_settings.model_path.trim().is_empty() {
                 self.settings = true;
@@ -1132,7 +1138,7 @@ impl Agenthera {
     }
 
     fn conversation_action(&mut self, action: ConversationAction) {
-        if self.busy() { return; }
+        if self.busy() || self.wipe_project.is_some() { return; }
         match action {
             ConversationAction::Select(i) => {
                 if i == self.selected { return; }
@@ -1167,7 +1173,100 @@ impl Agenthera {
         }
     }
 
+    fn wipe_current_project(&mut self) -> Result<(), String> {
+        if self.busy() || self.semantic.active() || self.inference_gate.load(Ordering::Acquire) {
+            return Err("Stop active project tasks before wiping project data.".into());
+        }
+        if self.rename.is_some() || self.delete.is_some() {
+            return Err("Close the active conversation dialog before wiping the project.".into());
+        }
+        if self.ide.editor.dirty() {
+            return Err("Save or close unsaved editor tabs before wiping project metadata.".into());
+        }
+
+        let workspace = history::workspace_path(&self.config.workspace)?;
+        history::validate_workspace_metadata(&workspace)?;
+        if self.history.as_ref().is_none_or(History::busy) {
+            return Err("Conversation history is unavailable or still saving; refusing to wipe project data.".into());
+        }
+
+        let store = self.history.take().ok_or("Conversation history is unavailable.")?;
+        self.semantic.close();
+        if let Err(error) = store.wipe(&workspace) {
+            self.history = History::open(&workspace).ok().map(|(store, _, _)| store);
+            self.semantic.open(Path::new(&workspace));
+            return Err(error);
+        }
+
+        // The chat store is now permanently gone. Reset the in-memory UI even
+        // if a later metadata removal or fresh-store initialization reports an error.
+        let metadata_result = history::wipe_workspace_metadata(&workspace);
+        let fresh = session();
+        self.sessions = vec![fresh];
+        self.archived_sessions.clear();
+        self.selected = 0;
+        self.history = None;
+        self.history_dirty.clear();
+        self.history_dirty.insert(self.sessions[0].id.clone());
+        self.history_index_dirty = true;
+        self.history_due = Instant::now();
+        self.history_search.clear();
+        self.draft.clear();
+        self.reset_activity();
+        self.status = "Project wiped".into();
+        self.history_notice.clear();
+
+        match History::open(&workspace) {
+            Ok((store, _, _)) => self.history = Some(store),
+            Err(error) => self.history_notice = format!("Project data was removed, but new chat storage could not be initialized: {error}"),
+        }
+
+        let root = Path::new(&workspace);
+        self.files.refresh(root);
+        self.semantic.open(root);
+        self.projects = history::projects().unwrap_or_default();
+        self.restore_current();
+        self.checkpoint_history();
+
+        if let Err(error) = metadata_result {
+            let message = format!("Chat history was removed, but .agenthera metadata cleanup failed: {error}");
+            self.history_notice = message.clone();
+            return Err(message);
+        }
+        if self.history.is_none() {
+            return Err(self.history_notice.clone());
+        }
+        Ok(())
+    }
+
     fn conversation_dialogs(&mut self, ctx: &egui::Context) {
+        let mut wipe_confirm = false;
+        let mut wipe_cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if let Some(dialog) = self.wipe_project.as_mut() {
+            egui::Window::new("Wipe project?").collapsible(false).resizable(false)
+                .fixed_pos(dialog.anchor).default_width(380.0).constrain(true)
+                .show(ctx, |ui| {
+                    ui.strong(format!("Wipe {}?", Path::new(&self.config.workspace).file_name().and_then(|n| n.to_str()).unwrap_or("this project")));
+                    ui.label("Permanently remove all .agenthera files and folders, plus every chat and saved message history associated with this project.");
+                    muted(ui, "Project source files outside .agenthera and global application settings are preserved.");
+                    if let Some(error) = &dialog.error { ui.colored_label(RED, error); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { wipe_cancel = true; }
+                        if ui.button(RichText::new("Wipe project").color(RED)).clicked() { wipe_confirm = true; }
+                    });
+                });
+        }
+        if wipe_cancel {
+            self.wipe_project = None;
+        } else if wipe_confirm {
+            match self.wipe_current_project() {
+                Ok(()) => self.wipe_project = None,
+                Err(error) => {
+                    if let Some(dialog) = self.wipe_project.as_mut() { dialog.error = Some(error); }
+                }
+            }
+        }
+
         let mut close = false;
         let mut save = false;
         if let Some((_, title)) = self.rename.as_mut() {

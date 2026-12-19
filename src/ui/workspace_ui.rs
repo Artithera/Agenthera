@@ -121,6 +121,7 @@ impl Agenthera {
                     let locked = self.busy()
                         || self.rename.is_some()
                         || self.delete.is_some()
+                        || self.wipe_project.is_some()
                         || self.semantic.active()
                         || self.inference_gate.load(Ordering::Acquire);
                     let mut chosen = None;
@@ -292,6 +293,25 @@ impl Agenthera {
                     self.right_tab = 2;
                     ui.close();
                 }
+                ui.separator();
+                let can_wipe = !self.busy()
+                    && self.rename.is_none()
+                    && self.delete.is_none()
+                    && self.wipe_project.is_none()
+                    && !self.semantic.active()
+                    && !self.inference_gate.load(Ordering::Acquire)
+                    && !self.ide.editor.dirty()
+                    && self.history.as_ref().is_some_and(|history| !history.busy());
+                if ui.add_enabled(can_wipe, egui::Button::new(RichText::new("Wipe project").color(RED)))
+                    .on_hover_text("Remove .agenthera metadata and all saved chats for this project; source files are preserved.")
+                    .clicked()
+                {
+                    self.wipe_project = Some(WipeProjectDialog {
+                        anchor: root.rect.right_top() + egui::vec2(8.0, 0.0),
+                        error: None,
+                    });
+                    ui.close();
+                }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, Glyph::Refresh, 15.0, MUTED, "Refresh workspace").clicked() {
@@ -409,7 +429,7 @@ impl Agenthera {
             .show(ui, |ui| {
                 let mut action = None;
                 let mut copy = None;
-                let locked = self.busy() || self.rename.is_some() || self.delete.is_some();
+                let locked = self.busy() || self.rename.is_some() || self.delete.is_some() || self.wipe_project.is_some();
                 let mut order: Vec<_> = (0..self.sessions.len()).collect();
                 order.sort_by_key(|&i| {
                     (
