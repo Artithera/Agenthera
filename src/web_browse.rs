@@ -186,7 +186,11 @@ fn request_with_retry(
     }
 }
 
-fn fetch(raw:&str,tx:&mpsc::SyncSender<Event>,cancel:&AtomicBool)->Result<(Url,Response),String>{
+fn fetch(
+    raw: &str,
+    tx: &mpsc::SyncSender<Event>,
+    cancel: &AtomicBool,
+) -> Result<(Url, Response), String> {
     let mut u=checked_url(raw)?;
     let mut prior_origin=None;
     for _ in 0..5{
@@ -388,7 +392,7 @@ pub(crate) fn page_excerpt(page:&str,id:u64,start:usize,query:Option<&str>,capac
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
     #[test]
     fn public_urls_and_ips_reject_local_destinations(){
@@ -406,9 +410,13 @@ mod tests{
         assert!(page_excerpt("Source: https://example.com\nFirst\nSecond\n",3,1,Some("second"),4096).unwrap().contains("3|Second"));
     }
     #[test]
-    fn transient_web_failures_are_classified_for_bounded_retry(){
-        for status in [408,429,500,502,503,504]{assert!(transient_http_status(status));}
-        for status in [200,301,400,403,404,501]{assert!(!transient_http_status(status));}
+    fn transient_web_failures_are_classified_for_bounded_retry() {
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(transient_http_status(status));
+        }
+        for status in [200, 301, 400, 403, 404, 501] {
+            assert!(!transient_http_status(status));
+        }
         assert!(transient_transport_error("DNS lookup timed out."));
         assert!(transient_transport_error("curl: (7) Failed to connect"));
         assert!(transient_transport_error("Connection reset by peer"));
