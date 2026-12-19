@@ -343,12 +343,11 @@ impl History {
         if self.busy { return Err("Wait for the current conversation checkpoint before wiping this project.".into()); }
         let workspace = workspace_path(workspace)?;
         let root = projects_root()?.canonicalize().map_err(|e| e.to_string())?;
-        let dir = verified_project_dir(&root, &project_id(&workspace), &workspace)?;
         let Self { tx, rx, worker, .. } = self;
         drop(tx);
         worker.join().map_err(|_| "Conversation storage worker panicked while stopping.".to_owned())?;
         drop(rx);
-        fs::remove_dir_all(dir).map_err(|e| format!("Cannot remove project chat history: {e}"))
+        remove_project_history(&root, &workspace)
     }
 }
 
