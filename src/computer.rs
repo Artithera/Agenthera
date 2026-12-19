@@ -657,6 +657,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
 
     let mut expected_pointer_pixel = None;
     let mut view_capture_region = None;
+    let mut view_rectangle = None;
     let report = match action {
         "monitors" => format!(
             "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
@@ -683,24 +684,39 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             }
             let reset = args["reset"].as_bool().unwrap_or(false);
             let base = frame;
-            let region = if reset {
-                CaptureRegion::full(&monitor)?
+            let (crop_x, crop_y, crop_width, crop_height) = if reset {
+                (0, 0, base.image_size.0, base.image_size.1)
             } else {
                 let parse = |key: &str| -> Result<i64, String> {
                     args.get(key).and_then(Value::as_i64)
                         .ok_or_else(|| format!("action=view requires integer {key} in the stable full viewport screenshot frame."))
                 };
+                let x = parse("x")?;
+                let y = parse("y")?;
+                let width = parse("width")?;
+                let height = parse("height")?;
+                (
+                    u32::try_from(x).map_err(|_| "Crop x is outside the screenshot coordinate range.")?,
+                    u32::try_from(y).map_err(|_| "Crop y is outside the screenshot coordinate range.")?,
+                    u32::try_from(width).map_err(|_| "Crop width is outside the screenshot coordinate range.")?,
+                    u32::try_from(height).map_err(|_| "Crop height is outside the screenshot coordinate range.")?,
+                )
+            };
+            let region = if reset {
+                CaptureRegion::full(&monitor)?
+            } else {
                 image_rect_to_region(
                     &monitor,
                     base.region,
                     base.image_size,
-                    parse("x")?,
-                    parse("y")?,
-                    parse("width")?,
-                    parse("height")?,
+                    i64::from(crop_x),
+                    i64::from(crop_y),
+                    i64::from(crop_width),
+                    i64::from(crop_height),
                 )?
             };
             view_capture_region = Some(region);
+            view_rectangle = Some((crop_x, crop_y, crop_width, crop_height));
             if reset {
                 frame = ViewportFrame::predicted(region, &monitor);
                 format!(
@@ -708,11 +724,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                     frame.image_size.0, frame.image_size.1
                 )
             } else {
-                let crop_x = region.x.saturating_sub(base.region.x);
-                let crop_y = region.y.saturating_sub(base.region.y);
                 let crop_frame = ViewportFrame::predicted(region, &monitor);
                 format!(
-                    "Zoomed into {target_label} for visual inspection. This image is a crop at screenshot offset ({crop_x}, {crop_y}) within the stable full viewport frame {}x{}; its own image dimensions will be {}x{}. IMPORTANT: zoom does not change the pointer coordinate frame. All click, move, drag, scroll and future view x/y coordinates remain relative to the same stable full viewport screenshot, not this crop. To convert a point measured in this zoom image to tool coordinates, add ({crop_x}, {crop_y}). Every subsequent zoom rectangle is also selected in the stable full viewport frame. The base viewport remains native offset ({}, {}) size {}x{}.",
+                    "Zoomed into {target_label} for visual inspection. The image is cropped from base screenshot rectangle ({crop_x}, {crop_y}) {crop_width}x{crop_height} within the stable full viewport {}x{}; actual zoom image dimensions will be {}x{}. IMPORTANT: zoom does not change the pointer coordinate frame. All click, move, drag, scroll and future view x/y coordinates remain relative to the same stable full viewport screenshot, not this crop. Convert a point measured in the zoom image to tool coordinates by applying base_x = {crop_x} + floor((zoom_x + 0.5) * {crop_width} / zoom_image_width) and base_y = {crop_y} + floor((zoom_y + 0.5) * {crop_height} / zoom_image_height). The crop is visual-only; the base viewport remains native offset ({}, {}) size {}x{}.",
                     base.image_size.0, base.image_size.1,
                     crop_frame.image_size.0, crop_frame.image_size.1,
                     base.region.x, base.region.y, base.region.width, base.region.height
@@ -879,11 +893,12 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             "\nAttached image is a read only virtual desktop overview ({}x{} pixels). Do not use overview coordinates for input; capture a specific monitor first.",
             preview.dimensions().0, preview.dimensions().1
         )
-    } else if let Some(region) = view_capture_region {
-        let crop_x = region.x.saturating_sub(frame.region.x);
-        let crop_y = region.y.saturating_sub(frame.region.y);
+    } else if view_capture_region.is_some() {
+        let (crop_x, crop_y, crop_width, crop_height) = view_rectangle.unwrap_or((
+            0, 0, frame.image_size.0, frame.image_size.1
+        ));
         format!(
-            "\nZoom image dimensions {}x{} pixels. It is cropped from the stable full {target_label} screenshot at offset ({crop_x}, {crop_y}); the stable full screenshot is {}x{} pixels with valid x=0..{}, y=0..{}. Tool pointer and crop coordinates remain in that stable full screenshot frame. Convert any point read from this zoom image by adding crop offset ({crop_x}, {crop_y}). This crop does not replace or reset the stable coordinate frame. Base native viewport offset=({}, {}), size={}x{}.",
+            "\nZoom image dimensions {}x{} pixels. It is cropped from base screenshot rectangle ({crop_x}, {crop_y}) {crop_width}x{crop_height}; the stable full screenshot is {}x{} pixels with valid x=0..{}, y=0..{}. Tool pointer and crop coordinates remain in the stable full screenshot frame. Convert zoom-image points with base_x = {crop_x} + floor((zoom_x + 0.5) * {crop_width} / zoom_image_width) and base_y = {crop_y} + floor((zoom_y + 0.5) * {crop_height} / zoom_image_height). This crop does not replace or reset the stable coordinate frame. Base native viewport offset=({}, {}), size={}x{}.",
             preview.dimensions().0, preview.dimensions().1,
             frame.image_size.0, frame.image_size.1,
             frame.image_size.0.saturating_sub(1), frame.image_size.1.saturating_sub(1),
