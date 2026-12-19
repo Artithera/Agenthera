@@ -1477,7 +1477,11 @@ mod tests {
         };
         let mut live = LiveFile::new(begin);
         let streamed = "<section>\n</section>\n</section>\n";
-        live.change(Change { range: 0..0, text: streamed.into(), revision: 1 });
+        live.change(Change {
+            range: 0..0,
+            text: streamed.into(),
+            revision: 1,
+        });
         assert_eq!(live.file.text, streamed);
 
         let raw_len = live.raw.len();
