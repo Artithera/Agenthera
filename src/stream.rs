@@ -408,7 +408,8 @@ pub fn read(
 
 pub fn read_with_tools(
     reader: impl Read, event_stream: bool, cancel: &AtomicBool,
-    publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
+    publish: impl FnMut(bool, &str),
+    tool_delta: impl FnMut(usize, &str, &str),
 ) -> Result<Completion, String> {
     read_agent(reader, event_stream, cancel, false, publish, tool_delta)
 }
@@ -454,7 +455,10 @@ pub(crate) struct AgentCallbacks<P, T, F, V> {
 }
 
 pub(crate) fn read_agent_with_probabilities<P, T, F, V>(
-    reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
+    reader: impl Read,
+    event_stream: bool,
+    cancel: &AtomicBool,
+    sequential_writes: bool,
     callbacks: AgentCallbacks<P, T, F, V>,
 ) -> Result<Completion, String>
 where
