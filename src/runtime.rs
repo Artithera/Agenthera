@@ -182,7 +182,15 @@ pub struct ChatSettings {
 
 impl Default for ChatSettings {
     fn default() -> Self {
-        Self { streaming_style: StreamingStyle::Standard, text_size: 14, width: 880, spacing: 10, avatars: true, follow: true, ctrl_enter: false }
+        Self {
+            streaming_style: StreamingStyle::Standard,
+            text_size: 14,
+            width: 1200,
+            spacing: 10,
+            avatars: true,
+            follow: true,
+            ctrl_enter: false,
+        }
     }
 }
 

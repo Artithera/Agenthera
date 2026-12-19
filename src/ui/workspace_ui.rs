@@ -71,22 +71,32 @@ fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> egu
     response
 }
 
-fn tool_row(ui: &mut egui::Ui, label: &str, detail: &str, glyph: Glyph, active: bool) -> egui::Response {
-    ui.horizontal(|ui| {
-        icon(ui, glyph, 18.0, MUTED);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add(egui::Label::new(RichText::new(label).size(13.0).color(if active {
-                TEXT
-            } else {
-                MUTED
-            })).selectable(false));
-            ui.add(egui::Label::new(RichText::new(detail).size(11.0).color(MUTED)).selectable(false));
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            icon(ui, Glyph::Check, 15.0, if active { GREEN } else { MUTED });
-        });
-    }).response.interact(egui::Sense::click())
+fn tool_row(ui: &mut egui::Ui, label: &str, glyph: Glyph, active: bool) -> egui::Response {
+    Frame::default()
+        .fill(if active { CARD } else { TEXT_BLOCK })
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(6, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                icon(ui, glyph, 14.0, if active { TEXT } else { MUTED });
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(11.5).color(if active {
+                        TEXT
+                    } else {
+                        MUTED
+                    }))
+                    .truncate()
+                    .selectable(false),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    icon(ui, Glyph::Check, 12.0, if active { GREEN } else { MUTED });
+                });
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
 }
 
 impl Agenthera {
@@ -346,64 +356,48 @@ impl Agenthera {
             _ => self.config.web_browsing || !n.starts_with("web_"),
         };
         let count = self.ide.tools.iter().filter(|(n, _)| enabled(n)).count();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Agent Tools").strong().color(PURPLE));
-            Frame::default()
-                .fill(Color32::from_rgb(24, 54, 42))
-                .corner_radius(9)
-                .inner_margin(egui::Margin::symmetric(5, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("●  {count} enabled"))
-                            .size(11.0)
-                            .color(GREEN),
-                    );
-                });
-        });
-        let height = (ui.available_height() - 34.0).max(40.0);
-        egui::ScrollArea::vertical()
-            .id_salt("tool_list")
-            .max_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let limit = if self.ide.tools_expanded {
-                    usize::MAX
-                } else {
-                    8
-                };
-                for (tool, description) in self.ide.tools.iter().take(limit) {
+        egui::CollapsingHeader::new(
+            RichText::new(format!("Agent Tools  ·  {count} enabled")).strong().color(PURPLE),
+        )
+        .id_salt("workspace_agent_tools")
+        .default_open(true)
+        .show(ui, |ui| {
+            let limit = if self.ide.tools_expanded { usize::MAX } else { 8 };
+            let tools: Vec<_> = self.ide.tools.iter().take(limit).cloned().collect();
+            ui.columns(2, |columns| {
+                for (index, (tool, description)) in tools.iter().enumerate() {
+                    let column = &mut columns[index % 2];
                     let active = enabled(tool);
-                    let (label, detail, glyph) = tool_label(tool, description);
-                    ui.push_id(tool, |ui| {
-                        let response = tool_row(ui, label, detail, glyph, active).on_hover_text(description);
+                    let (label, _, glyph) = tool_label(tool, description);
+                    column.push_id(tool, |ui| {
+                        let response = tool_row(ui, label, glyph, active).on_hover_text(description);
                         if response.clicked() {
-                            self.ide.tool_detail = if self.ide.tool_detail.as_deref() == Some(tool)
-                            {
+                            self.ide.tool_detail = if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
                                 None
                             } else {
                                 Some(tool.clone())
                             };
                         }
-                        if self.ide.tool_detail.as_deref() == Some(tool) {
-                            ui.label(RichText::new(description).size(12.0).color(MUTED));
+                        if self.ide.tool_detail.as_deref() == Some(tool.as_str()) {
+                            ui.add(egui::Label::new(RichText::new(description).size(11.0).color(MUTED)).wrap());
                         }
+                        ui.add_space(4.0);
                     });
                 }
             });
-        if self.ide.tools.len() > 8
-            && ui
-                .add_sized(
-                    [ui.available_width(), 25.0],
+            if self.ide.tools.len() > 8
+                && ui.add_sized(
+                    [ui.available_width(), 24.0],
                     egui::Button::new(if self.ide.tools_expanded {
                         "Show fewer tools  ▴"
                     } else {
                         "View all tools  ▾"
                     }),
-                )
-                .clicked()
-        {
-            self.ide.tools_expanded = !self.ide.tools_expanded;
-        }
+                ).clicked()
+            {
+                self.ide.tools_expanded = !self.ide.tools_expanded;
+            }
+        });
     }
 
     fn workspace_history(&mut self, ui: &mut egui::Ui) {
@@ -636,10 +630,19 @@ impl Agenthera {
         let pending = self.approval.as_ref().and_then(|approval| approval.live_edit);
         let mut decision = None;
         let previous = self.ide.editor.selected_path().map(Path::to_path_buf);
-        egui::CentralPanel::default()
+        let width = if ui.ctx().content_rect().width() < 1250.0 {
+            360.0
+        } else {
+            480.0
+        };
+        egui::Panel::right("workspace_editor")
+            .resizable(true)
+            .default_size(width)
+            .size_range(320.0..=850.0)
             .frame(
                 Frame::default()
                     .fill(BG)
+                    .stroke(Stroke::new(1.0, BORDER))
                     .inner_margin(egui::Margin::same(7)),
             )
             .show(ui, |ui| {
@@ -916,18 +919,16 @@ mod interaction_tests {
     }
 
     #[test]
-    fn tool_title_and_description_accept_clicks() {
+    fn compact_tool_tile_accepts_clicks() {
         let ctx = egui::Context::default();
         ctx.set_fonts(app_fonts());
         let draw = |ui: &mut egui::Ui| {
             ui.set_width(260.0);
-            tool_row(ui, "Read File", "View file contents", Glyph::File, true)
+            tool_row(ui, "Read File", Glyph::File, true)
         };
         let rect = frame(&ctx, vec![], draw).rect;
-        for y in [rect.top() + 7.0, rect.bottom() - 6.0] {
-            let text = egui::pos2(rect.left() + 65.0, y);
-            assert!(!frame(&ctx, pointer_button(text, true), draw).clicked());
-            assert!(frame(&ctx, pointer_button(text, false), draw).clicked());
-        }
+        let center = rect.center();
+        assert!(!frame(&ctx, pointer_button(center, true), draw).clicked());
+        assert!(frame(&ctx, pointer_button(center, false), draw).clicked());
     }
 }
