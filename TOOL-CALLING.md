@@ -40,9 +40,10 @@ Computer Use calls are sequential. Exact duplicate calls in one response are sup
 Existing-file changes use the streamed `live_edit` transaction. Its default `auto` strategy is incremental and line-addressed. This keeps localized edits bounded to an original source window instead of asking the model to regenerate an entire file.
 
 - Use `auto` or `incremental` for localized edits and ordinary maintenance.
-- `full` is an explicit opt-in reserved for intentional rewrites of an entire file no larger than 2,400 bytes. It cannot be combined with `start_line` or `end_line`.
+- `full` is an explicit opt-in reserved for instructions that explicitly ask to rewrite the entire file or document, no larger than 2,400 bytes. It cannot be combined with `start_line` or `end_line`; an instruction to add or modify a feature must use `auto` or `incremental`.
 - The center editor applies revision-ordered preview changes. Full-document previews are reconciled against the final completed response before validation and commit.
 - When a model continuation replays a short complete line, de-duplicate that line at the stream boundary. Matching punctuation or fragments inside a line must not be removed.
+- Duplicate-block validation rejects a repeated declaration-bearing block only when it actually occurs more often in the candidate than in the original. A newly added declaration appearing once is valid.
 - A failed or cancelled live edit restores the on-disk source; only a validated candidate is committed.
 
 ## Budgets
