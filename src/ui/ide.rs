@@ -1135,11 +1135,7 @@ impl Editor {
                                 .corner_radius(6)
                                 .inner_margin(8)
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(&screen.label)
-                                            .size(12.0)
-                                            .color(MUTED),
-                                    );
+                                    ui.label(RichText::new(&screen.label).size(12.0).color(MUTED));
                                     let original = Vec2::new(width as f32, height as f32);
                                     let scale = (per_screen_width / original.x.max(1.0))
                                         .min(max_height / original.y.max(1.0))
@@ -1578,21 +1574,25 @@ mod tests {
         ]);
         let count = editor.tab_count();
         assert_eq!(count, 1);
-        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::ComputerPreview(tab)
-            if tab.id == u64::MAX
-                && tab.title == "Computer Use · Latest"
-                && tab.screens.len() == 2
-                && tab.screens[0].image.resolution() == [2, 3]
-                && tab.screens[1].image.resolution() == [4, 2]));
+        assert!(
+            matches!(&editor.tabs[editor.selected.unwrap()], Tab::ComputerPreview(tab)
+                if tab.id == u64::MAX
+                    && tab.title == "Computer Use · Latest"
+                    && tab.screens.len() == 2
+                    && tab.screens[0].image.resolution() == [2, 3]
+                    && tab.screens[1].image.resolution() == [4, 2])
+        );
 
         let replacement = egui::ColorImage::new([8, 5], vec![Color32::from_gray(128); 40]);
         editor.open_computer_images(vec![("Monitor 1 · Portrait".into(), replacement)]);
         assert_eq!(editor.tab_count(), count);
-        assert!(matches!(&editor.tabs[editor.selected.unwrap()], Tab::ComputerPreview(tab)
-            if tab.id == u64::MAX
-                && tab.screens.len() == 1
-                && tab.screens[0].image.resolution() == [8, 5]
-                && tab.screens[0].texture.is_none()));
+        assert!(
+            matches!(&editor.tabs[editor.selected.unwrap()], Tab::ComputerPreview(tab)
+                if tab.id == u64::MAX
+                    && tab.screens.len() == 1
+                    && tab.screens[0].image.resolution() == [8, 5]
+                    && tab.screens[0].texture.is_none())
+        );
     }
 
     #[test]
