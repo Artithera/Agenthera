@@ -549,8 +549,14 @@ mod computer_tool_tests {
         assert!(instructions.contains("Verify the expected UI state change"));
         assert!(instructions.contains("geometric center"));
         assert!(instructions.contains("linear interpolation (LERP)"));
-        assert!(parameters["x"]["description"].as_str().unwrap().contains("geometric center"));
-        assert!(parameters["y"]["description"].as_str().unwrap().contains("geometric center"));
+        assert!(parameters["x"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("geometric center"));
+        assert!(parameters["y"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("geometric center"));
         assert!(instructions.contains("not an independent screenshot-alignment"));
     }
 }
