@@ -2771,7 +2771,7 @@ fn live_edit_file(
     let relative_target = target
         .strip_prefix(root)
         .map_err(|_| "Target escapes workspace.")?;
-    if review::sensitive_read(Path::new(path)) || review::sensitive_read(relative_target) {
+    if review::sensitive_read_requires_approval(Path::new(path), relative_target) {
         let _guard = approval_gate
             .lock()
             .map_err(|_| "Approval gate poisoned.")?;
@@ -3269,7 +3269,7 @@ fn execute(
             let path = existing(root, requested)?;
             if !path.is_file() { return Err("Not a regular file.".into()); }
             let canonical_relative = path.strip_prefix(root).map_err(|_| "Path escapes the workspace.")?;
-            if review::sensitive_read(Path::new(requested)) || review::sensitive_read(canonical_relative) {
+            if review::sensitive_read_requires_approval(Path::new(requested), canonical_relative) {
                 let _guard = approval_gate.lock().map_err(|_| "Approval gate poisoned.")?;
                 check_cancel(cancel)?;
                 approve(tx, cancel, format!("Read sensitive file {requested}"), format!("Path: {}\nContents may contain secrets or private execution history. Approval sends the file content to the configured model and may save it in chat history.", display_path(&path)))?;
@@ -5405,6 +5405,17 @@ mod tests {
         let read = ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate)
             .execute("read_file", &json!({"path":"package.json"}), 2)
             .unwrap();
+
+        fs::create_dir(root.join(".agenthera")).unwrap();
+        fs::write(root.join(".agenthera/semantic-state.json"), "{\"workspace\":\"local\"}").unwrap();
+        let mut restricted_config = Config::default();
+        restricted_config.auto_approve_workspace = false;
+        let agenthera_read = ToolExecutionContext::new(&root, &restricted_config, "", &tx, &cancel, &gate)
+            .execute("read_file", &json!({"path":".agenthera/semantic-state.json"}), 5)
+            .unwrap();
+        assert!(agenthera_read.contains("\"workspace\":\"local\""));
+        assert!(!rx.try_iter().any(|event| matches!(event, Event::Approval { .. })));
+
         let revision = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
         let anchor: usize = read.lines().nth(1).unwrap().split('|').next().unwrap().parse().unwrap();
         let (patch, patches) = with_approved_file_edits(|tx| {
