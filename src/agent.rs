@@ -483,7 +483,7 @@ fn tools() -> Vec<Value> {
             json!({"path":path,"query":{"type":"string","description":"Nonempty single-line literal."},"extension":{"type":"string","description":"Optional extension, e.g. rs."},"case_sensitive":{"type":"boolean","default":true},"max_results":{"type":"integer","minimum":1,"maximum":100}}), &["path","query"]),
 
             json!({"path":path,"language":language,"revision":{"type":"string","description":"Latest exact revision from read_file or patch result."},"start":{"type":"integer","minimum":1,"description":"Optional starting line for duplicate old_text; must match exactly."},"old_text":{"type":"string","description":"Exact existing complete source line(s), without line labels; empty only for an empty file."},"text":{"type":"string","description":"Complete replacement for old_text; empty deletes it."},"expand_utilities":{"type":"boolean","description":"Expand inline utility calls in text before editing. Default false."}}), &["path","language","revision","old_text","text"]),
-        tool("live_edit", "Edit an existing file in a streamed buffer. Provide path and a concrete natural-language instruction, not replacement JSON. For incremental strategy, the generated response itself MUST be strict JSON objects, one per line, with start/end/text; example: {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. No Markdown fences, prose or arrays. Ranges are one-based half-open against the original snapshot. Use full only when the whole file fits; incremental is preferred for large files. Validated edits are automatically saved after checking the original file revision."
+        tool("live_edit", "Edit an existing file in a streamed buffer. Provide path and a concrete natural-language instruction, not replacement JSON. For incremental strategy, the generated response itself MUST be strict JSON objects, one per line, with start/end/text; example: {\"start\":12,\"end\":13,\"text\":\"    let value = 1;\\n\"}. No Markdown fences, prose or arrays. Ranges are one-based half-open against the original snapshot. Use full only when the whole file fits; incremental is preferred for large files. Validated edits are automatically saved after candidate validation and an unchanged original file revision check; sensitive file reads may still require approval.",
             json!({"path":path,"instruction":{"type":"string","description":"Concrete change to make in this existing file. This is an instruction to Agenthera, not the JSON edit payload."},
                 "strategy":{"type":"string","enum":["auto","full","incremental"],"description":"Default auto. Incremental emits strict JSON objects with start, end and text, one per line. Use full only when the complete file fits."},
                 "start_line":{"type":"integer","minimum":1,"description":"Optional first original source line to include."},
@@ -6100,7 +6100,6 @@ mod tests {
         assert!(existing.contains("read_file"));
         assert!(!existing.contains("apply_anchored"));
         assert!(existing.contains("live_edit"));
-        assert!(existing.contains("live_edit"));
         assert!(file_tool_recovery("write_file", true, "Wrote file").is_none());
 
         let malformed = file_tool_recovery(
@@ -6132,6 +6131,8 @@ mod tests {
             let live = by_name("live_edit");
             assert!(live["function"]["description"].as_str().unwrap().contains("strict JSON objects"));
             assert!(live["function"]["description"].as_str().unwrap().contains("natural-language instruction"));
+            assert!(live["function"]["description"].as_str().unwrap().contains("automatically saved"));
+            assert!(live["function"]["description"].as_str().unwrap().contains("original file revision"));
         }
     }
 
