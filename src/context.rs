@@ -1269,6 +1269,51 @@ mod tests {
     }
 
     #[test]
+    fn failed_embedding_keeps_live_context_and_retry_reuses_the_archive() {
+        let root = temp_workspace();
+        fs::create_dir_all(&root).unwrap();
+        let id = identity();
+        let mut messages = vec![
+            json!({"role":"system","content":"active system instructions"}),
+            json!({"role":"user","content":"Implement the complete requested feature"}),
+            json!({"role":"assistant","content":"The previous decision was to keep the feature local."}),
+        ];
+        let original = messages.clone();
+        let unavailable = EmbeddingConfig {
+            endpoint: "http://127.0.0.1:0/v1".into(),
+            model: "local-embedding-model".into(),
+            api_key: None,
+        };
+        let mut context = Context::new_for_chat_with_embedding(
+            4096, &messages, None, Some(&root), Some(id.clone()), Some(unavailable),
+        );
+        context.request_archive();
+        let error = context.prepare(&mut messages, &[], Some(512), 0).unwrap_err();
+        assert!(error.contains("vector indexing failed"));
+        assert!(error.contains("live context was preserved"));
+        assert_eq!(messages, original);
+
+        let directory = context_directory(&root, &id.chat_id, false).unwrap().unwrap();
+        let archives = archive_files(&directory).unwrap();
+        assert_eq!(archives.len(), 1);
+        assert!(archives[0].path.is_file());
+        assert!(!vector_database_path(&directory).exists());
+
+        let (embedding, server) = mock_embedding_server(1);
+        context.embedding = Some(embedding.clone());
+        context.prepare(&mut messages, &[], Some(512), 0).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(context.last_archive(), Some(
+            format!(".agenthera/contexts/{}/{}", id.chat_id, archives[0].name).as_str()
+        ));
+        assert_eq!(archive_files(&directory).unwrap().len(), 1);
+        let database = load_vector_database(&directory, &embedding.provider()).unwrap();
+        assert!(!database.records.is_empty());
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn archiving_preserves_complete_history_and_only_retains_current_prompt() {
         let root = temp_workspace();
         fs::create_dir_all(&root).unwrap();
