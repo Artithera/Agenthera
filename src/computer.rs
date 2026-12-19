@@ -730,9 +730,10 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             } else {
                 let crop_frame = ViewportFrame::predicted(region, &monitor);
                 format!(
-                    "Zoomed into {target_label} for visual inspection. The image is cropped from base screenshot rectangle ({crop_x}, {crop_y}) {crop_width}x{crop_height} within the stable full viewport {}x{}; actual zoom image dimensions will be {}x{}. IMPORTANT: zoom does not change the pointer coordinate frame. All click, move, drag, scroll and future view x/y coordinates remain relative to the same stable full viewport screenshot, not this crop. Convert a point measured in the zoom image to tool coordinates by applying base_x = {crop_x} + floor((zoom_x + 0.5) * {crop_width} / zoom_image_width) and base_y = {crop_y} + floor((zoom_y + 0.5) * {crop_height} / zoom_image_height). The crop is visual-only; the base viewport remains native offset ({}, {}) size {}x{}.",
+                    "Zoomed into {target_label} for visual inspection. The image is cropped from base screenshot rectangle ({crop_x}, {crop_y}) {crop_width}x{crop_height} within the stable full viewport {}x{}; actual zoom image dimensions will be {}x{}. IMPORTANT: zoom does not change the pointer coordinate frame. All click, move, drag, scroll and future view x/y coordinates remain relative to the same stable full viewport screenshot, not this crop. Convert a point measured in the zoom image to tool coordinates by applying base_x = {crop_x} + floor((zoom_x + 0.5) * {crop_width} / zoom_image_width) and base_y = {crop_y} + floor((zoom_y + 0.5) * {crop_height} / zoom_image_height). The crop is visual-only; the base target desktop origin=({}, {}) and target-local native viewport offset=({}, {}) size={}x{}.",
                     base.image_size.0, base.image_size.1,
                     crop_frame.image_size.0, crop_frame.image_size.1,
+                    monitor.x, monitor.y,
                     base.region.x, base.region.y, base.region.width, base.region.height
                 )
             }
