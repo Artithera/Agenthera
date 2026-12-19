@@ -1770,13 +1770,7 @@ fn conflicts(a: &FileAccess, b: &FileAccess) -> bool {
 fn independent_tool(name: &str) -> bool {
     matches!(
         name,
-        "calculator"
-            | "current_time"
-            | "environment_info"
-            | "discover_tools"
-            | "discover_releases"
-            | "web_search"
-            | "search_repositories"
+        "calculator" | "current_time" | "environment_info" | "discover_tools"
     )
 }
 
@@ -1952,7 +1946,6 @@ fn execute_job(
     JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":result}), success, image }
 }
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolFailureCategory {
     InvalidArguments,
@@ -2035,13 +2028,6 @@ fn is_transient_error(error: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-fn retryable_read_tool(name: &str, error: &str) -> bool {
-    matches!(
-        name,
-        "web_search" | "web_open" | "search_repositories" | "discover_releases"
-    ) && is_transient_error(error)
-}
-
 fn format_tool_error(name: &str, error: &str) -> String {
     if matches!(error, "User denied approval." | "Approval dismissed.") {
         return format!("Error: {error}");
@@ -2050,7 +2036,7 @@ fn format_tool_error(name: &str, error: &str) -> String {
     let retryable = retryable_read_tool(name, error);
     let recovery = match category {
         ToolFailureCategory::Timeout | ToolFailureCategory::Transient => {
-            "Retry only this idempotent read after the transient condition clears; do not repeat writes or commands."
+            "The operation timed out or encountered a transient failure. Do not repeat writes or commands. Approved public web GETs already exhausted their bounded transport retries; inspect other reads before deciding whether a retry is safe."
         }
         ToolFailureCategory::Permission => {
             "The operation was denied. Do not request the same approval again unless the user changes the instruction."
@@ -2077,38 +2063,6 @@ fn format_tool_error(name: &str, error: &str) -> String {
     )
 }
 
-fn execute_job_with_retry(
-    root: &Path,
-    job: &ToolJob,
-    config: &Config,
-    objective: &str,
-    tx: &mpsc::SyncSender<Event>,
-    cancel: &AtomicBool,
-    approval_gate: &Mutex<()>,
-) -> JobResult {
-    let mut result = execute_job(root, job, config, objective, tx, cancel, approval_gate);
-    for attempt in 1..=2 {
-        let output = result.message["content"].as_str().unwrap_or("");
-        if !retryable_read_tool(&job.name, output) || cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        status(
-            tx,
-            format!("Retrying transient {} read ({attempt}/2)", job.name),
-        );
-        let delay = Duration::from_millis(200 * attempt);
-        let until = Instant::now() + delay;
-        while Instant::now() < until {
-            if cancel.load(Ordering::Relaxed) {
-                return result;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        result = execute_job(root, job, config, objective, tx, cancel, approval_gate);
-    }
-    result
-}
-
 fn execute_batch(
     root: &Path,
     jobs: &[ToolJob],
@@ -2126,13 +2080,13 @@ fn execute_batch(
         let end = wave_end(root, jobs, start, limit);
         let wave = &jobs[start..end];
         if wave.len() == 1 {
-            results.push(execute_job_with_retry(root, &wave[0], config, objective, tx, cancel, &approval_gate));
+            results.push(execute_job(root, &wave[0], config, objective, tx, cancel, &approval_gate));
         } else {
             status(tx, format!("Executing {} independent tool operations concurrently", wave.len()));
             let completed = thread::scope(|scope| {
                 let workers: Vec<_> = wave.iter().map(|job| {
                     let gate = &approval_gate;
-                    scope.spawn(move || execute_job_with_retry(root, job, config, objective, tx, cancel, gate))
+                    scope.spawn(move || execute_job(root, job, config, objective, tx, cancel, gate))
                 }).collect();
                 // Publish completion events immediately; retain original result order.
                 workers.into_iter().zip(wave).map(|(worker, job)| match worker.join() {
@@ -5581,9 +5535,11 @@ mod tests {
             "properties": {"x": {"type": "integer"}},
             "required": ["x"]
         });
-        assert!(validate_schema_value(&nested_object, &json!("wrong"), "crop")
-            .unwrap_err()
-            .contains("must be an object"));
+        assert!(
+            validate_schema_value(&nested_object, &json!("wrong"), "crop")
+                .unwrap_err()
+                .contains("must be an object")
+        );
     }
 
     #[test]
@@ -5642,8 +5598,8 @@ mod tests {
             },
             ToolJob {
                 id: "b".into(),
-                name: "web_search".into(),
-                args: Ok(json!({"query":"rust"})),
+                name: "current_time".into(),
+                args: Ok(json!({})),
                 activity_id: 2,
             },
             ToolJob {
@@ -5654,28 +5610,20 @@ mod tests {
             },
             ToolJob {
                 id: "d".into(),
-                name: "current_time".into(),
-                args: Ok(json!({})),
+                name: "web_search".into(),
+                args: Ok(json!({"query":"rust"})),
                 activity_id: 4,
             },
         ];
         assert_eq!(wave_end(&root, &jobs, 0, 4), 2);
         assert_eq!(wave_end(&root, &jobs, 2, 4), 3);
+        assert_eq!(wave_end(&root, &jobs, 3, 4), 4);
+        assert!(!independent_tool("web_search"));
+        assert!(!independent_tool("search_repositories"));
     }
 
     #[test]
-    fn transient_retries_are_limited_to_idempotent_remote_reads() {
-        assert!(retryable_read_tool(
-            "web_search",
-            "Error: HTTP 503 temporarily unavailable"
-        ));
-        assert!(retryable_read_tool("web_open", "Error: request timed out"));
-        assert!(!retryable_read_tool(
-            "run_command",
-            "Error: connection reset"
-        ));
-        assert!(!retryable_read_tool("write_file", "Error: HTTP 503"));
-        assert!(!retryable_read_tool("web_search", "Error: invalid query"));
+    fn tool_failures_map_to_typed_categories() {
         assert_eq!(
             tool_error_category("request timed out"),
             ToolFailureCategory::Timeout

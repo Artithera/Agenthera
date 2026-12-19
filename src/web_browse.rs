@@ -119,6 +119,73 @@ fn request(u:&Url,cancel:&AtomicBool)->Result<Response,String>{
     if response.body.len()>MAX_BODY{return Err("Web response exceeded 1 MiB.".into());}
     Ok(response)
 }
+
+fn transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn transient_transport_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "dns lookup timed out",
+        "dns resolution failed",
+        "failed to connect",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn retry_wait(cancel: &AtomicBool, attempt: u32) -> Result<(), String> {
+    let delay = Duration::from_millis(200 * u64::from(attempt));
+    let deadline = Instant::now() + delay;
+    while Instant::now() < deadline {
+        cancel_check(cancel)?;
+        thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10)),
+        );
+    }
+    cancel_check(cancel)
+}
+
+fn request_with_retry(
+    url: &Url,
+    tx: &mpsc::SyncSender<Event>,
+    cancel: &AtomicBool,
+) -> Result<Response, String> {
+    let mut attempt = 0;
+    loop {
+        cancel_check(cancel)?;
+        match request(url, cancel) {
+            Ok(response) if transient_http_status(response.status) && attempt < 2 => {
+                attempt += 1;
+                let _ = tx.send(Event::Activity(format!(
+                    "Retrying transient HTTP {} response ({attempt}/2)",
+                    response.status
+                )));
+                retry_wait(cancel, attempt)?;
+            }
+            Ok(response) => return Ok(response),
+            Err(error) if transient_transport_error(&error) && attempt < 2 => {
+                attempt += 1;
+                let _ = tx.send(Event::Activity(format!(
+                    "Retrying transient web transport failure ({attempt}/2): {}",
+                    crate::context::excerpt(&error, 160)
+                )));
+                retry_wait(cancel, attempt)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn fetch(raw:&str,tx:&mpsc::SyncSender<Event>,cancel:&AtomicBool)->Result<(Url,Response),String>{
     let mut u=checked_url(raw)?;
     let mut prior_origin=None;
@@ -130,7 +197,7 @@ fn fetch(raw:&str,tx:&mpsc::SyncSender<Event>,cancel:&AtomicBool)->Result<(Url,R
         }
         prior_origin=Some(origin);
         let _=tx.send(Event::Activity(format!("Fetching {}",u)));
-        let response=request(&u,cancel)?;
+        let response=request_with_retry(&u,tx,cancel)?;
         if matches!(response.status,301|302|303|307|308){
             let loc=response.location.as_deref().ok_or("Redirect missing destination.")?;
             u=checked_url(u.join(loc).map_err(|e|e.to_string())?.as_str())?;
@@ -337,6 +404,15 @@ mod tests{
         let text=page_text("<h1>Documentation</h1><script>hidden</script><p>Build it.</p><a href='/more'>More</a>",&Url::parse("https://example.com").unwrap());
         assert!(text.contains("Build it.")&&text.contains("https://example.com/more")&&!text.contains("hidden"));
         assert!(page_excerpt("Source: https://example.com\nFirst\nSecond\n",3,1,Some("second"),4096).unwrap().contains("3|Second"));
+    }
+    #[test]
+    fn transient_web_failures_are_classified_for_bounded_retry(){
+        for status in [408,429,500,502,503,504]{assert!(transient_http_status(status));}
+        for status in [200,301,400,403,404,501]{assert!(!transient_http_status(status));}
+        assert!(transient_transport_error("DNS lookup timed out."));
+        assert!(transient_transport_error("curl: (7) Failed to connect"));
+        assert!(transient_transport_error("Connection reset by peer"));
+        assert!(!transient_transport_error("Unsupported web content type."));
     }
     #[test]
     fn http_response_headers_are_separated_from_content(){

@@ -17,7 +17,8 @@ Tool schemas use `additionalProperties: false`. Runtime validation remains autho
 
 The scheduler classifies operations by their side effects rather than assuming all calls in one response are safe to parallelize.
 
-- Independent stateless reads and queries (calculator, local time, environment and tool discovery, repository discovery, and public web searches) may share a bounded parallel wave.
+- Independent local operations (calculator, local time, environment and installed-tool discovery) may share a bounded parallel wave.
+- Public web requests and repository or release discovery are approval-gated barriers. Web GET requests retry transient transport or HTTP failures up to twice within the already approved request, so retries do not trigger duplicate approval prompts.
 - Workspace reads may run together and may share a wave with independent stateless reads.
 - Filesystem conflicts are calculated from resolved paths. A read conflicts with a write to the same path or an ancestor/descendant path.
 - Writes, shell commands, approvals, stateful page lookups, screenshots, and desktop control are ordering barriers.
@@ -29,7 +30,7 @@ The maximum parallel wave is the existing user-configured limit, clamped to 1–
 
 Failures are categorized as invalid arguments, missing resources, permissions, conflicts, timeouts, transient remote failures, cancellation, or execution failures. Tool messages preserve the actionable diagnostic and add a consistent category and recovery instruction.
 
-Automatic retries are limited to transient failures of idempotent remote reads (web search/open, repository search, and release discovery). They use at most two retries with a short bounded delay and check cancellation while waiting. File writes, commands, approvals, and desktop actions are never automatically retried.
+Automatic retries are limited to transient failures of idempotent public web GET requests. They use at most two retries with a short bounded delay after approval and check cancellation while waiting. The approval is not repeated for each retry. File writes, commands, approvals, repository discovery, release discovery, and desktop actions are never automatically retried.
 
 Computer Use calls are sequential. Exact duplicate calls in one response are suppressed before the second action can run. A failed-action cache is invalidated only by a new monitor enumeration or a fresh image from the same monitor, not by unrelated successful actions on another display.
 
