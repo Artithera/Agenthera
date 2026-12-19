@@ -1900,9 +1900,6 @@ impl TurnWork {
                         recovery = Some("A requested path does not exist. Use the exact paths in the most recent successful listing instead of retrying an invented directory. If looking for an external dependency, search public repositories rather than searching unrelated local files.".into());
                     }
                 }
-                if job.name == "read_file" && result.success && output.starts_with("[Source revision:") {
-                    // A fresh read supersedes any retained source snapshot.
-                }
             }
             // Empty read-only probes do not establish new facts, even if
             // their shell text or exit status changes. Mutation and smoke/test
@@ -4475,113 +4472,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_patch_allows_real_source_refresh_instead_of_reuse() {
-        let dir = std::env::temp_dir().join(format!("agenthera-recovery-{}", crate::history::new_id()));
-        fs::create_dir(&dir).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let source = "one\n      image\nthree\n";
-        fs::write(root.join("index.html"), source).unwrap();
-        let args = json!({"path":"index.html","start_line":2,"end_line":2});
-        let page = crate::source::read_text(source,&args,4096).unwrap();
-        let messages = vec![
-            json!({"role":"assistant","tool_calls":[{"id":"r","function":{"name":"read_file","arguments":args.to_string()}}]}),
-            json!({"role":"tool","tool_call_id":"r","content":page}),
-            json!({"role":"assistant","tool_calls":[]}),
-        ];
-        let config = Config::default();
-        let read = ToolJob { id:"next".into(),name:"read_file".into(),args:Ok(args.clone()),activity_id:2 };
-        assert!(TurnWork::reuse_read(&root,&read,&config,&messages).is_some());
-        let patch = ToolJob { id:"p".into(),name:"apply_anchored".into(),args:Ok(json!({"path":"index.html","revision":crate::source::revision(source),"old_text":"image","text":"new"})),activity_id:1 };
-        let (tx,_rx) = mpsc::sync_channel(64);
-        let cancel = AtomicBool::new(false);
-        let mut work = TurnWork::default();
-        let context = TurnContext::new(&root, &config, "", &tx, &cancel);
-        let failed = work
-            .execute(&context, std::slice::from_ref(&patch), &messages)
-            .unwrap();
-        assert!(!failed[0].success);
-        assert!(failed[0].message["content"].as_str().unwrap().contains("Source recovery:"));
-        work.observe(&[patch],&failed);
-        let fresh = work
-            .execute(&context, std::slice::from_ref(&read), &messages)
-            .unwrap();
-        assert!(fresh[0].success);
-        assert!(fresh[0].message["content"].as_str().unwrap().contains("2|      image"));
-        work.observe(&[read],&fresh);
-        assert!(work.refresh_paths.is_empty());
-        let explicit = ToolJob { id:"explicit".into(),name:"read_file".into(),args:Ok(json!({"path":"index.html","start_line":2,"end_line":2,"refresh":true})),activity_id:3 };
-        assert!(TurnWork::reuse_read(&root,&explicit,&config,&messages).is_none());
-        assert_eq!(fs::read_to_string(root.join("index.html")).unwrap(),source);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn read_reuse_recognizes_covered_subranges_and_fresh_patch_output() {
-        let dir = std::env::temp_dir().join(format!("agenthera-read-coverage-{}", crate::history::new_id()));
-        fs::create_dir_all(&dir).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let source = "one\ntwo\nthree\nfour\n";
-        fs::write(root.join("a.rs"),source).unwrap();
-        let args = json!({"path":"a.rs","start_line":2,"end_line":3});
-        let job = ToolJob { id:"next".into(), name:"read_file".into(), args:Ok(args), activity_id:2 };
-        let patch_args = json!({"path":"a.rs","revision":"previous","old_text":"old","text":"two"});
-        let page = crate::source::read_text(source,&json!({}),4096).unwrap();
-        let messages = vec![
-            json!({"role":"assistant","tool_calls":[{"id":"patch","function":{"name":"apply_anchored","arguments":patch_args.to_string()}}]}),
-            json!({"role":"tool","tool_call_id":"patch","content":format!("Edited a.rs\nUpdated source anchors (first changed area):\n{page}")}),
-            json!({"role":"assistant","tool_calls":[]}),
-        ];
-        let result = TurnWork::reuse_read(&root,&job,&Config::default(),&messages).unwrap();
-        assert!(result.contains("lines 2-3 of 4"));
-        fs::write(root.join("a.rs"),"changed\n").unwrap();
-        assert!(TurnWork::reuse_read(&root,&job,&Config::default(),&messages).is_none());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn read_reuse_maps_old_source_across_multiple_edits_and_only_returns_gaps() {
-        let dir = std::env::temp_dir().join(format!("agenthera-revision-reuse-{}", crate::history::new_id()));
-        fs::create_dir_all(&dir).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let before = (1..=600).map(|n| format!("line {n}\n")).collect::<String>();
-        let args = json!({"path":"a.rs"});
-        let original = crate::source::read_text(&before,&args,32768).unwrap();
-        let first = json!({"path":"a.rs","revision":crate::source::revision(&before),"old_text":"line 10","text":"changed ten\ninserted"});
-        let middle = crate::source::apply(&before,&first,32768).unwrap().text;
-        let second = json!({"path":"a.rs","revision":crate::source::revision(&middle),"old_text":"line 200","text":"changed two hundred"});
-        let after = crate::source::apply(&middle,&second,32768).unwrap().text;
-        fs::write(root.join("a.rs"),&after).unwrap();
-        let messages = vec![
-            json!({"role":"assistant","tool_calls":[{"id":"r","function":{"name":"read_file","arguments":args.to_string()}}]}),
-            json!({"role":"tool","tool_call_id":"r","content":original}),
-            json!({"role":"assistant","tool_calls":[{"id":"p1","function":{"name":"apply_anchored","arguments":first.to_string()}}]}),
-            json!({"role":"tool","tool_call_id":"p1","content":format!("Edited a.rs{}",crate::source::updated(&before,&middle,&first,32768))}),
-            json!({"role":"assistant","tool_calls":[{"id":"p2","function":{"name":"apply_anchored","arguments":second.to_string()}}]}),
-            json!({"role":"tool","tool_call_id":"p2","content":format!("Edited a.rs{}",crate::source::updated(&middle,&after,&second,32768))}),
-            json!({"role":"assistant","tool_calls":[]}),
-        ];
-        let config = Config { context_capacity:32768,..Config::default() };
-        let job = ToolJob { id:"next".into(),name:"read_file".into(),args:Ok(json!({"path":"a.rs","start_line":328})),activity_id:4 };
-        let reused = TurnWork::reuse_read(&root,&job,&config,&messages).unwrap();
-        assert!(reused.starts_with("Reused unchanged source"));
-        assert!(reused.contains("current 328-375"));
-        assert!(reused.contains("lines 327-374"));
-        assert!(reused.contains(&crate::source::revision(&after)));
-        // Missing transition metadata or external edits must not be trusted.
-        assert!(TurnWork::reuse_read(&root,&job,&config,&messages[..3]).is_none());
-        fs::write(root.join("a.rs"),after.replace("line 350\n","external change\n")).unwrap();
-        assert!(TurnWork::reuse_read(&root,&job,&config,&messages).is_none());
-        fs::write(root.join("a.rs"),&after).unwrap();
-        let whole = ToolJob { id:"wide".into(),name:"read_file".into(),args:Ok(json!({"path":"a.rs","start_line":1,"end_line":600})),activity_id:5 };
-        // Retain only the latest narrow patch result, not the original read.
-        let partial = TurnWork::reuse_read(&root,&whole,&config,&messages[4..]).unwrap();
-        assert!(partial.contains("Only uncovered lines returned"));
-        assert!(!partial.contains("600|"));
-        assert!(partial.contains("Next uncovered line:"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn verbose_command_output_is_bounded_and_searchable_without_execution() {
         let mut work = TurnWork::default();
         let job = ToolJob { id:"call".into(),name:"run_command".into(),args:Ok(json!({"program":"7z","args":["l","game.iso"]})),activity_id:7 };
@@ -4613,7 +4503,7 @@ mod tests {
             work.observe(std::slice::from_ref(&job), std::slice::from_ref(&result));
             assert_eq!(work.stalled, n);
         }
-        let edit = ToolJob { id: "b".into(), name: "apply_anchored".into(), args: Ok(json!({"path":"a.rs"})), activity_id: 2 };
+        let edit = ToolJob { id: "b".into(), name: "live_edit".into(), args: Ok(json!({"path":"a.rs","instruction":"Change the value"})), activity_id: 2 };
         let changed = JobResult { message: json!({"content":"Edited a.rs"}), success: true, image: None };
         work.observe(&[edit], &[changed]);
         assert_eq!(work.stalled, 0);
@@ -4793,10 +4683,10 @@ mod tests {
         assert!(record("run_command", json!({"purpose":"smoke"}), false).is_some());
         assert_eq!(record("run_command", json!({"purpose":"smoke"}), true), None);
         assert_eq!(record("run_command", json!({"purpose":"test"}), false), Some("tests"));
-        assert!(record("apply_anchored", json!({}), true).is_some());
+        assert!(record("live_edit", json!({"path":"a.rs"}), true.is_some());
         assert_eq!(record("screenshot", json!({}), true), Some("tests"));
         assert_eq!(record("screenshot", json!({"expect_text":"OK"}), true), None);
-        assert_eq!(record("apply_anchored", json!({}), true), Some("tests and smoke check"));
+        assert_eq!(record("live_edit", json!({"path":"a.rs"}), true, Some("tests and smoke check"));
         assert_eq!(record("run_command", json!({"purpose":"verify"}), true), None);
         assert_eq!(record("run_command", json!({"purpose":"verify"}), false), Some("tests and smoke check"));
     }
@@ -4822,7 +4712,7 @@ mod tests {
             ),
             None
         );
-        assert!(record("apply_anchored", json!({"path":"styles.css"}), true, None).unwrap().contains("screenshot"));
+        assert!(record("live_edit", json!({"path":"styles.css"}), true, None).unwrap().contains("screenshot"));
     }
 
     #[test]
@@ -5504,44 +5394,6 @@ mod tests {
     }
 
     #[test]
-    fn anchored_read_edit_and_refresh_integrate_with_workspace_policy() {
-        let dir = std::env::temp_dir().join(format!("agenthera-anchors-{}", crate::history::new_id()));
-        fs::create_dir_all(&dir).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let path = root.join("a.rs");
-        fs::write(&path, "same\nsame\nkeep\n").unwrap();
-        let (tx, _rx) = mpsc::sync_channel(128);
-        let cancel = AtomicBool::new(false);
-        let gate = Mutex::new(());
-        let config = Config::default();
-        let read = ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate)
-            .execute("read_file", &json!({"path":"a.rs","whole_file":true}), 1)
-            .unwrap();
-        assert!(read.ends_with("[End of file]"));
-        let rev = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
-        let args = json!({"path":"a.rs","revision":rev,"start":2,"old_text":"same","text":"changed"});
-        let (result, events) = with_approved_file_edits(|tx| {
-            ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate).execute(
-                "apply_anchored",
-                &args,
-                2,
-            )
-        });
-        let result = result.unwrap();
-        assert!(events.iter().any(|event| matches!(event, Event::LiveReady { id: 2, .. })));
-        assert!(!events.iter().any(|event| matches!(event, Event::Approval { .. })));
-        assert!(result.contains("Updated source anchors"));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "same\nchanged\nkeep\n");
-        assert!(
-            ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate)
-                .execute("apply_anchored", &args, 3)
-                .is_err()
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), "same\nchanged\nkeep\n");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn every_command_review_is_independent_of_file_auto_approval() {
         use std::io::{BufRead,BufReader,Read,Write};
         let dir=std::env::temp_dir().join(format!("agenthera-review-gate-{}",crate::history::new_id()));
@@ -5676,18 +5528,7 @@ mod tests {
         assert!(agenthera_read.contains("\"workspace\":\"local\""));
         assert!(!rx.try_iter().any(|event| matches!(event, Event::Approval { .. })));
 
-        let revision = read.lines().next().unwrap().strip_prefix("[Source revision: ").unwrap().split(';').next().unwrap();
-        let anchor: usize = read.lines().nth(1).unwrap().split('|').next().unwrap().parse().unwrap();
-        let (patch, patches) = with_approved_file_edits(|tx| {
-            ToolExecutionContext::new(&root, &config, "", tx, &cancel, &gate).execute(
-                "apply_anchored",
-                &json!({"path":"package.json","revision":revision,"ranges":[{"start":anchor}],"texts":["{\"name\":\"test\"}"]}),
-                3,
-            )
-        });
-        assert!(patch.is_ok());
-        assert!(patches.iter().any(|event| matches!(event, Event::LiveReady { id: 3, .. })));
-        assert!(!patches.iter().any(|event| matches!(event, Event::Approval { .. })));
+        assert_eq!(fs::read_to_string(root.join("package.json")).unwrap(), "{}");
         assert!(
             ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate)
                 .execute(
@@ -6175,11 +6016,8 @@ mod tests {
             ("read_file", json!({"path":"src/lib.rs"})),
             ("search_files", json!({"path":".","query":"fn main"})),
             (
-                "apply_anchored",
-                json!({
-                    "path":"src/lib.rs","language":"rust","revision":"revision",
-                    "old_text":"old","text":"new"
-                }),
+                "write_file",
+                json!({"path":"src/example.txt","language":"text","content":"new"}),
             ),
             (
                 "run_command",
