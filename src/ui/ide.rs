@@ -919,7 +919,7 @@ impl Editor {
                                             let glyph = match tab {
                                                 Tab::Image(_) => Glyph::Layers,
                                                 Tab::File(file) if file.path.extension().is_some_and(|e| e == "rs") => Glyph::Rust,
-                                                Tab::File(_) | Tab::Live(_) if tab.path().is_some_and(|path| path.extension().is_some_and(|e| e == "rs")) => Glyph::Rust,
+                                                Tab::Live(live) if live.file.path.extension().is_some_and(|e| e == "rs") => Glyph::Rust,
                                                 _ => Glyph::File,
                                             };
                                             icon(
