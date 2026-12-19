@@ -5701,7 +5701,9 @@ mod tests {
             .to_owned();
         assert!(description.contains("action=monitors"));
         assert!(description.contains("stitches the screens into one virtual-desktop image"));
-        assert!(description.contains("only one screenshot is attached to the model context at a time"));
+        assert!(
+            description.contains("only one screenshot is attached to the model context at a time")
+        );
         assert!(description.contains("without a monitor argument"));
         assert!(description.contains("action=windows"));
         assert!(description.contains("action=window"));
