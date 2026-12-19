@@ -766,7 +766,7 @@ fn deterministic_errors_and_denials_never_request_advice() {
         "Error: Invalid Bash arguments: bad option"] {
         assert!(!needs_diagnosis("run_command",reason));
     }
-    assert!(needs_diagnosis(
+    assert!(!needs_diagnosis(
         "stage_proposal",
         "Error: Stale source revision"
     ));
