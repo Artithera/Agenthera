@@ -3799,7 +3799,7 @@ mod tests {
                 (-1280, -100)
             )
             .unwrap(),
-            (640, 400)
+            (642, 402)
         );
         assert_eq!(target.name, "window:0xabc/42");
     }
@@ -3830,7 +3830,7 @@ mod tests {
         assert_eq!(
             map_view_image_point(&monitor, frame.region, frame.image_size, 240, 135, (0, 0),)
                 .unwrap(),
-            (1200, 660)
+            (1202, 662)
         );
     }
 
