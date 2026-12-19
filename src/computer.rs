@@ -1456,7 +1456,7 @@ fn ensure_pointer_at(expected: (i32, i32)) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Windows pointer placement verification failed: requested screen pixel ({}, {}), but GetCursorPos returned ({}, {}). The click was cancelled rather than sent to the wrong location.",
+            "Windows pointer placement verification failed: requested physical screen pixel ({}, {}), but GetPhysicalCursorPos returned ({}, {}). The click was cancelled rather than sent to the wrong location.",
             expected.0, expected.1, actual.0, actual.1
         ))
     }
@@ -1467,7 +1467,7 @@ fn coordinate_diagnostic(monitor: &Monitor, point: MappedPoint) -> Result<String
     {
         let actual = cursor_position()?;
         Ok(format!(
-            "Coordinates: screenshot pixel ({}, {}) in target {} -> requested screen pixel ({}, {}) -> verified GetCursorPos ({}, {}).",
+            "Coordinates: screenshot pixel ({}, {}) in target {} -> requested physical screen pixel ({}, {}) -> verified GetPhysicalCursorPos ({}, {}).",
             point.screenshot.0, point.screenshot.1, monitor.name,
             point.desktop.0, point.desktop.1, actual.0, actual.1
         ))
@@ -2707,7 +2707,7 @@ fn capture(
 #[cfg(windows)]
 fn cursor_position() -> Result<(i32, i32), String> {
     let mut point = CursorPoint::default();
-    if unsafe { GetCursorPos(&mut point) } == 0 {
+    if unsafe { GetPhysicalCursorPos(&mut point) } == 0 {
         Err("Reading the Windows pointer position failed.".into())
     } else {
         Ok((point.x, point.y))
@@ -2716,12 +2716,11 @@ fn cursor_position() -> Result<(i32, i32), String> {
 
 #[cfg(windows)]
 fn move_to(x: i32, y: i32) -> Result<(), String> {
-    // Coordinates throughout the Windows capture/input pipeline are physical
-    // virtual-screen pixels. SetCursorPos accepts that same coordinate space
-    // directly, avoiding SendInput's 0..65535 absolute-coordinate remapping.
-    if unsafe { SetCursorPos(x, y) } == 0 {
+    // Monitor captures and UI Automation bounds are physical pixels. Use the
+    // physical cursor API so DPI virtualization cannot shift the pointer.
+    if unsafe { SetPhysicalCursorPos(x, y) } == 0 {
         return Err(format!(
-            "Windows could not position the pointer at screen pixel ({x}, {y})."
+            "Windows could not position the pointer at physical screen pixel ({x}, {y})."
         ));
     }
     ensure_pointer_at((x, y))
@@ -2819,8 +2818,8 @@ struct CursorPoint {
 extern "system" {
     fn GetAsyncKeyState(key: c_int) -> i16;
     fn GetSystemMetrics(index: c_int) -> c_int;
-    fn GetCursorPos(point: *mut CursorPoint) -> i32;
-    fn SetCursorPos(x: c_int, y: c_int) -> i32;
+    fn GetPhysicalCursorPos(point: *mut CursorPoint) -> i32;
+    fn SetPhysicalCursorPos(x: c_int, y: c_int) -> i32;
     fn GetForegroundWindow() -> *mut c_void;
     fn CreateWindowExW(
         ex_style: u32,
