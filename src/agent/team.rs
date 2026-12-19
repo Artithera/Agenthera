@@ -283,7 +283,10 @@ impl Team<'_> {
     fn context_for(&self, messages: &[Value], fallback: Option<String>) -> Context {
         let identity = self.config.active_chat_id.clone().zip(self.config.active_chat_title.clone())
             .map(|(chat_id, chat_name)| crate::context::ArchiveIdentity { chat_id, chat_name });
-        Context::new_for_chat(self.capacity, messages, fallback, Some(self.root), identity)
+        Context::new_for_chat(
+            self.capacity, messages, fallback, Some(self.root), identity,
+            Some(crate::context::embedding_config(self.config)),
+        )
     }
 
     pub fn consult(&mut self, messages: &mut [Value], fallback: &mut Option<String>, tools: &[Value]) -> Result<(), String> {
