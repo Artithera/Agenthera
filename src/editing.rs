@@ -49,8 +49,13 @@ pub(crate) fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     b.0 < a.1 || (a.0 == a.1 && a.0 == b.0)
 }
 
-pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, usize)>,
-    mut rejected: Vec<(usize, String)>, max: usize, partial: bool) -> Result<Patch, String> {
+pub(crate) fn assemble(
+    original: &str,
+    mut resolved: Vec<(usize, usize, String, usize)>,
+    mut rejected: Vec<(usize, String)>,
+    max: usize,
+    partial: bool,
+) -> Result<Patch, String> {
     if original.len() > max { return Err("File exceeds editing size limit.".into()); }
     resolved.sort_by_key(|r| (r.0, r.1));
     // Reject every member of an overlap, rather than choosing one arbitrarily.
@@ -94,7 +99,11 @@ pub(crate) fn assemble(original: &str, mut resolved: Vec<(usize, usize, String, 
         cursor = end;
     }
     text.push_str(&original[cursor..]);
-    Ok(Patch { text, accepted, rejected })
+    Ok(Patch {
+        text,
+        accepted,
+        rejected,
+    })
 }
 
 #[cfg(test)]
