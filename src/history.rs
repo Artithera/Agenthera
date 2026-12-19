@@ -330,6 +330,15 @@ impl History {
         self.busy = true; Ok(())
     }
 
+    pub fn close(self, final_batch: Batch) -> Result<(), String> {
+        let Self { tx, rx, worker, .. } = self;
+        let submitted = tx.send(final_batch).map_err(|_| "Conversation storage worker disconnected.".to_owned());
+        drop(tx);
+        worker.join().map_err(|_| "Conversation storage worker panicked.".to_owned())?;
+        submitted?;
+        rx.try_iter().last().ok_or_else(|| "Final conversation checkpoint was not acknowledged.".to_owned())?
+    }
+
     pub fn wipe(self, workspace: &str) -> Result<(), String> {
         if self.busy { return Err("Wait for the current conversation checkpoint before wiping this project.".into()); }
         let workspace = workspace_path(workspace)?;
