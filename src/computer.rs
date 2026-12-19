@@ -578,7 +578,7 @@ fn stale_application_window_error(error: &str) -> bool {
 
 fn require_initial_monitor_inventory(action: &str, required: bool) -> Result<(), String> {
     if required && action != "monitors" {
-        Err("A display inventory and full-screen screenshot are required at the start of every Computer Use session. The next action must be computer(action=\"monitors\"). This captures the primary display at native resolution and lists all active displays. Inspect the full screen before choosing an application window.".into())
+        Err("A display inventory and full-screen screenshot are required at the start of every Computer Use session. The next action must be computer(action=\"monitors\") without a monitor argument. This captures every active display and stitches them into one virtual-desktop image. Inspect the entire stitched desktop before choosing an application window.".into())
     } else {
         Ok(())
     }
