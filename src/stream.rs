@@ -414,18 +414,36 @@ pub fn read_with_tools(
 }
 
 pub fn read_agent(
-    reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
+    reader: impl Read,
+    event_stream: bool,
+    cancel: &AtomicBool,
+    sequential_writes: bool,
     publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
 ) -> Result<Completion, String> {
     read_agent_checked(reader, event_stream, cancel, sequential_writes, publish, tool_delta, |_, _, _| Ok(()))
 }
 
 pub fn read_agent_checked(
-    reader: impl Read, event_stream: bool, cancel: &AtomicBool, sequential_writes: bool,
-    publish: impl FnMut(bool, &str), tool_delta: impl FnMut(usize, &str, &str),
+    reader: impl Read,
+    event_stream: bool,
+    cancel: &AtomicBool,
+    sequential_writes: bool,
+    publish: impl FnMut(bool, &str),
+    tool_delta: impl FnMut(usize, &str, &str),
     preflight: impl FnMut(usize, &str, &str) -> Result<(), String>,
 ) -> Result<Completion, String> {
-    read_agent_with_probabilities(reader, event_stream, cancel, sequential_writes, AgentCallbacks { publish, tool_delta, preflight, probabilities: |_| {} })
+    read_agent_with_probabilities(
+        reader,
+        event_stream,
+        cancel,
+        sequential_writes,
+        AgentCallbacks {
+            publish,
+            tool_delta,
+            preflight,
+            probabilities: |_| {},
+        },
+    )
 }
 
 pub(crate) struct AgentCallbacks<P, T, F, V> {
@@ -445,7 +463,12 @@ where
     F: FnMut(usize, &str, &str) -> Result<(), String>,
     V: FnMut(Vec<TokenProbability>),
 {
-    let AgentCallbacks { mut publish, mut tool_delta, mut preflight, mut probabilities } = callbacks;
+    let AgentCallbacks {
+        mut publish,
+        mut tool_delta,
+        mut preflight,
+        mut probabilities,
+    } = callbacks;
     let mut reader = BufReader::new(reader.take(LIMIT + 1));
     if !event_stream {
         let mut body = String::new();
