@@ -562,7 +562,7 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
         if requested_window.is_some() {
             return Err("Do not pass window_id for a desktop-wide action.".into());
         }
-        return capture_all_monitors(&shared, &monitors, desktop_origin, args);
+        return capture_primary_monitor(&shared, &monitors, desktop_origin, args);
     }
     if action == "windows" {
         if requested_window.is_some() || args.get("monitor").is_some_and(|value| !value.is_null()) {
@@ -1019,115 +1019,56 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
     };
     Ok((report, vec![(target_label, preview)]))
 }
-fn capture_all_monitors(
+fn capture_primary_monitor(
     shared: &Shared,
     monitors: &[Monitor],
     desktop_origin: (i32, i32),
     args: &Value,
 ) -> Result<(String, Vec<(String, Preview)>), String> {
-    const MAX_TOTAL_MONITOR_PIXELS: u64 = 80_000_000;
-    let total_pixels = monitors.iter().try_fold(0u64, |total, monitor| {
-        let pixels = u64::from(monitor.width as u32)
-            .checked_mul(u64::from(monitor.height as u32))
-            .ok_or("Monitor dimensions overflow the screenshot budget.")?;
-        total
-            .checked_add(pixels)
-            .ok_or("Combined monitor dimensions overflow the screenshot budget.")
-    })?;
-    if total_pixels > MAX_TOTAL_MONITOR_PIXELS {
-        return Err(format!(
-            "Capturing all {} monitors at native resolution would require {total_pixels} pixels, exceeding the {} pixel safety budget. Select a specific monitor with action=monitors, monitor=N.",
-            monitors.len(), MAX_TOTAL_MONITOR_PIXELS
-        ));
-    }
-
     wait_for_settle(shared, settle_delay_ms("monitors", args)?)?;
     check(shared)?;
 
-    *shared
-        .selected_window
-        .lock()
+    *shared.selected_window.lock()
         .map_err(|_| "Computer selected window state unavailable.")? = None;
-    shared
-        .viewports
-        .lock()
+    shared.viewports.lock()
         .map_err(|_| "Computer viewport state unavailable.")?
         .retain_monitors(monitors);
-    shared
-        .capture_history
-        .lock()
+    shared.capture_history.lock()
         .map_err(|_| "Computer screenshot history unavailable.")?
         .retain_monitors(monitors);
 
-    let cursor = cursor_position().ok().map(|(x, y)| {
-        (
-            x.saturating_add(desktop_origin.0),
-            y.saturating_add(desktop_origin.1),
-        )
-    });
-    let mut images = Vec::with_capacity(monitors.len());
-    let mut details = Vec::with_capacity(monitors.len());
+    // Keep the model context to one screenshot. Other monitors remain available by index.
+    let monitor = monitors.iter().find(|monitor| monitor.primary)
+        .or_else(|| monitors.first())
+        .ok_or("No active display monitors were detected.")?;
+    let region = CaptureRegion::full(monitor)?;
+    let mut preview = capture(monitor, region, desktop_origin)?;
+    let frame = ViewportFrame { region, image_size: preview.dimensions() };
+    shared.viewports.lock()
+        .map_err(|_| "Computer viewport state unavailable.")?
+        .set(monitor.clone(), frame);
+    shared.capture_history.lock()
+        .map_err(|_| "Computer screenshot history unavailable.")?
+        .record(monitor.clone(), region);
 
-    for monitor in monitors {
-        check(shared)?;
-        let region = CaptureRegion::full(monitor)?;
-        let mut preview = capture(monitor, region, desktop_origin)?;
-        let frame = ViewportFrame {
-            region,
-            image_size: preview.dimensions(),
-        };
-        shared
-            .viewports
-            .lock()
-            .map_err(|_| "Computer viewport state unavailable.")?
-            .set(monitor.clone(), frame);
-        shared
-            .capture_history
-            .lock()
-            .map_err(|_| "Computer screenshot history unavailable.")?
-            .record(monitor.clone(), region);
-
-        if let Some((cursor_x, cursor_y)) = cursor {
-            let local_x = cursor_x.saturating_sub(monitor.x);
-            let local_y = cursor_y.saturating_sub(monitor.y);
-            if local_x >= 0 && local_y >= 0 && local_x < monitor.width && local_y < monitor.height
-            {
-                preview.mark_pointer(local_x as u32, local_y as u32);
-            }
+    if let Ok((cursor_x, cursor_y)) = cursor_position() {
+        let local_x = cursor_x.saturating_add(desktop_origin.0).saturating_sub(monitor.x);
+        let local_y = cursor_y.saturating_add(desktop_origin.1).saturating_sub(monitor.y);
+        if local_x >= 0 && local_y >= 0 && local_x < monitor.width && local_y < monitor.height {
+            preview.mark_pointer(local_x as u32, local_y as u32);
         }
-
-        details.push(format!(
-            "Image {} corresponds to monitor {}: {} at desktop position ({}, {}), native resolution {}x{}.",
-            images.len() + 1,
-            monitor.index,
-            monitor.name,
-            monitor.x,
-            monitor.y,
-            monitor.width,
-            monitor.height
-        ));
-        images.push((
-            format!("Monitor {} · {}", monitor.index, monitor.name),
-            preview,
-        ));
     }
 
-    *shared
-        .monitor_inventory_required
-        .lock()
+    *shared.monitor_inventory_required.lock()
         .map_err(|_| "Computer display inventory state unavailable.")? = false;
-    *shared
-        .window_refresh_required
-        .lock()
+    *shared.window_refresh_required.lock()
         .map_err(|_| "Computer window recovery state unavailable.")? = false;
 
     let report = format!(
-        "Detected {} active display monitor(s) and captured every monitor at native resolution. Each screenshot is attached separately and remains in its own coordinate frame; image order maps to the monitor indices below. Use monitor: N on subsequent screenshot, view and input actions to target one display. Coordinates are local pixels in that monitor's native-resolution screenshot, not global desktop coordinates.\n{}\n{}",
-        monitors.len(),
-        details.join("\n"),
-        monitor_report(monitors)
+        "Detected {} active display monitor(s). To keep the model context to one screenshot, captured only the primary monitor {} ({}) at native resolution. The inventory for every display is listed below. To inspect another display, call action=monitors with its monitor: N; only that display's screenshot will be attached. Coordinates remain local to the selected monitor.\n{}",
+        monitors.len(), monitor.index, monitor.name, monitor_report(monitors)
     );
-    Ok((report, images))
+    Ok((report, vec![(format!("Monitor {} · {}", monitor.index, monitor.name), preview)]))
 }
 
 const MAX_SETTLE_MS: u64 = 5_000;
@@ -1504,11 +1445,37 @@ fn enumerate_accessible_targets(
     );
     let wide: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = STANDARD.encode(wide);
-    let output = Command::new("powershell.exe")
+    let mut child = Command::new("powershell.exe")
         .creation_flags(0x0800_0000)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|error| format!("Could not start Windows UI Automation: {error}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Err(error) = check(shared) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Windows UI Automation exceeded its 5 second time limit. The target application may not be responding to accessibility queries.".into());
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Could not monitor Windows UI Automation: {error}"));
+            }
+        }
+    }
+    let output = child.wait_with_output()
+        .map_err(|error| format!("Could not collect Windows UI Automation output: {error}"))?;
     check(shared)?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
