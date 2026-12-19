@@ -881,7 +881,7 @@ fn run(config: &Config, mut history: Vec<Value>, tx: &mpsc::SyncSender<Event>, c
             check_cancel(cancel)?;
             let success = response.is_ok();
             vec![TurnWork::result(job, response.unwrap_or_else(|e| format!("Error: {e}")), success, tx)]
-        } else { work.execute(&root, &jobs, config, &objective, tx, cancel, &messages)? };
+        } else { work.execute(&TurnContext::new(&root, config, &objective, tx, cancel), &jobs, &messages)? };
         reported_tools = reported_tools.saturating_add(results.len());
         work.observe(&jobs, &results);
         work.retain_command_outputs(&jobs, &mut results, capacity);
@@ -962,6 +962,20 @@ fn file_tool_recovery(name: &str, success: bool, output: &str) -> Option<&'stati
 // Turn-local progress tracking. Never reuse command execution or sensitive
 // reads, and never infer a source revision from file timestamps.
 #[derive(Default)]
+struct TurnContext<'a> {
+    root: &'a Path,
+    config: &'a Config,
+    objective: &'a str,
+    tx: &'a mpsc::SyncSender<Event>,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> TurnContext<'a> {
+    fn new(root: &'a Path, config: &'a Config, objective: &'a str, tx: &'a mpsc::SyncSender<Event>, cancel: &'a AtomicBool) -> Self {
+        Self { root, config, objective, tx, cancel }
+    }
+}
+
 struct TurnWork {
     seen: std::collections::HashSet<String>,
     denied: std::collections::HashSet<String>,
@@ -1159,8 +1173,8 @@ impl TurnWork {
         JobResult { message: json!({"role":"tool","tool_call_id":job.id,"content":output}), success, image: None }
     }
 
-    fn execute(&mut self, root: &Path, jobs: &[ToolJob], config: &Config, objective: &str,
-        tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, messages: &[Value]) -> Result<Vec<JobResult>, String> {
+    fn execute(&mut self, context: &TurnContext<'_>, jobs: &[ToolJob], messages: &[Value]) -> Result<Vec<JobResult>, String> {
+        let TurnContext { root, config, objective, tx, cancel } = context;
         let mut results = Vec::with_capacity(jobs.len());
         let mut start = 0;
         for (i, job) in jobs.iter().enumerate() {
@@ -3681,11 +3695,12 @@ mod tests {
         let (tx,_rx) = mpsc::sync_channel(64);
         let cancel = AtomicBool::new(false);
         let mut work = TurnWork::default();
-        let failed = work.execute(&root,std::slice::from_ref(&patch),&config,"",&tx,&cancel,&messages).unwrap();
+        let context = TurnContext::new(&root, &config, "", &tx, &cancel);
+        let failed = work.execute(&context, std::slice::from_ref(&patch), &messages).unwrap();
         assert!(!failed[0].success);
         assert!(failed[0].message["content"].as_str().unwrap().contains("Source recovery:"));
         work.observe(&[patch],&failed);
-        let fresh = work.execute(&root,std::slice::from_ref(&read),&config,"",&tx,&cancel,&messages).unwrap();
+        let fresh = work.execute(&context, std::slice::from_ref(&read), &messages).unwrap();
         assert!(fresh[0].success);
         assert!(fresh[0].message["content"].as_str().unwrap().contains("2|      image"));
         work.observe(&[read],&fresh);
@@ -3873,7 +3888,12 @@ mod tests {
         let job=ToolJob{id:"call".into(),name:"list_files".into(),args:Ok(json!({"path":"missing"})),activity_id:1};
         let mut work=TurnWork::default();
         let (tx,_rx)=mpsc::sync_channel(32);
-        let run=|work:&mut TurnWork|work.execute(&root,std::slice::from_ref(&job),&Config::default(),"",&tx,&AtomicBool::new(false),&[]).unwrap();
+        let run=|work:&mut TurnWork| {
+            let config = Config::default();
+            let cancel = AtomicBool::new(false);
+            let context = TurnContext::new(&root, &config, "", &tx, &cancel);
+            work.execute(&context, std::slice::from_ref(&job), &[]).unwrap()
+        };
         let results=run(&mut work);
         assert!(!results[0].success);
         work.observe(std::slice::from_ref(&job),&results);
@@ -3893,7 +3913,10 @@ mod tests {
             assert_eq!(work.stalled,n);
             assert!(work.recovery.contains("discover_tools"));
             let (tx,_rx)=mpsc::sync_channel(16);
-            let skipped=work.execute(Path::new("."),&[job],&Config::default(),"",&tx,&AtomicBool::new(false),&[]).unwrap();
+            let config = Config::default();
+            let cancel = AtomicBool::new(false);
+            let context = TurnContext::new(Path::new("."), &config, "", &tx, &cancel);
+            let skipped=work.execute(&context, &[job], &[]).unwrap();
             assert!(skipped[0].message["content"].as_str().unwrap().starts_with("Repeated invalid command"));
         }
         let args=json!({"program":"7z","args":["x","game.iso","-o.","allow_reextract=true"],"purpose":"inspect"});
@@ -3907,7 +3930,10 @@ mod tests {
         let mut work = TurnWork::default();
         work.observe(std::slice::from_ref(&job), &[result]);
         let (tx, _rx) = mpsc::sync_channel(16);
-        let results = work.execute(Path::new("."), &[job], &Config::default(), "", &tx, &AtomicBool::new(false), &[]).unwrap();
+        let config = Config::default();
+        let cancel = AtomicBool::new(false);
+        let context = TurnContext::new(Path::new("."), &config, "", &tx, &cancel);
+        let results = work.execute(&context, &[job], &[]).unwrap();
         assert!(!results[0].success);
         assert!(results[0].message["content"].as_str().unwrap().starts_with("Repeated denied action"));
     }
@@ -4337,7 +4363,10 @@ mod tests {
         ].into_iter().enumerate() {
             let job = ToolJob { id:"call".into(), name:"run_command".into(), activity_id:i as u64,
                 args:Ok(json!({"program":program,"args":args,"cwd":"files","purpose":"inspect"})) };
-            let results = work.execute(&root, std::slice::from_ref(&job), &Config::default(), "", &tx, &AtomicBool::new(false), &[]).unwrap();
+            let config = Config::default();
+            let cancel = AtomicBool::new(false);
+            let context = TurnContext::new(&root, &config, "", &tx, &cancel);
+            let results = work.execute(&context, std::slice::from_ref(&job), &[]).unwrap();
             let output = results[0].message["content"].as_str().unwrap();
             assert!(!results[0].success);
             assert!(output.contains(match i {
@@ -4437,7 +4466,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(128);
         let mut work = TurnWork::default();
         let run = |work: &mut TurnWork, job: &ToolJob| {
-            work.execute(&root, std::slice::from_ref(job), &Config::default(), "", &tx, &AtomicBool::new(false), &[]).unwrap()
+            { let config = Config::default(); let cancel = AtomicBool::new(false); let context = TurnContext::new(&root, &config, "", &tx, &cancel); work.execute(&context, std::slice::from_ref(job), &[]).unwrap() }
         };
         let calls = [
             json!(["-3", "ls -la \"Sample File! (USA).iso\""]),
