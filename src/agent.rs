@@ -582,11 +582,11 @@ mod computer_tool_tests {
         assert!(parameters["x"]["description"]
             .as_str()
             .unwrap()
-             .contains("center of bounds"));
+            .contains("center of bounds"));
         assert!(parameters["y"]["description"]
             .as_str()
             .unwrap()
-             .contains("center of bounds"));
+            .contains("center of bounds"));
         assert!(instructions.contains("not an independent screenshot-alignment"));
     }
 }
