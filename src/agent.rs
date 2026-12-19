@@ -2267,11 +2267,7 @@ fn live_edit_file(
             &mut buffer,
             &plan,
             instruction,
-            objective,
-            config,
-            tx,
-            cancel,
-            true,
+            LiveGenerationOptions { objective, config, tx, cancel, preview: true },
         )?;
         check_cancel(cancel)?;
         let (correction, diff) = match buffer.finish() {
@@ -2372,16 +2368,21 @@ fn continuation_overlap(previous: &str, next: &str) -> usize {
     0
 }
 
+struct LiveGenerationOptions<'a> {
+    objective: &'a str,
+    config: &'a Config,
+    tx: &'a mpsc::SyncSender<Event>,
+    cancel: &'a AtomicBool,
+    preview: bool,
+}
+
 fn generate_live(
     buffer: &mut live_edit::Buffer,
     plan: &live_edit::Plan,
     instruction: &str,
-    objective: &str,
-    config: &Config,
-    tx: &mpsc::SyncSender<Event>,
-    cancel: &AtomicBool,
-    preview: bool,
+    options: LiveGenerationOptions<'_>,
 ) -> Result<(), String> {
+    let LiveGenerationOptions { objective, config, tx, cancel, preview } = options;
     let id = buffer.begin.id;
     let source = plan.source(&buffer.begin.original);
     let (first, end) = plan.bounds();
@@ -2798,7 +2799,7 @@ fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &s
                     let mut buffer = live_edit::Buffer::new(activity_id, target.clone(), String::new(), &plan, WRITE_LIMIT);
                     tx.send(Event::LiveBegin(buffer.begin.clone())).map_err(|_| "UI closed.")?;
                     _generated_preview = Some(DraftGuard { tx, id: activity_id });
-                    let generated = generate_live(&mut buffer, &plan, instruction, objective, config, tx, cancel, true)
+                    let generated = generate_live(&mut buffer, &plan, instruction, LiveGenerationOptions { objective, config, tx, cancel, preview: true })
                         .and_then(|_| buffer.finish().map(|_| ()));
                     if let Err(error) = generated {
                         let status = if cancel.load(Ordering::Relaxed) { live_edit::Status::Cancelled } else { live_edit::Status::Failed };
