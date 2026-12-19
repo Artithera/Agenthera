@@ -26,7 +26,6 @@ mod live_commit;
 mod source;
 mod screenshot;
 mod computer;
-mod window;
 mod web_browse;
 mod utilities;
 
