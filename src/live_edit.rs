@@ -587,7 +587,7 @@ fn markup_source(path: &Path) -> bool {
             .unwrap_or("")
             .to_ascii_lowercase()
             .as_str(),
-        "html" | "htm" | "xhtml" | "xml" | "vue" | "svelte"
+        "html" | "htm" | "xhtml" | "xml" | "jsx" | "tsx" | "vue" | "svelte"
     )
 }
 
@@ -675,6 +675,14 @@ fn closing_markup_tag(line: &str) -> Option<&str> {
     .then_some(tag)
 }
 
+fn is_void_markup_element(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
+            | "link" | "meta" | "param" | "source" | "track" | "wbr"
+    )
+}
+
 fn validate_markup_closing_tags(original: &str, working: &str) -> Result<(), String> {
     fn counts(source: &str) -> std::collections::HashMap<String, (usize, usize)> {
         let mut result = std::collections::HashMap::new();
@@ -709,7 +717,7 @@ fn validate_markup_closing_tags(original: &str, working: &str) -> Result<(), Str
             let tag_end = name_end + tag_end_rel;
             if closing {
                 result.entry(name.to_owned()).or_insert((0, 0)).1 += 1;
-            } else if !source[name_end..tag_end].trim_end().ends_with('/') {
+            } else if !source[name_end..tag_end].trim_end().ends_with('/') && !is_void_markup_element(name) {
                 result.entry(name.to_owned()).or_insert((0, 0)).0 += 1;
             }
             cursor = tag_end + 1;
@@ -1046,6 +1054,10 @@ mod tests {
         crlf.begin.path = PathBuf::from("index.html");
         crlf.edit(edit(2, 3, "  <p>New</p>\n</section>\n")).unwrap();
         assert_eq!(crlf.working, "<section>\r\n  <p>New</p>\r\n</section>\r\n");
+
+        let mut plain_text = buffer(source, "incremental");
+        let unchanged_tag = plain_text.edit(edit(2, 3, "  <p>New</p>\n</section>\n")).unwrap();
+        assert!(unchanged_tag.text.ends_with("</section>\n"));
     }
 
     #[test]
@@ -1177,9 +1189,14 @@ mod tests {
         let mut balanced = buffer(original, "full");
         balanced.begin.path = PathBuf::from("index.html");
         balanced
-            .append("<section>\n  <p>New</p>\n</section>\n<aside>New</aside>\n")
+            .append("<section>\n  <p>New</p>\n</section>\n<aside>New</aside>\n<img src=\"preview.png\">\n<br>\n")
             .unwrap();
         balanced.finish().unwrap();
+
+        let mut jsx = buffer(original, "full");
+        jsx.begin.path = PathBuf::from("component.tsx");
+        jsx.append("<section>\n  <p>New</p>\n</section>\n</section>\n").unwrap();
+        assert!(jsx.finish().unwrap_err().contains("unmatched closing tag </section>"));
     }
 
     #[test]
