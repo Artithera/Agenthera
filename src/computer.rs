@@ -2971,7 +2971,13 @@ mod tests {
             "$source = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}')); [void][System.Management.Automation.ScriptBlock]::Create($source)"
         );
         let output = Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &command])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &command,
+            ])
             .output()
             .expect("Windows PowerShell must be available for UI Automation tests");
         assert!(
