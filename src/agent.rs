@@ -1443,6 +1443,7 @@ fn file_tool_recovery(name: &str, success: bool, output: &str) -> Option<&'stati
     match name {
         "write_file" if output.contains("File already exists.") => Some(EXISTING_FILE_RECOVERY),
         "live_edit" if output.contains("Full strategy requires the instruction")
+            || output.contains("Full editing requires an unbounded complete-file rewrite")
             || output.contains("Full editing is reserved for explicit complete-file rewrites") =>
         {
             Some(FULL_STRATEGY_RECOVERY)
@@ -6163,6 +6164,11 @@ mod tests {
         ).unwrap();
         assert!(full_strategy.contains("strategy=auto (incremental)"));
         assert!(full_strategy.contains("do not restate or regenerate the entire file"));
+        assert!(file_tool_recovery(
+            "live_edit",
+            false,
+            "Error: Full editing requires an unbounded complete-file rewrite with no selected line range.",
+        ).is_some());
         assert!(file_tool_recovery("live_edit", true, "Edited file").is_none());
         assert!(file_tool_recovery("live_edit", false, "User denied approval.").is_none());
     }
