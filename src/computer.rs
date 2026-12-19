@@ -26,8 +26,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(any(windows, test))]
 const CONTROL_OVERLAY_COLOR_RGB: [u8; 3] = [0x7B, 0x4A, 0xC6];
 
+#[cfg(any(windows, test))]
 fn control_overlay_bgra(alpha: u8) -> [u8; 4] {
     let premultiply =
         |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
