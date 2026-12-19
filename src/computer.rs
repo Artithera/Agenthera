@@ -504,7 +504,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
 
     let report = match action {
         "monitors" => format!(
-            "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\\n{}",
+            "Detected {} active display monitor(s). Monitor indices are zero-based. The attached screenshot shows monitor {}. Use the index of the display containing the target application. When multiple displays are active, every action after enumeration must include monitor: N; omitted monitor selections are rejected instead of silently using the primary display. Coordinates are pixels in that monitor's attached screenshot, not global desktop coordinates.\n{}",
             monitors.len(), monitor.index, monitor_report(&monitors)
         ),
         "overview" => {
@@ -560,7 +560,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             let mapped = point(args, "x", "y", &monitor, frame, desktop_origin, &shared)?;
             move_to(mapped.desktop.0, mapped.desktop.1)?;
             format!(
-                "Moved pointer to screenshot coordinate ({}, {}) on monitor {}.\\n{}",
+                "Moved pointer to screenshot coordinate ({}, {}) on monitor {}.\n{}",
                 mapped.screenshot.0, mapped.screenshot.1, monitor.index,
                 coordinate_diagnostic(&monitor, mapped)?
             )
@@ -587,7 +587,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
                 release(&shared, input);
             }
             format!(
-                "Clicked {} at screenshot coordinate ({}, {}) on monitor {}{}.\\n{}",
+                "Clicked {} at screenshot coordinate ({}, {}) on monitor {}{}.\n{}",
                 if button == 1 { "left" } else if button == 2 { "middle" } else { "right" },
                 mapped.screenshot.0, mapped.screenshot.1, monitor.index,
                 if count == 2 { " twice" } else { "" },
@@ -619,7 +619,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             release(&shared, input);
             result?;
             format!(
-                "Dragged on monitor {} from screenshot coordinate ({}, {}) to ({}, {}).\\nStart: {}\\nEnd: {}",
+                "Dragged on monitor {} from screenshot coordinate ({}, {}) to ({}, {}).\nStart: {}\nEnd: {}",
                 monitor.index,
                 start.screenshot.0, start.screenshot.1, end.screenshot.0, end.screenshot.1,
                 coordinate_diagnostic(&monitor, start)?, coordinate_diagnostic(&monitor, end)?
@@ -632,14 +632,14 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             let amount = args["amount"].as_u64().unwrap_or(3).clamp(1, 20) as u32;
             scroll(direction, amount)?;
             format!(
-                "Scrolled {direction} by {amount} step(s) at screenshot coordinate ({}, {}) on monitor {}.\\n{}",
+                "Scrolled {direction} by {amount} step(s) at screenshot coordinate ({}, {}) on monitor {}.\n{}",
                 mapped.screenshot.0, mapped.screenshot.1, monitor.index,
                 coordinate_diagnostic(&monitor, mapped)?
             )
         }
         "type" => {
             let text = args["text"].as_str().ok_or("computer.text is required.")?;
-            if text.is_empty() || text.len() > 4096 || text.chars().any(|c| c.is_control() && c != '\\n' && c != '\\t') {
+            if text.is_empty() || text.len() > 4096 || text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
                 return Err("Text must be 1-4096 bytes and contain no control characters except newline and tab.".into());
             }
             type_text(&shared, text)?;
@@ -682,12 +682,12 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
 
     let coordinate_frame = if action == "overview" {
         format!(
-            "\\nAttached image is a read only virtual desktop overview ({}x{} pixels). Do not use overview coordinates for input; capture a specific monitor first.",
+            "\nAttached image is a read only virtual desktop overview ({}x{} pixels). Do not use overview coordinates for input; capture a specific monitor first.",
             preview.dimensions().0, preview.dimensions().1
         )
     } else {
         format!(
-            "\\nCoordinate frame for the attached image: exact dimensions {}x{} pixels; origin (0,0) is the upper-left pixel; valid x=0..{}, y=0..{}. Monitor {} native viewport origin=({}, {}) and size={}x{}; map all future crop and pointer coordinates from this image only. Discard coordinates from every earlier screenshot.",
+            "\nCoordinate frame for the attached image: exact dimensions {}x{} pixels; origin (0,0) is the upper-left pixel; valid x=0..{}, y=0..{}. Monitor {} native viewport origin=({}, {}) and size={}x{}; map all future crop and pointer coordinates from this image only. Discard coordinates from every earlier screenshot.",
             frame.image_size.0, frame.image_size.1,
             frame.image_size.0.saturating_sub(1), frame.image_size.1.saturating_sub(1),
             monitor.index, frame.region.x, frame.region.y, frame.region.width, frame.region.height
@@ -695,7 +695,7 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     };
     let report = format!("{report}{coordinate_frame}");
     let report = if settle_ms > 0 {
-        format!("{report}\\nWaited {settle_ms} ms for the interface to settle before capturing the post action screenshot.")
+        format!("{report}\nWaited {settle_ms} ms for the interface to settle before capturing the post action screenshot.")
     } else {
         report
     };
