@@ -877,6 +877,8 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             let count = if action == "double_click" { 2 } else { 1 };
             for _ in 0..count {
                 check(&shared)?;
+                #[cfg(windows)]
+                ensure_pointer_at(mapped.desktop)?;
                 let input = Held::Button(button);
                 hold(&shared, input)?;
                 thread::sleep(Duration::from_millis(35));
@@ -909,6 +911,8 @@ pub fn perform(args: &Value) -> Result<(String, Vec<(String, Preview)>), String>
             if let Some(mapped) = mapped {
                 expected_pointer_pixel = Some(mapped.screenshot);
                 move_pointer_slerp(&shared, mapped.desktop)?;
+                #[cfg(windows)]
+                ensure_pointer_at(mapped.desktop)?;
                 let input = Held::Button(button);
                 hold(&shared, input)?;
                 thread::sleep(Duration::from_millis(35));
@@ -1445,41 +1449,27 @@ fn map_input_point_to_image(
     Some((x.min(image_size.0 - 1), y.min(image_size.1 - 1)))
 }
 
-#[cfg(any(windows, test))]
-fn normalize_absolute_coordinate(position: i32, origin: i32, extent: i32) -> Result<i32, String> {
-    if extent <= 0 { return Err("Virtual desktop dimensions are invalid.".into()); }
-    let offset = i64::from(position) - i64::from(origin);
-    if offset < 0 || offset >= i64::from(extent) {
-        return Err("Desktop coordinate is outside the virtual desktop bounds.".into());
-    }
-    if extent == 1 { return Ok(0); }
-    let span = i64::from(extent - 1);
-    Ok(((offset * 65_535 + span / 2) / span) as i32)
-}
-
 #[cfg(windows)]
-fn absolute_mouse_coordinates(x: i32, y: i32) -> Result<(i32, i32), String> {
-    let (width, height) = dimensions()?;
-    let origin_x = unsafe { GetSystemMetrics(76) };
-    let origin_y = unsafe { GetSystemMetrics(77) };
-    Ok((
-        normalize_absolute_coordinate(x, origin_x, width)?,
-        normalize_absolute_coordinate(y, origin_y, height)?,
-    ))
+fn ensure_pointer_at(expected: (i32, i32)) -> Result<(), String> {
+    let actual = cursor_position()?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "Windows pointer placement verification failed: requested screen pixel ({}, {}), but GetCursorPos returned ({}, {}). The click was cancelled rather than sent to the wrong location.",
+            expected.0, expected.1, actual.0, actual.1
+        ))
+    }
 }
 
 fn coordinate_diagnostic(monitor: &Monitor, point: MappedPoint) -> Result<String, String> {
     #[cfg(windows)]
     {
-        let (width, height) = dimensions()?;
-        let origin_x = unsafe { GetSystemMetrics(76) };
-        let origin_y = unsafe { GetSystemMetrics(77) };
-        let absolute = absolute_mouse_coordinates(point.desktop.0, point.desktop.1)?;
+        let actual = cursor_position()?;
         Ok(format!(
-            "Coordinates: screenshot pixel ({}, {}) in target {} -> desktop pixel ({}, {}) -> SendInput absolute ({}, {}) within virtual desktop origin ({}, {}), size {}x{}.",
+            "Coordinates: screenshot pixel ({}, {}) in target {} -> requested screen pixel ({}, {}) -> verified GetCursorPos ({}, {}).",
             point.screenshot.0, point.screenshot.1, monitor.name,
-            point.desktop.0, point.desktop.1, absolute.0, absolute.1,
-            origin_x, origin_y, width, height
+            point.desktop.0, point.desktop.1, actual.0, actual.1
         ))
     }
     #[cfg(target_os = "linux")]
@@ -2725,9 +2715,16 @@ fn cursor_position() -> Result<(i32, i32), String> {
 }
 
 #[cfg(windows)]
-fn move_to(x:i32,y:i32)->Result<(),String>{
-    let (dx,dy)=absolute_mouse_coordinates(x,y)?;
-    mouse(dx,dy,0,0x0001|0x8000|0x4000)
+fn move_to(x: i32, y: i32) -> Result<(), String> {
+    // Coordinates throughout the Windows capture/input pipeline are physical
+    // virtual-screen pixels. SetCursorPos accepts that same coordinate space
+    // directly, avoiding SendInput's 0..65535 absolute-coordinate remapping.
+    if unsafe { SetCursorPos(x, y) } == 0 {
+        return Err(format!(
+            "Windows could not position the pointer at screen pixel ({x}, {y})."
+        ));
+    }
+    ensure_pointer_at((x, y))
 }
 #[cfg(target_os = "linux")]
 fn cursor_position() -> Result<(i32, i32), String> {
@@ -2823,6 +2820,7 @@ extern "system" {
     fn GetAsyncKeyState(key: c_int) -> i16;
     fn GetSystemMetrics(index: c_int) -> c_int;
     fn GetCursorPos(point: *mut CursorPoint) -> i32;
+    fn SetCursorPos(x: c_int, y: c_int) -> i32;
     fn GetForegroundWindow() -> *mut c_void;
     fn CreateWindowExW(
         ex_style: u32,
@@ -3725,17 +3723,6 @@ mod tests {
             map_input_point_to_image(&target, region, image_size, desktop_origin, desktop),
             Some((640, 400))
         );
-    }
-
-    #[test]
-    fn virtual_desktop_absolute_mouse_mapping_handles_origins_edges_and_single_pixel_axes() {
-        assert_eq!(normalize_absolute_coordinate(-1920, -1920, 4480).unwrap(), 0);
-        assert_eq!(normalize_absolute_coordinate(2559, -1920, 4480).unwrap(), 65_535);
-        let middle = normalize_absolute_coordinate(320, -1920, 4480).unwrap();
-        assert_eq!(middle, ((2240i64 * 65_535 + 4479 / 2) / 4479) as i32);
-        assert_eq!(normalize_absolute_coordinate(7, 7, 1).unwrap(), 0);
-        assert!(normalize_absolute_coordinate(-1921, -1920, 4480).is_err());
-        assert!(normalize_absolute_coordinate(1, 0, 0).is_err());
     }
 
     #[test]
