@@ -1593,7 +1593,12 @@ fn execute_job(
             image = Some(capture.preview);
             capture.report
         }
-        Ok(args) => execute(root, name, args, config, objective, tx, cancel, job.activity_id, approval_gate),
+        Ok(args) => execute(
+            &ToolExecutionContext { root, config, objective, tx, cancel, approval_gate },
+            name,
+            args,
+            job.activity_id,
+        ),
         Err(error) => Err(error.clone()),
     });
     let (mut result, success) = match outcome {
@@ -2598,9 +2603,18 @@ Each object replaces original lines in the half-open range [start,end): start is
     for metric in metrics { let _ = tx.send(Event::InferenceMetrics(metric)); }
     Ok(())
 }
-fn execute(root: &Path, name: &str, args: &Value, config: &Config, objective: &str, tx: &mpsc::SyncSender<Event>, cancel: &AtomicBool, activity_id: u64, approval_gate: &Mutex<()>)
-    -> Result<String, String>
-{
+#[derive(Clone, Copy)]
+struct ToolExecutionContext<'a> {
+    root: &'a Path,
+    config: &'a Config,
+    objective: &'a str,
+    tx: &'a mpsc::SyncSender<Event>,
+    cancel: &'a AtomicBool,
+    approval_gate: &'a Mutex<()>,
+}
+
+fn execute(context: &ToolExecutionContext<'_>, name: &str, args: &Value, activity_id: u64) -> Result<String, String> {
+    let ToolExecutionContext { root, config, objective, tx, cancel, approval_gate } = *context;
     check_cancel(cancel)?;
     if crate::utilities::is_tool(name) { return crate::utilities::call(name, args); }
     if let Some(scope) = &config.semantic {
