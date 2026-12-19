@@ -5853,7 +5853,7 @@ mod tests {
         assert!(description.contains("composite is for inspection only"));
         assert!(description.contains("native-resolution screenshot before precise interaction"));
         assert!(description.contains("without monitor to capture"));
-        assert!(description.contains("action=windows"));
+        assert!(description.contains("windows/window"));
         assert!(description.contains("action=window"));
         assert!(description.contains("isolated app client area"));
         assert!(description.contains("selected native screenshot"));
