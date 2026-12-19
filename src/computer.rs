@@ -674,8 +674,12 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             monitor.x, monitor.y, monitor.width, monitor.height, frame.image_size.0, frame.image_size.1
         ),
         "screenshot" => format!(
-            "Captured {target_label} viewport at native offset ({}, {}) with size {}x{} pixels; attached screenshot is {}x{} pixels.",
+            "Captured {target_label} viewport at target-local native offset ({}, {}) with size {}x{} pixels; target desktop origin=({}, {}), captured desktop rectangle=({}, {}) {}x{}; attached screenshot is {}x{} pixels.",
             frame.region.x, frame.region.y, frame.region.width, frame.region.height,
+            monitor.x, monitor.y,
+            monitor.x.saturating_add(frame.region.x as i32),
+            monitor.y.saturating_add(frame.region.y as i32),
+            frame.region.width, frame.region.height,
             frame.image_size.0, frame.image_size.1
         ),
         "view" => {
@@ -866,6 +870,9 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
     }
 
     let cursor = (action != "overview").then(cursor_position).transpose().ok().flatten();
+    let cursor_desktop_position = cursor.map(|(x, y)| {
+        (x.saturating_add(desktop_origin.0), y.saturating_add(desktop_origin.1))
+    });
     let pointer_pixel = cursor.and_then(|position| {
         map_input_point_to_image(
             &monitor,
@@ -898,17 +905,19 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             0, 0, frame.image_size.0, frame.image_size.1
         ));
         format!(
-            "\nZoom image dimensions {}x{} pixels. It is cropped from base screenshot rectangle ({crop_x}, {crop_y}) {crop_width}x{crop_height}; the stable full screenshot is {}x{} pixels with valid x=0..{}, y=0..{}. Tool pointer and crop coordinates remain in the stable full screenshot frame. Convert zoom-image points with base_x = {crop_x} + floor((zoom_x + 0.5) * {crop_width} / zoom_image_width) and base_y = {crop_y} + floor((zoom_y + 0.5) * {crop_height} / zoom_image_height). This crop does not replace or reset the stable coordinate frame. Base native viewport offset=({}, {}), size={}x{}.",
+            "\nZoom image dimensions {}x{} pixels. It is cropped from base screenshot rectangle ({crop_x}, {crop_y}) {crop_width}x{crop_height}; the stable full screenshot is {}x{} pixels with valid x=0..{}, y=0..{}. Tool pointer and crop coordinates remain in the stable full screenshot frame. Convert zoom-image points with base_x = {crop_x} + floor((zoom_x + 0.5) * {crop_width} / zoom_image_width) and base_y = {crop_y} + floor((zoom_y + 0.5) * {crop_height} / zoom_image_height). This crop does not replace or reset the stable coordinate frame. Target desktop origin=({}, {}); base native viewport offset=({}, {}), size={}x{}.",
             preview.dimensions().0, preview.dimensions().1,
             frame.image_size.0, frame.image_size.1,
             frame.image_size.0.saturating_sub(1), frame.image_size.1.saturating_sub(1),
+            monitor.x, monitor.y,
             frame.region.x, frame.region.y, frame.region.width, frame.region.height
         )
     } else {
         format!(
-            "\nStable coordinate frame for {target_label}: exact dimensions {}x{} pixels; origin (0,0) is the upper-left pixel; valid x=0..{}, y=0..{}. All pointer and crop coordinates use this full viewport frame. Native viewport offset=({}, {}) and size={}x{}. Discard coordinates from earlier screenshots; zoom crops never change this frame.",
+            "\nStable coordinate frame for {target_label}: exact dimensions {}x{} pixels; origin (0,0) is the upper-left pixel; valid x=0..{}, y=0..{}. All pointer and crop coordinates use this full viewport frame. Target desktop origin=({}, {}); target-local native viewport offset=({}, {}) and size={}x{}. Discard coordinates from earlier screenshots; zoom crops never change this frame.",
             frame.image_size.0, frame.image_size.1,
             frame.image_size.0.saturating_sub(1), frame.image_size.1.saturating_sub(1),
+            monitor.x, monitor.y,
             frame.region.x, frame.region.y, frame.region.width, frame.region.height
         )
     };
@@ -925,16 +934,18 @@ pub fn perform(args: &Value) -> Result<(String, Option<Preview>), String> {
             let marker_note = preview_pointer_pixel.map(|(x, y)| {
                 format!(" The crosshair is visible at {pointer_image_label} pixel ({x}, {y}).")
             }).unwrap_or_default();
+            let (cursor_x, cursor_y) = cursor_desktop_position.unwrap_or((0, 0));
             format!(
-                "\nRequested pointer target in stable full screenshot: ({expected_x}, {expected_y}). OS-verified cursor in stable full screenshot: ({actual_x}, {actual_y}); displacement dx={dx}, dy={dy}.{marker_note} Use the measured displacement to distinguish visual estimation error from coordinate mapping error."
+                "\nRequested pointer target in stable full screenshot: ({expected_x}, {expected_y}). OS cursor readback desktop pixel=({cursor_x}, {cursor_y}), mapped to stable screenshot pixel=({actual_x}, {actual_y}); pointer displacement dx={dx}, dy={dy}.{marker_note} This verifies the input pointer transform, not screenshot capture alignment or whether the intended UI control received the click."
             )
         }
         (false, None, Some((x, y))) => {
             let marker_note = preview_pointer_pixel.map(|(px, py)| {
                 format!(" The crosshair is visible at {pointer_image_label} pixel ({px}, {py}).")
             }).unwrap_or_default();
+            let (cursor_x, cursor_y) = cursor_desktop_position.unwrap_or((0, 0));
             format!(
-                "\nOS-verified pointer position in stable full screenshot: ({x}, {y}).{marker_note} Use it as a calibration anchor."
+                "\nOS cursor readback desktop pixel=({cursor_x}, {cursor_y}), mapped to stable screenshot pixel=({x}, {y}).{marker_note} This reports pointer position only; it does not verify screenshot capture alignment or click semantics."
             )
         }
         (false, Some((expected_x, expected_y)), None) => format!(
