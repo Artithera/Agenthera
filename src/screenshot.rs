@@ -135,8 +135,16 @@ impl Preview {
             return Err("Cannot compose an empty desktop capture.".into());
         }
 
-        let min_x = displays.iter().map(|(x, _, _)| i64::from(*x)).min().unwrap();
-        let min_y = displays.iter().map(|(_, y, _)| i64::from(*y)).min().unwrap();
+        let min_x = displays
+            .iter()
+            .map(|(x, _, _)| i64::from(*x))
+            .min()
+            .unwrap();
+        let min_y = displays
+            .iter()
+            .map(|(_, y, _)| i64::from(*y))
+            .min()
+            .unwrap();
         let mut placements = Vec::with_capacity(displays.len());
         let mut canvas_width = 0u64;
         let mut canvas_height = 0u64;
@@ -1058,20 +1066,10 @@ mod tests {
 
     #[test]
     fn desktop_composite_quarters_each_display_and_preserves_layout() {
-        let left = Preview::from_rgb_native(RgbImage::from_pixel(
-            8,
-            8,
-            image::Rgb([255, 0, 0]),
-        ));
-        let right = Preview::from_rgb_native(RgbImage::from_pixel(
-            16,
-            8,
-            image::Rgb([0, 0, 255]),
-        ));
-        let composite = Preview::from_display_previews(vec![
-            (-8, -4, left),
-            (0, -4, right),
-        ]).unwrap();
+        let left = Preview::from_rgb_native(RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])));
+        let right = Preview::from_rgb_native(RgbImage::from_pixel(16, 8, image::Rgb([0, 0, 255])));
+        let composite =
+            Preview::from_display_previews(vec![(-8, -4, left), (0, -4, right)]).unwrap();
 
         assert_eq!(composite.dimensions(), (6, 2));
         assert_eq!(composite.0.get_pixel(0, 0).0, [255, 0, 0]);
@@ -1082,20 +1080,10 @@ mod tests {
 
     #[test]
     fn desktop_composite_preserves_gaps_between_displays() {
-        let first = Preview::from_rgb_native(RgbImage::from_pixel(
-            8,
-            8,
-            image::Rgb([255, 0, 0]),
-        ));
-        let second = Preview::from_rgb_native(RgbImage::from_pixel(
-            8,
-            8,
-            image::Rgb([0, 255, 0]),
-        ));
-        let composite = Preview::from_display_previews(vec![
-            (0, 0, first),
-            (16, 0, second),
-        ]).unwrap();
+        let first = Preview::from_rgb_native(RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])));
+        let second = Preview::from_rgb_native(RgbImage::from_pixel(8, 8, image::Rgb([0, 255, 0])));
+        let composite =
+            Preview::from_display_previews(vec![(0, 0, first), (16, 0, second)]).unwrap();
 
         assert_eq!(composite.dimensions(), (6, 2));
         assert_eq!(composite.0.get_pixel(0, 0).0, [255, 0, 0]);
@@ -1112,25 +1100,23 @@ mod tests {
 
     #[test]
     fn desktop_composite_is_attached_as_one_image() {
-        let left = Preview::from_rgb_native(RgbImage::from_pixel(
-            8,
-            8,
-            image::Rgb([255, 0, 0]),
-        ));
-        let right = Preview::from_rgb_native(RgbImage::from_pixel(
-            8,
-            8,
-            image::Rgb([0, 0, 255]),
-        ));
-        let composite = Preview::from_display_previews(vec![
-            (0, 0, left),
-            (8, 0, right),
-        ]).unwrap();
-        let message = image_messages(&[("Entire desktop · all displays (25% scale)".into(), &composite)]);
+        let left = Preview::from_rgb_native(RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])));
+        let right = Preview::from_rgb_native(RgbImage::from_pixel(8, 8, image::Rgb([0, 0, 255])));
+        let composite = Preview::from_display_previews(vec![(0, 0, left), (8, 0, right)]).unwrap();
+        let message = image_messages(&[(
+            "Entire desktop · all displays (25% scale)".into(),
+            &composite,
+        )]);
         let content = message["content"].as_array().unwrap();
         assert_eq!(content.len(), 2);
-        assert!(content[0]["text"].as_str().unwrap().contains("Entire desktop"));
-        assert!(content[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+        assert!(content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Entire desktop"));
+        assert!(content[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
     }
 
     #[test]
