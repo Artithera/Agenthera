@@ -82,9 +82,18 @@ fn ensure_private_directory(parent: &Path, name: &str) -> Result<PathBuf, String
 fn optional_child_directory(parent: &Path, name: &str, create: bool) -> Result<Option<PathBuf>, String> {
     let path = parent.join(name);
     match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure_private_directory(parent, name).map(Some),
-        Err(_error) => ensure_private_directory(parent, name).map(Some),
+        Ok(metadata) if metadata.is_dir() && !redirected(&metadata) => {
+            let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+            let parent = parent.canonicalize().map_err(|error| error.to_string())?;
+            if canonical.parent() != Some(parent.as_path()) {
+                return Err("Context archive directory escaped its parent.".into());
+            }
+            Ok(Some(canonical))
+        }
+        Ok(_) => Err(format!("Refusing redirected or invalid context directory: {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ensure_private_directory(parent, name).map(Some),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -333,7 +342,7 @@ const MAX_VECTOR_RECORDS: usize = 4096;
 const EMBEDDING_BATCH_SIZE: usize = 16;
 
 fn vector_database_path(directory: &Path) -> PathBuf {
-    directory.join("vectors.json")
+    directory.join("vectors.db")
 }
 
 fn load_vector_database(directory: &Path, provider: &str) -> Result<VectorDatabase, String> {
@@ -569,9 +578,14 @@ pub(crate) fn search_archives(
     };
     let archives = archive_files(&directory)?;
     if archives.is_empty() { return Ok("No archived context exists for this chat yet.".into()); }
-    let database = load_vector_database(&directory, &embedding.provider())?;
+    let mut database = load_vector_database(&directory, &embedding.provider())?;
     if database.records.is_empty() {
-        return Err("The chat has Markdown archives but no vector index. The embedding model must be available to index them at the next context rollover.".into());
+        let identity = ArchiveIdentity { chat_id: chat_id.to_owned(), chat_name: "chat".into() };
+        index_archives(workspace, &identity, embedding)?;
+        database = load_vector_database(&directory, &embedding.provider())?;
+    }
+    if database.records.is_empty() {
+        return Err("Context archives exist but the vector database has no indexed passages.".into());
     }
 
     let query_vector = embed_texts(embedding, &[query.to_owned()])?
