@@ -1285,15 +1285,24 @@ mod tests {
             api_key: None,
         };
         let mut context = Context::new_for_chat_with_embedding(
-            4096, &messages, None, Some(&root), Some(id.clone()), Some(unavailable),
+            4096,
+            &messages,
+            None,
+            Some(&root),
+            Some(id.clone()),
+            Some(unavailable),
         );
         context.request_archive();
-        let error = context.prepare(&mut messages, &[], Some(512), 0).unwrap_err();
+        let error = context
+            .prepare(&mut messages, &[], Some(512), 0)
+            .unwrap_err();
         assert!(error.contains("vector indexing failed"));
         assert!(error.contains("live context was preserved"));
         assert_eq!(messages, original);
 
-        let directory = context_directory(&root, &id.chat_id, false).unwrap().unwrap();
+        let directory = context_directory(&root, &id.chat_id, false)
+            .unwrap()
+            .unwrap();
         let archives = archive_files(&directory).unwrap();
         assert_eq!(archives.len(), 1);
         assert!(archives[0].path.is_file());
@@ -1303,10 +1312,7 @@ mod tests {
         context.embedding = Some(embedding.clone());
         context.prepare(&mut messages, &[], Some(512), 0).unwrap();
         assert_eq!(messages.len(), 2);
-        let expected = format!(
-            ".agenthera/contexts/{}/{}",
-            id.chat_id, archives[0].name
-        );
+        let expected = format!(".agenthera/contexts/{}/{}", id.chat_id, archives[0].name);
         assert_eq!(context.last_archive(), Some(expected.as_str()));
         assert_eq!(archive_files(&directory).unwrap().len(), 1);
         let database = load_vector_database(&directory, &embedding.provider()).unwrap();
