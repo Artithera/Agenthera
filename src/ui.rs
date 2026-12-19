@@ -990,6 +990,7 @@ impl Agenthera {
         let text = std::mem::take(&mut self.draft);
         let session = &mut self.sessions[self.selected];
         if session.messages.is_empty() && !session.custom_title { session.title = text.chars().take(36).collect(); }
+        config.active_chat_title = Some(session.title.clone());
         session.messages.push(Message::new("user", text));
         let history = session.messages.iter().filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| json!({"role":m.role,"content":m.text})).collect();
@@ -3080,6 +3081,8 @@ fn tool_result_presentation(name: &str, output: &str) -> (String, Option<&'stati
         "web_search" => "Search results",
         "web_open" | "web_find" => "Page content",
         "computer" => "Desktop response",
+        "search_context" => "Retrieved context passages",
+        "read_context" => "Archived context excerpt",
         "calculator" => "Calculation",
         "current_time" => "Time result",
         "list_files" | "search_files" => "Workspace results",
@@ -3256,6 +3259,10 @@ mod activity_tests {
 
         let (_, _, label) = tool_result_presentation("computer", "Screenshot captured");
         assert_eq!(label, "Desktop response");
+        let (_, _, label) = tool_result_presentation("search_context", "Relevant archived passages");
+        assert_eq!(label, "Retrieved context passages");
+        let (_, _, label) = tool_result_presentation("read_context", "Exact archive lines");
+        assert_eq!(label, "Archived context excerpt");
     }
 
     #[test]
