@@ -331,7 +331,8 @@ fn archive_markdown(
                 }
             }
         }
-        output.push_str(&serde_json::to_string_pretty(&archive_message).map_err(|e| e.to_string())?);
+        output
+            .push_str(&serde_json::to_string_pretty(&archive_message).map_err(|e| e.to_string())?);
         output.push_str("\n~~~\n");
         if output.len() > MAX_ARCHIVE_BYTES {
             return Err(format!(
@@ -1063,12 +1064,17 @@ impl Context {
             Value::Array(mut parts) => {
                 parts.retain(|part| {
                     part["type"] != "text"
-                        || !part["text"].as_str().is_some_and(|text| text.starts_with("[Agenthera context archive:"))
+                        || !part["text"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with("[Agenthera context archive:"))
                 });
                 parts.push(json!({"type":"text","text":reference}));
                 user["content"] = Value::Array(parts);
             }
-            _ => return Err("Current user objective has an unsupported content format; refusing to discard it.".into()),
+            _ => return Err(
+                "Current user objective has an unsupported content format; refusing to discard it."
+                    .into(),
+            ),
         }
         Ok(user)
     }
@@ -1304,11 +1310,16 @@ mod tests {
                 {"type":"text","text":"Analyze this screenshot"},
                 {"type":"image_url","image_url":{"url":image}}
             ]}),
-            json!({"role":"assistant","content":"The screenshot shows the settings panel."})
+            json!({"role":"assistant","content":"The screenshot shows the settings panel."}),
         ];
         let (embedding, server) = mock_embedding_server(1);
         let mut context = Context::new_for_chat_with_embedding(
-            4096, &messages, None, Some(&root), Some(id.clone()), Some(embedding),
+            4096,
+            &messages,
+            None,
+            Some(&root),
+            Some(id.clone()),
+            Some(embedding),
         );
         context.request_archive();
         context.prepare(&mut messages, &[], Some(512), 0).unwrap();
@@ -1317,7 +1328,10 @@ mod tests {
         assert!(current.iter().any(|part| part["type"] == "image_url"));
         assert!(current.iter().any(|part| {
             part["type"] == "text"
-                && part["text"].as_str().unwrap_or("").contains("search_context")
+                && part["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("search_context")
         }));
 
         let archive = context.last_archive().unwrap();
