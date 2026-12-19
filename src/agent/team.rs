@@ -826,7 +826,7 @@ fn checkpoint_tool(tool: &str) -> bool {
 }
 
 fn needs_diagnosis(tool: &str, output: &str) -> bool {
-    if tool == "consult_team" || (tool == "apply_anchored" && super::patch_needs_refresh(output)) {
+    if tool == "consult_team" || (tool == "stage_proposal" && output.starts_with("Error: Stale source revision")) {
         return false;
     }
     !["Repeated ", "Error: User denied approval.", "Error: Approval dismissed.",
