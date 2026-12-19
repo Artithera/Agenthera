@@ -1624,12 +1624,15 @@ fn execute_job(
             image = Some(capture.preview);
             capture.report
         }
-        Ok(args) => execute(
-            &ToolExecutionContext::new(root, config, objective, tx, cancel, approval_gate),
-            name,
-            args,
-            job.activity_id,
-        ),
+        Ok(args) => ToolExecutionContext::new(
+            root,
+            config,
+            objective,
+            tx,
+            cancel,
+            approval_gate,
+        )
+        .execute(name, args, job.activity_id),
         Err(error) => Err(error.clone()),
     });
     let (mut result, success) = match outcome {
