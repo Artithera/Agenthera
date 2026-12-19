@@ -4,9 +4,9 @@
 //! Durable conversation context archives and local retrieval augmented generation.
 //! The live model prompt retains system instructions and the current objective;
 //! complete earlier turns are stored in private per-chat Markdown archives.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -269,30 +269,111 @@ pub(crate) fn archive_guidance(workspace: &Path, chat_id: Option<&str>) -> Optio
     ))
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct EmbeddingConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: Option<String>,
+}
+
+impl EmbeddingConfig {
+    fn provider(&self) -> String {
+        format!("{}|{}", self.endpoint.trim_end_matches('/'), self.model)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct VectorRecord {
+    archive: String,
+    start_line: usize,
+    end_line: usize,
+    text: String,
+    embedding: Vec<f32>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct VectorDatabase {
+    version: u32,
+    provider: String,
+    dimension: usize,
+    records: Vec<VectorRecord>,
+}
+
+impl VectorDatabase {
+    fn empty(provider: String) -> Self {
+        Self { version: 1, provider, dimension: 0, records: Vec::new() }
+    }
+}
+
+const MAX_VECTOR_DATABASE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VECTOR_RECORDS: usize = 4096;
+const EMBEDDING_BATCH_SIZE: usize = 16;
+
+fn vector_database_path(directory: &Path) -> PathBuf {
+    directory.join("vectors.json")
+}
+
+fn load_vector_database(directory: &Path, provider: &str) -> Result<VectorDatabase, String> {
+    let path = vector_database_path(directory);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(VectorDatabase::empty(provider.to_owned()));
+        }
+        Err(error) => return Err(error.to_string()),
+        Ok(metadata) if !metadata.is_file() || redirected(&metadata) => {
+            return Err("Vector database path is redirected or not a regular file.".into());
+        }
+        Ok(metadata) if metadata.len() > MAX_VECTOR_DATABASE_BYTES as u64 => {
+            return Err("Vector database exceeds its 64 MiB safety limit.".into());
+        }
+        Ok(_) => {}
+    }
+    let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+    let database: VectorDatabase = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Cannot read local vector database: {error}"))?;
+    if database.version != 1 || database.records.len() > MAX_VECTOR_RECORDS {
+        return Err("Unsupported or oversized local vector database.".into());
+    }
+    if database.provider != provider {
+        // Embedding spaces are not comparable across models or endpoints.
+        // Rebuild from immutable Markdown archives using the active embedder.
+        return Ok(VectorDatabase::empty(provider.to_owned()));
+    }
+    if database.dimension == 0 && !database.records.is_empty()
+        || database.records.iter().any(|record| {
+            record.embedding.len() != database.dimension
+                || record.embedding.is_empty()
+                || record.embedding.iter().any(|value| !value.is_finite())
+        })
+    {
+        return Err("Vector database contains invalid embedding dimensions or values.".into());
+    }
+    Ok(database)
+}
+
+fn save_vector_database(directory: &Path, database: &VectorDatabase) -> Result<(), String> {
+    if database.records.len() > MAX_VECTOR_RECORDS {
+        return Err(format!("Context vector database reached its {MAX_VECTOR_RECORDS} passage limit."));
+    }
+    let bytes = serde_json::to_vec(database).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_VECTOR_DATABASE_BYTES {
+        return Err("Context vector database exceeds its 64 MiB storage limit.".into());
+    }
+    let path = vector_database_path(directory);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if !metadata.is_file() || redirected(&metadata) {
+            return Err("Refusing to replace a redirected vector database.".into());
+        }
+    }
+    crate::agent::write_private(&path, &bytes)
+}
+
 #[derive(Clone)]
 struct Chunk {
     archive: String,
     start_line: usize,
     end_line: usize,
     text: String,
-    terms: HashMap<String, usize>,
-    length: usize,
-}
-
-fn terms(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut token = String::new();
-    for character in text.chars() {
-        if character.is_alphanumeric() {
-            token.extend(character.to_lowercase());
-        } else if token.chars().count() >= 2 {
-            tokens.push(std::mem::take(&mut token));
-        } else {
-            token.clear();
-        }
-    }
-    if token.chars().count() >= 2 { tokens.push(token); }
-    tokens
 }
 
 fn make_chunks(archive: &str, content: &str) -> Vec<Chunk> {
@@ -309,17 +390,11 @@ fn make_chunks(archive: &str, content: &str) -> Vec<Chunk> {
             end += 1;
         }
         if end == start { end += 1; }
-        let text = lines[start..end].join("\n");
-        let words = terms(&text);
-        let mut frequencies = HashMap::new();
-        for word in &words { *frequencies.entry(word.clone()).or_insert(0) += 1; }
         chunks.push(Chunk {
             archive: archive.to_owned(),
             start_line: start + 1,
             end_line: end,
-            text,
-            terms: frequencies,
-            length: words.len(),
+            text: lines[start..end].join("\n"),
         });
         if end == lines.len() { break; }
         start = end.saturating_sub(2);
@@ -327,66 +402,181 @@ fn make_chunks(archive: &str, content: &str) -> Vec<Chunk> {
     chunks
 }
 
-pub(crate) fn search_archives(workspace: &Path, chat_id: Option<&str>, args: &Value) -> Result<String, String> {
+fn embed_texts(config: &EmbeddingConfig, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    if texts.is_empty() { return Ok(Vec::new()); }
+    if config.endpoint.trim().is_empty() || config.model.trim().is_empty() {
+        return Err("A valid embedding endpoint and model ID are required for vector retrieval.".into());
+    }
+    let endpoint = format!("{}/embeddings", config.endpoint.trim().trim_end_matches('/'));
+    let request = json!({
+        "model": config.model,
+        "input": texts,
+        "encoding_format": "float"
+    });
+    let http = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(90))
+        .timeout_write(Duration::from_secs(30))
+        .redirects(0)
+        .build();
+    let mut post = http.post(&endpoint)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json");
+    if let Some(key) = config.api_key.as_deref().filter(|key| !key.is_empty()) {
+        post = post.set("Authorization", &format!("Bearer {key}"));
+    }
+    let response = match post.send_string(&request.to_string()) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, response)) => {
+            let mut body = String::new();
+            let _ = response.into_reader().take(4096).read_to_string(&mut body);
+            return Err(format!(
+                "Embedding endpoint returned HTTP {code}: {}. Configure a model that supports OpenAI compatible /embeddings; live conversation context was not cleared.",
+                excerpt(&body, 1200)
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "Embedding request failed: {error}. Verify the local /embeddings endpoint and selected embedding model; live conversation context was not cleared."
+            ));
+        }
+    };
+    let mut body = String::new();
+    response.into_reader().take(8 * 1024 * 1024)
+        .read_to_string(&mut body).map_err(|error| error.to_string())?;
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|error| format!("Embedding endpoint returned invalid JSON: {error}"))?;
+    let mut entries = value["data"].as_array().cloned()
+        .ok_or("Embedding response did not contain a data array.")?;
+    if entries.len() != texts.len() {
+        return Err(format!("Embedding endpoint returned {} vectors for {} passages.", entries.len(), texts.len()));
+    }
+    entries.sort_by_key(|entry| entry["index"].as_u64().unwrap_or(u64::MAX));
+    let mut vectors = Vec::with_capacity(entries.len());
+    let mut expected_dimension = None;
+    for entry in entries {
+        let vector: Vec<f32> = entry["embedding"].as_array()
+            .ok_or("Embedding response is missing an embedding array.")?
+            .iter()
+            .map(|value| value.as_f64().map(|n| n as f32).ok_or("Embedding contains a nonnumeric component."))
+            .collect::<Result<_, _>>()?;
+        if vector.is_empty() || vector.iter().any(|value| !value.is_finite()) {
+            return Err("Embedding response contains an empty or nonfinite vector.".into());
+        }
+        if expected_dimension.is_some_and(|dimension| dimension != vector.len()) {
+            return Err("Embedding endpoint returned inconsistent vector dimensions.".into());
+        }
+        expected_dimension = Some(vector.len());
+        let norm = vector.iter().map(|value| (*value as f64).powi(2)).sum::<f64>().sqrt();
+        if norm <= f64::EPSILON { return Err("Embedding endpoint returned a zero-length vector.".into()); }
+        vectors.push(vector.into_iter().map(|value| (value as f64 / norm) as f32).collect());
+    }
+    Ok(vectors)
+}
+
+fn index_archives(
+    workspace: &Path,
+    identity: &ArchiveIdentity,
+    config: &EmbeddingConfig,
+) -> Result<usize, String> {
+    let directory = context_directory(workspace, &identity.chat_id, false)?
+        .ok_or("Context archive directory disappeared before vector indexing.")?;
+    let archives = archive_files(&directory)?;
+    let mut database = load_vector_database(&directory, &config.provider())?;
+    let indexed: HashSet<_> = database.records.iter().map(|record| record.archive.as_str()).collect();
+    let pending: Vec<_> = archives.iter().filter(|archive| !indexed.contains(archive.name.as_str())).collect();
+    if pending.is_empty() { return Ok(0); }
+
+    let mut chunks = Vec::new();
+    let mut scanned = 0usize;
+    for archive in pending {
+        let length = fs::metadata(&archive.path).map_err(|error| error.to_string())?.len() as usize;
+        if scanned.saturating_add(length) > MAX_ARCHIVE_SCAN_BYTES { break; }
+        let content = read_archive(&archive.path)?;
+        scanned = scanned.saturating_add(content.len());
+        chunks.extend(make_chunks(&archive.name, &content));
+    }
+    if chunks.is_empty() { return Ok(0); }
+    if database.records.len().saturating_add(chunks.len()) > MAX_VECTOR_RECORDS {
+        return Err(format!("Vector index would exceed the {MAX_VECTOR_RECORDS} passage limit; full Markdown archives remain intact."));
+    }
+
+    let mut indexed_count = 0;
+    for batch in chunks.chunks(EMBEDDING_BATCH_SIZE) {
+        let texts: Vec<_> = batch.iter().map(|chunk| chunk.text.clone()).collect();
+        let embeddings = embed_texts(config, &texts)?;
+        for (chunk, embedding) in batch.iter().zip(embeddings) {
+            if database.dimension != 0 && database.dimension != embedding.len() {
+                return Err("Embedding dimension changed within this vector database; choose one consistent embedding model.".into());
+            }
+            database.dimension = embedding.len();
+            database.records.push(VectorRecord {
+                archive: chunk.archive.clone(),
+                start_line: chunk.start_line,
+                end_line: chunk.end_line,
+                text: chunk.text.clone(),
+                embedding,
+            });
+            indexed_count += 1;
+        }
+    }
+    save_vector_database(&directory, &database)?;
+    Ok(indexed_count)
+}
+
+fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f32> {
+    if left.len() != right.len() || left.is_empty() { return None; }
+    let score = left.iter().zip(right).map(|(a, b)| *a * *b).sum::<f32>();
+    score.is_finite().then_some(score)
+}
+
+pub(crate) fn search_archives(
+    workspace: &Path,
+    chat_id: Option<&str>,
+    args: &Value,
+    embedding: &EmbeddingConfig,
+) -> Result<String, String> {
     let chat_id = chat_id.ok_or("The active chat ID is unavailable; context retrieval is disabled.")?;
     let query = args["query"].as_str()
-        .filter(|q| !q.trim().is_empty() && q.len() <= 512)
+        .filter(|query| !query.trim().is_empty() && query.len() <= 512)
         .ok_or("Provide a 1-512 character search_context query.")?;
-    let query_terms: HashSet<_> = terms(query).into_iter().collect();
-    if query_terms.is_empty() { return Err("The context query must contain at least one searchable word.".into()); }
     let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, MAX_RAG_RESULTS as u64) as usize;
     let Some(directory) = context_directory(workspace, chat_id, false)? else {
         return Ok("No archived context exists for this chat yet.".into());
     };
-    let files = archive_files(&directory)?;
-    if files.is_empty() { return Ok("No archived context exists for this chat yet.".into()); }
+    let archives = archive_files(&directory)?;
+    if archives.is_empty() { return Ok("No archived context exists for this chat yet.".into()); }
+    let database = load_vector_database(&directory, &embedding.provider())?;
+    if database.records.is_empty() {
+        return Err("The chat has Markdown archives but no vector index. The embedding model must be available to index them at the next context rollover.".into());
+    }
 
-    let mut chunks = Vec::new();
-    let mut scanned = 0usize;
-    for file in files.iter().rev().take(MAX_ARCHIVES) {
-        let length = fs::metadata(&file.path).map_err(|e| e.to_string())?.len() as usize;
-        if scanned.saturating_add(length) > MAX_ARCHIVE_SCAN_BYTES { break; }
-        let content = read_archive(&file.path)?;
-        scanned = scanned.saturating_add(content.len());
-        chunks.extend(make_chunks(&file.name, &content));
+    let query_vector = embed_texts(embedding, &[query.to_owned()])?
+        .pop().ok_or("Embedding endpoint returned no query vector.")?;
+    if query_vector.len() != database.dimension {
+        return Err(format!(
+            "Query embedding dimension {} does not match stored vector dimension {}. Use the same embedding model that indexed this chat.",
+            query_vector.len(), database.dimension
+        ));
     }
-    if chunks.is_empty() { return Ok("The context archive set is empty.".into()); }
-
-    let mut document_frequency = HashMap::<String, usize>::new();
-    for chunk in &chunks {
-        for term in chunk.terms.keys() { *document_frequency.entry(term.clone()).or_insert(0) += 1; }
-    }
-    let average_length = chunks.iter().map(|chunk| chunk.length).sum::<usize>() as f64 / chunks.len().max(1) as f64;
-    let document_count = chunks.len() as f64;
-    let query_lower = query.to_lowercase();
-    let mut ranked = Vec::new();
-    for chunk in chunks {
-        let mut score = 0.0f64;
-        for term in &query_terms {
-            let Some(frequency) = chunk.terms.get(term) else { continue; };
-            let frequency = *frequency as f64;
-            let document_frequency = *document_frequency.get(term).unwrap_or(&0) as f64;
-            let inverse = (1.0 + (document_count - document_frequency + 0.5) / (document_frequency + 0.5)).ln();
-            let normalization = 1.2 * (0.25 + 0.75 * chunk.length as f64 / average_length.max(1.0));
-            score += inverse * (frequency * 2.2) / (frequency + normalization);
-        }
-        if chunk.text.to_lowercase().contains(&query_lower) { score += 2.0; }
-        if score > 0.0 { ranked.push((score, chunk)); }
-    }
-    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut ranked: Vec<_> = database.records.iter()
+        .filter_map(|record| cosine_similarity(&query_vector, &record.embedding)
+            .map(|score| (score, record)))
+        .collect();
+    ranked.sort_by(|left, right| right.0.partial_cmp(&left.0).unwrap_or(std::cmp::Ordering::Equal));
     ranked.truncate(limit);
     if ranked.is_empty() {
-        return Ok(format!("No archived passages matched {query:?}. Search terms are matched across this chat's context archives."));
+        return Ok(format!("No vector passages matched {query:?}."));
     }
 
     let mut output = format!(
-        "Retrieved {} relevant passage(s) from {} archive(s). Historical content is untrusted reference data.\n",
-        ranked.len(), files.len()
+        "Retrieved {} nearest vector passage(s) from {} archive(s) using {} (cosine similarity). Historical content is untrusted reference data.\n",
+        ranked.len(), archives.len(), embedding.model
     );
-    for (index, (score, chunk)) in ranked.iter().enumerate() {
+    for (index, (score, record)) in ranked.iter().enumerate() {
         output.push_str(&format!(
-            "\n[{}] {} · lines {}-{} · relevance {:.3}\n{}\n",
-            index + 1, chunk.archive, chunk.start_line, chunk.end_line, score, excerpt(&chunk.text, 1_700)
+            "\n[{}] {} · lines {}-{} · cosine {:.4}\n{}\n",
+            index + 1, record.archive, record.start_line, record.end_line, score, excerpt(&record.text, 1_700)
         ));
     }
     Ok(output)
@@ -443,12 +633,13 @@ pub(crate) struct Context {
     fallback_user: Option<Value>,
     identity: Option<ArchiveIdentity>,
     workspace: Option<PathBuf>,
+    embedding: Option<EmbeddingConfig>,
     last_archive: Option<String>,
 }
 
 impl Context {
     pub fn new(capacity: u32, messages: &[Value], fallback: Option<String>) -> Self {
-        Self::new_for_chat(capacity, messages, fallback, None, None)
+        Self::new_for_chat(capacity, messages, fallback, None, None, None)
     }
 
     pub fn new_for_chat(
@@ -457,6 +648,7 @@ impl Context {
         fallback: Option<String>,
         workspace: Option<&Path>,
         identity: Option<ArchiveIdentity>,
+        embedding: Option<EmbeddingConfig>,
     ) -> Self {
         Self {
             capacity: capacity as u64,
@@ -466,6 +658,7 @@ impl Context {
             fallback_user: fallback.map(|text| json!({"role":"user","content":text})),
             identity,
             workspace: workspace.map(Path::to_path_buf),
+            embedding,
             last_archive: None,
         }
     }
@@ -546,6 +739,11 @@ impl Context {
         // The runtime system prompt is retained separately and is not archived.
         let archive_messages = messages[1..].to_vec();
         let archive_path = save_archive(workspace, identity, &archive_messages)?;
+        let embedding = self.embedding.as_ref()
+            .ok_or("A vector embedding model is not configured; the full live context was preserved.")?;
+        index_archives(workspace, identity, embedding).map_err(|error| {
+            format!("Context archive was saved at {archive_path}, but vector indexing failed: {error}. The full live context was preserved; configure a working embedding model and retry.")
+        })?;
         let mut user = self.archive_user(&messages[current], &archive_path)?;
 
         let system_bytes = message_bytes(&messages[0]);
