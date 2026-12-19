@@ -888,12 +888,11 @@ impl Agenthera {
 fn tool_label<'a>(name: &'a str, description: &'a str) -> (&'a str, &'a str, Glyph) {
     match name {
         "read_file" => ("Read File", "View file contents", Glyph::File),
-        "apply_anchored" => ("Edit File", "Change existing lines", Glyph::Edit),
         "search_files" => ("Search Files", "Find text in workspace", Glyph::Search),
         "run_command" => ("Run Command", "Execute a command", Glyph::Terminal),
         "list_files" => ("List Files", "Explore workspace entries", Glyph::Folder),
         "write_file" => ("Write File", "Create a file", Glyph::Edit),
-        "live_edit" => ("Live Edit", "Preview changes for review", Glyph::Layers),
+        "live_edit" => ("Live Edit", "Stream and save validated edits", Glyph::Layers),
         "chat_history" => ("Chat History", "Read saved conversations", Glyph::History),
         "web_search" => ("Web Search", "Find public web pages", Glyph::Search),
         "web_open" => ("Open Web Page", "Read a public page", Glyph::File),
