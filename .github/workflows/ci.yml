@@ -81,7 +81,7 @@ jobs:
               if line.startswith("+++ b/"):
                   file = line[6:]
               elif line.startswith("@@") and file is not None:
-                  match = re.search(r"\\+(\\d+)(?:,(\\d+))?", line)
+                  match = re.search(r"\+(\d+)(?:,(\d+))?", line)
                   if match:
                       start = int(match.group(1))
                       count = int(match.group(2) or "1")
