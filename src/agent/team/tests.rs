@@ -766,7 +766,10 @@ fn deterministic_errors_and_denials_never_request_advice() {
         "Error: Invalid Bash arguments: bad option"] {
         assert!(!needs_diagnosis("run_command",reason));
     }
-    assert!(needs_diagnosis("stage_proposal","Error: Stale source revision"));
+    assert!(needs_diagnosis(
+        "stage_proposal",
+        "Error: Stale source revision"
+    ));
     assert!(needs_diagnosis("run_command","Exit: exit code: 1"));
     assert_eq!(Settings {reply_tokens:512,..Default::default()}.budget(64),Some(64));
     assert_eq!(Settings {reply_tokens:512,..Default::default()}.budget(-1),Some(512));
@@ -830,7 +833,13 @@ fn legacy_settings_stay_solo_and_team_preference_round_trips() {
     };
     assert!(lead["tools"].is_array());
     let names = lead["tools"].as_array().unwrap();
-    for name in ["read_file", "write_file", "run_command", "chat_history", "web_search"] {
+    for name in [
+        "read_file",
+        "write_file",
+        "run_command",
+        "chat_history",
+        "web_search",
+    ] {
         assert!(names.iter().any(|t| t["function"]["name"] == name), "Missing tool {name} at default context");
     }
     #[cfg(windows)]
