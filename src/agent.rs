@@ -992,7 +992,7 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
     if !config.web_browsing { definitions.retain(|t| !crate::web_browse::is_tool(t["function"]["name"].as_str().unwrap_or(""))); }
     if let Some(scope) = &config.semantic {
         definitions.push(tool("stage_proposal", "Stage one exact source replacement for explicit Semantic Engine review. This does not modify the filesystem. Use the latest read_file revision and exact complete old_text.",
-            json!({"path":path,"language":language,"revision":{"type":"string"},"start":{"type":"integer","minimum":1},"old_text":{"type":"string"},"text":{"type":"string"},"expand_utilities":{"type":"boolean"}}),
+            json!({"path":{"type":"string","description":"Workspace-relative path inside the semantic rule scope."},"language":{"type":"string","description":"Source language for the staged proposal."},"revision":{"type":"string"},"start":{"type":"integer","minimum":1},"old_text":{"type":"string"},"text":{"type":"string"},"expand_utilities":{"type":"boolean"}}),
             &["path","language","revision","old_text","text"]));
         definitions.retain(|t| match t["function"]["name"].as_str() {
             Some("read_file" | "list_files" | "current_time" | "calculator" | "search_context" | "read_context") => true,
@@ -2929,7 +2929,7 @@ impl<'a> FilePreviews<'a> {
             sessions: std::array::from_fn(|_| None), disabled: [false; 16] }
     }
 
-    fn open(&self, id: u64, name: &str, fields: Value, root: &Path) -> Option<FilePreview> {
+    fn open(&self, id: u64, fields: Value, root: &Path) -> Option<FilePreview> {
         if id == 0 { return None; }
         let path = fields["path"].as_str()?;
         let target = writable(root, path).ok()?;
@@ -2963,7 +2963,7 @@ impl<'a> FilePreviews<'a> {
         for part in parts {
             match part {
                 crate::live_draft::Part::Start(fields) => {
-                    self.sessions[index] = self.open(id, name, fields, root);
+                    self.sessions[index] = self.open(id, fields, root);
                     if self.sessions[index].is_none() { self.disabled[index] = true; }
                 }
                 crate::live_draft::Part::Text(text) => {
@@ -5533,6 +5533,7 @@ mod tests {
         let read = ToolExecutionContext::new(&root, &config, "", &tx, &cancel, &gate)
             .execute("read_file", &json!({"path":"package.json"}), 2)
             .unwrap();
+        assert!(read.contains("1|{}"));
 
         fs::create_dir(root.join(".agenthera")).unwrap();
         fs::write(root.join(".agenthera/semantic-state.json"), "{\"workspace\":\"local\"}").unwrap();
