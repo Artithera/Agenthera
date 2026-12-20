@@ -1409,14 +1409,7 @@ fn capture_all_monitors(
         check(shared)?;
         let region = CaptureRegion::full(monitor)?;
         let preview = capture(monitor, region, desktop_origin)?;
-        let captured_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let frame = ViewportFrame {
-            region,
-            image_size: preview.dimensions(),
-        };
+        let frame = ViewportFrame::predicted(region, monitor);
         shared
             .viewports
             .lock()
@@ -1428,12 +1421,11 @@ fn capture_all_monitors(
             .map_err(|_| "Computer screenshot history unavailable.")?
             .record(monitor.clone(), region);
 
-        let (scaled_width, scaled_height) =
-            Preview::quarter_resolution(preview.dimensions().0, preview.dimensions().1);
+        let (scaled_width, scaled_height) = frame.image_size;
         let composite_x = (i64::from(monitor.x) - desktop_left + 2) / 4;
         let composite_y = (i64::from(monitor.y) - desktop_top + 2) / 4;
         details.push(format!(
-            "Monitor {} · {}{}: native desktop bounds ({}, {}) {}x{}; screenshot dimensions {}x{}; DPI {}x{}; captured_at_unix_ms={}; composite rectangle ({}, {}) {}x{}. For a point (x, y) inside this composite rectangle, convert to the monitor's native screenshot with native_x = floor((x - {} + 0.5) * {} / {}) and native_y = floor((y - {} + 0.5) * {} / {}).",
+            "Monitor {} · {}{}: native desktop bounds ({}, {}) {}x{}; composite rectangle ({}, {}) {}x{}; DPI {}x{}.",
             monitor.index,
             monitor.name,
             if monitor.primary { " (primary)" } else { "" },
@@ -1441,21 +1433,12 @@ fn capture_all_monitors(
             monitor.y,
             monitor.width,
             monitor.height,
-            preview.dimensions().0,
-            preview.dimensions().1,
+            composite_x,
+            composite_y,
+            scaled_width,
+            scaled_height,
             monitor.dpi_x,
             monitor.dpi_y,
-            captured_at_unix_ms,
-            composite_x,
-            composite_y,
-            scaled_width,
-            scaled_height,
-            composite_x,
-            monitor.width,
-            scaled_width,
-            composite_y,
-            monitor.height,
-            scaled_height,
         ));
         displays.push((monitor.x, monitor.y, preview));
     }

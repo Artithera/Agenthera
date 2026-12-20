@@ -16,6 +16,8 @@ The existing Chat Completions endpoint accepts images per request. Agenthera use
 
 Type and send a direction in the composer while the task runs. A new direction supersedes pending model output before its desktop action. An action already in progress can finish. Select **Stop** or press **Esc** to stop the task and close live capture.
 
+When no separate embedding model or endpoint is configured, Live desktop saves older conversation context as a text archive. Agenthera can read the archive by filename and keep working with the local vision model.
+
 ## Emergency stop
 
 Press **Esc** at any time while control is active, even when another application has focus. Esc revokes desktop control, cancels the current agent turn and releases keys or mouse buttons held by Agenthera. The in-app Stop control does the same. After Esc, the current task must be started again by the user.
