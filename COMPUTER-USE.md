@@ -14,7 +14,7 @@ Enable desktop control in Settings → Agent, configure a vision model, and sele
 
 The existing Chat Completions endpoint accepts images per request. Agenthera uses the fresh screenshot from a desktop action when one is available and can attach the latest live sample to other requests. Coordinate actions still require the exact screenshot ID delivered to the model.
 
-Type and send a direction in the composer while the task runs. On Windows, select **Mic off** to start dictation with the installed Windows speech recognition language and default microphone. Recognized phrases enter the conversation as user messages. The microphone starts muted, and Agenthera sends text to the model and keeps it in chat history. Audio stays with the local speech recognizer. A new direction supersedes pending model output before its desktop action. An action already in progress can finish. Select **Stop** or press **Esc** to stop the task and close capture and dictation.
+Type and send a direction in the composer while the task runs. A new direction supersedes pending model output before its desktop action. An action already in progress can finish. Select **Stop** or press **Esc** to stop the task and close live capture.
 
 ## Emergency stop
 

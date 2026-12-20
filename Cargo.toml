@@ -36,7 +36,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 time = { version = "0.3", features = ["formatting", "local-offset"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", default-features = false, features = ["Win32_Media_Speech", "Win32_System_Com"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 # Fast local iteration; inference runs in the separately built llama-server.

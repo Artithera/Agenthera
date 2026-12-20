@@ -156,4 +156,4 @@ Third party materials, including [bundled fonts](assets/fonts/README.md), llama.
 
 ## Computer Use
 
-Agenthera can optionally control the native desktop with screenshots, mouse input and keyboard input. Enable Live desktop to see a continuously refreshed monitor preview and give new directions during a task by typing or using Windows dictation. Desktop control is disabled by default, requires explicit approval, and pressing **Esc** globally revokes control and cancels the active task. See [Computer Use documentation](COMPUTER-USE.md) for setup, privacy and platform support.
+Agenthera can optionally control the native desktop with screenshots, mouse input and keyboard input. Enable Live desktop to see a continuously refreshed monitor preview and type new directions during a task. Desktop control is disabled by default, requires explicit approval, and pressing **Esc** globally revokes control and cancels the active task. See [Computer Use documentation](COMPUTER-USE.md) for setup, privacy and platform support.

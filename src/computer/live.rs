@@ -4,11 +4,6 @@
 use super::*;
 use std::collections::VecDeque;
 
-#[cfg(windows)]
-mod speech;
-#[cfg(windows)]
-pub(crate) use speech::{microphone_state, toggle_microphone, MicrophoneState};
-
 const FRAME_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_FRAME_AGE: Duration = Duration::from_secs(1);
 
@@ -16,8 +11,6 @@ const MAX_FRAME_AGE: Duration = Duration::from_secs(1);
 pub(super) struct LiveDesktop {
     latest: Mutex<Option<Arc<Frame>>>,
     directions: Mutex<VecDeque<String>>,
-    #[cfg(windows)]
-    microphone: speech::Microphone,
 }
 
 pub(crate) struct Frame {
@@ -42,11 +35,6 @@ impl Frame {
 }
 
 impl LiveDesktop {
-    pub(super) fn stop_microphone(&self) {
-        #[cfg(windows)]
-        self.microphone.stop();
-    }
-
     fn enqueue(&self, direction: &str) -> Result<(), &'static str> {
         let direction = direction.trim();
         if direction.is_empty() || direction.len() > 8192 {

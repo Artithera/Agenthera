@@ -1679,8 +1679,6 @@ impl Agenthera {
                             self.ide.section = ide::Section::Workspace;
                             self.ide.editor.open_live_computer();
                         }
-                        #[cfg(windows)]
-                        self.live_microphone(ui);
                     }
                     let capacity = self.runtime.connection.as_ref().filter(|_| self.config.managed).map(|c| u64::from(c.context))
                         .unwrap_or(if self.config.managed { u64::from(self.runtime_settings.context) } else { u64::from(self.config.context_capacity) });
@@ -1705,25 +1703,6 @@ impl Agenthera {
             }
         } else if send {
             self.start();
-        }
-    }
-
-    #[cfg(windows)]
-    fn live_microphone(&mut self, ui: &mut egui::Ui) {
-        use crate::computer::MicrophoneState;
-        let state = crate::computer::microphone_state();
-        let (label, help) = match &state {
-            MicrophoneState::Off => ("Mic off", "Turn on Windows speech recognition. Recognized directions are sent to the model as text."),
-            MicrophoneState::Starting => ("Starting mic…", "Click to cancel microphone startup."),
-            MicrophoneState::Listening => ("Listening", "Click to mute the microphone."),
-            MicrophoneState::Stopping => ("Muting…", "Windows speech recognition is closing."),
-            MicrophoneState::Error(error) => ("Mic error", error.as_str()),
-        };
-        if ui.add_enabled(!matches!(state, MicrophoneState::Stopping), egui::Button::new(label).small())
-            .on_hover_text(help).clicked() {
-            if let Err(error) = crate::computer::toggle_microphone() {
-                self.status = error;
-            }
         }
     }
 

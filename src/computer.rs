@@ -12,8 +12,6 @@ use std::{os::windows::process::CommandExt, process::Command};
 mod window;
 mod live;
 pub(crate) use live::{direction_pending, live_active, live_frame, live_observation, send_direction, take_directions};
-#[cfg(windows)]
-pub(crate) use live::{microphone_state, toggle_microphone, MicrophoneState};
 use self::window::NativeWindow;
 use image::{Rgb, RgbImage};
 use serde_json::Value;
@@ -631,7 +629,6 @@ pub fn revoke() {
     if let Some(mut session) = session {
         session.shared.active.store(false, Ordering::Release);
         session.shared.cancelled.store(true, Ordering::Release);
-        if let Some(live) = &session.shared.live { live.stop_microphone(); }
         release_all(&session.shared);
         if let Some(worker) = session.live_worker.take() { worker.thread().unpark(); let _ = worker.join(); }
         if let Some(worker) = session.watcher.take() { let _ = worker.join(); }
@@ -644,7 +641,6 @@ fn emergency(shared: &Shared) {
     shared.active.store(false, Ordering::Release);
     shared.cancelled.store(true, Ordering::Release);
     shared.task_cancel.store(true, Ordering::Release);
-    if let Some(live) = &shared.live { live.stop_microphone(); }
     release_all(shared);
 }
 

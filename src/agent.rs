@@ -21,6 +21,8 @@ mod utility_tests;
 mod file_preview_tests;
 #[cfg(all(test, windows))]
 mod live_edit_tests;
+#[cfg(all(test, windows))]
+mod live_desktop_tests;
 
 #[cfg(any(windows, target_os = "linux"))]
 const OUTPUT_LIMIT: usize = 32_768;
@@ -2542,7 +2544,7 @@ fn execute_computer(
             }
             if !crate::computer::active() {
                 let live_notice = if config.live_desktop {
-                    " Live desktop samples the selected monitor throughout the task and sends snapshots to the model. You can separately enable the microphone. Recognized speech is sent as chat text."
+                    " Live desktop samples the selected monitor throughout the task and sends snapshots to the model."
                 } else { "" };
                 request_approval(tx, cancel, None, "Allow Agenthera to control the desktop".into(),
                     format!("Agenthera sends quarter scale desktop images to your configured vision model. Visible messages, account details and notifications may be exposed. Agenthera can move the pointer, click, type and press keys. Press Esc anywhere to revoke control, cancel the task and release held inputs.{live_notice}"))?;
