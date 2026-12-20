@@ -444,6 +444,7 @@ pub fn read_agent_checked(
         cancel,
         sequential_writes,
         AgentCallbacks {
+            interrupt: None,
             publish,
             tool_delta,
             preflight,
@@ -452,7 +453,8 @@ pub fn read_agent_checked(
     )
 }
 
-pub(crate) struct AgentCallbacks<P, T, F, V> {
+pub(crate) struct AgentCallbacks<'a, P, T, F, V> {
+    pub interrupt: Option<&'a dyn Fn() -> bool>,
     pub publish: P,
     pub tool_delta: T,
     pub preflight: F,
@@ -464,7 +466,7 @@ pub(crate) fn read_agent_with_probabilities<P, T, F, V>(
     event_stream: bool,
     cancel: &AtomicBool,
     sequential_writes: bool,
-    callbacks: AgentCallbacks<P, T, F, V>,
+    callbacks: AgentCallbacks<'_, P, T, F, V>,
 ) -> Result<Completion, String>
 where
     P: FnMut(bool, &str),
@@ -473,16 +475,25 @@ where
     V: FnMut(Vec<TokenProbability>),
 {
     let AgentCallbacks {
+        interrupt,
         mut publish,
         mut tool_delta,
         mut preflight,
         mut probabilities,
     } = callbacks;
+    let check = || {
+        cancelled(cancel)?;
+        if interrupt.is_some_and(|pending| pending()) {
+            return Err("Superseded by a new live direction.".to_owned());
+        }
+        Ok(())
+    };
+    check()?;
     let mut reader = BufReader::new(reader.take(LIMIT + 1));
     if !event_stream {
         let mut body = String::new();
         reader.read_to_string(&mut body).map_err(|e| format!("Model response: {e}"))?;
-        cancelled(cancel)?;
+        check()?;
         if body.len() as u64 > LIMIT { return Err("Model response exceeded size limit.".into()); }
         let v: Value = serde_json::from_str(&body).map_err(|e| format!("Model response: {e}"))?;
         if let Some(e) = v.get("error") { return Err(format!("Model response error: {e}")); }
@@ -522,19 +533,19 @@ where
     let mut data = String::new();
     let mut bytes = 0u64;
     loop {
-        cancelled(cancel)?;
+        check()?;
         line.clear();
         let n = match reader.read_line(&mut line) {
             Ok(n) => n,
             Err(e) => {
-                cancelled(cancel)?;
+                check()?;
                 if matches!(decoder.finish.as_deref(), Some("tool_calls" | "stop" | "length")) {
                     return decoder.finish(&mut publish);
                 }
                 return decoder.interrupted(format!("Model stream: {e}"), &mut publish);
             }
         };
-        cancelled(cancel)?;
+        check()?;
         bytes += n as u64;
         if bytes > LIMIT { return Err("Model stream exceeded size limit.".into()); }
         let line = line.trim_end_matches(['\r', '\n']);
@@ -548,7 +559,7 @@ where
                 // as the next call starts, preserve the first complete write and
                 // close this response. The next model request gets its actual result.
                 if sequential_writes && decoder.finish.is_none() && decoder.calls.len() > 1 && !decoder.completed_write_prefix().is_empty() {
-                    cancelled(cancel)?;
+                    check()?;
                     return Ok(decoder.deferred(&mut publish));
                 }
                 for (index, call) in decoder.calls.iter().enumerate() {
@@ -576,6 +587,33 @@ mod tests {
         s
     }
     fn delta(d: Value) -> Value { json!({"choices":[{"index":0,"delta":d}]}) }
+
+    #[test]
+    fn live_direction_interrupts_stream_before_a_tool_can_be_returned() {
+        use std::cell::Cell;
+
+        let pending = Cell::new(false);
+        let interrupt = || pending.get();
+        let response = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            delta(json!({"tool_calls":[{"index":0,"id":"call_1","type":"function",
+                "function":{"name":"computer","arguments":"{\"action\":\"start\"}"}}]})),
+            json!({"choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}]})
+        );
+        let result = read_agent_with_probabilities(
+            response.as_bytes(), true, &AtomicBool::new(false), false,
+            AgentCallbacks {
+                interrupt: Some(&interrupt),
+                publish: |_: bool, _: &str| {},
+                tool_delta: |_: usize, _: &str, _: &str| pending.set(true),
+                preflight: |_: usize, _: &str, _: &str| Ok(()),
+                probabilities: |_| {},
+            },
+        );
+        assert!(pending.get());
+        assert_eq!(result.err().as_deref(), Some("Superseded by a new live direction."));
+    }
+
     #[test]
     fn token_candidates_are_exact_sorted_and_optional() {
         let choice = json!({"logprobs":{"content":[
@@ -612,6 +650,7 @@ mod tests {
         let result = read_agent_with_probabilities(
             response.as_bytes(), false, &AtomicBool::new(false), false,
             AgentCallbacks {
+                interrupt: None,
                 publish: |_: bool, text: &str| visible.push_str(text),
                 tool_delta: |_: usize, _: &str, _: &str| {},
                 preflight: |_: usize, _: &str, _: &str| Ok(()),
@@ -646,6 +685,7 @@ mod tests {
         let result = read_agent_with_probabilities(
             response.as_bytes(), false, &AtomicBool::new(false), false,
             AgentCallbacks {
+                interrupt: None,
                 publish: |_: bool, _: &str| {},
                 tool_delta: |index: usize, name: &str, args: &str| {
                     drafts.push((index, name.to_owned(), args.to_owned()))

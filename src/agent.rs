@@ -67,6 +67,7 @@ pub struct Config {
     pub screenshot_workspaces: Vec<PathBuf>,
     pub vision: bool,
     pub computer_use_enabled: bool,
+    pub live_desktop: bool,
     pub reasoning: bool,
     #[serde(skip)]
     pub(crate) computer_cancel: Option<Arc<AtomicBool>>,
@@ -94,7 +95,7 @@ impl Default for Config {
             screenshot_workspaces: Vec::new(),
             team_prompts: Default::default(),
             team_settings: Default::default(),
-            vision: false, computer_use_enabled: false, reasoning: true, computer_cancel: None,
+            vision: false, computer_use_enabled: false, live_desktop: false, reasoning: true, computer_cancel: None,
             token_probabilities: false, team_mode: false, instructions: String::new(), context_embedding_endpoint: String::new(), context_embedding_model: String::new(), review: review::Settings::default(), semantic: None,
         }
     }
@@ -199,6 +200,7 @@ pub enum Event {
     ComputerScreenshot {
         images: Vec<(String, egui::ColorImage)>,
     },
+    LiveDirection(String),
     ScreenshotVision {
         id: u64,
         detail: String,
@@ -1042,7 +1044,9 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
     let mut team_update = String::new();
     let mut work = TurnWork::default();
     let mut token_probabilities = config.token_probabilities && config.semantic.is_none();
-    for round in 1..=max_rounds {
+    let mut round = 0;
+    while round < max_rounds {
+        round += 1;
         check_cancel(cancel)?;
         if turn_started.elapsed() >= MAX_TASK_DURATION {
             return Err(format!(
@@ -1050,8 +1054,20 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
                 MAX_TASK_DURATION.as_secs() / 60
             ));
         }
+        if config.live_desktop {
+            for text in crate::computer::take_directions() {
+                messages.push(json!({"role":"user","content":text}));
+                let _ = tx.send(Event::LiveDirection(text));
+                work.stalled = 0;
+                work.recovery.clear();
+                recovery_hint.clear();
+            }
+        }
+        let live_frame = (config.live_desktop && vision && preview.is_none())
+            .then(crate::computer::live_observation).flatten();
         let before = context.count();
-        let extra = if preview.is_some() { 512 } else { 0 }
+        let prompt_has_image = preview.is_some() || live_frame.is_some();
+        let extra = if prompt_has_image { 512 } else { 0 }
             + if verification.reminded { 96 } else { 0 }
             + (recovery_hint.len() as u64).div_ceil(3)
             + if work.stalled > 0 { 96 } else { 0 }
@@ -1103,7 +1119,6 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
             request["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":format!("[Agenthera runtime feedback; continue the original objective]\n{reminder}")}));
         }
         let remaining = context.remaining_output(prompt);
-        let prompt_has_image = preview.is_some();
         if let Some((id, images)) = &preview {
             let frames = images.iter()
                 .map(|(label, image)| (label.clone(), image))
@@ -1117,6 +1132,9 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
                 format!("Sending {} screenshot(s) from the latest Computer Use capture to the model (round {round}).", frames.len())
             };
             let _ = tx.send(Event::ScreenshotVision { id: *id, detail });
+        }
+        if let Some((label, frame)) = &live_frame {
+            request["messages"].as_array_mut().unwrap().push(screenshot::image_messages(&[(label.clone(), &frame.image)]));
         }
         apply_output_budget(&mut request, Some(budget.unwrap_or(remaining).min(remaining)), config.managed);
         let batching = config.batch_tool_calls && length_retries == 0;
@@ -1164,7 +1182,7 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
                 }
                 response
             }
-            Err(ureq::Error::Status(code @ (400 | 413 | 415 | 422 | 500), response)) if preview.is_some() => {
+            Err(ureq::Error::Status(code @ (400 | 413 | 415 | 422 | 500), response)) if prompt_has_image => {
                 status(tx, format!("Inference {round}: HTTP {code} after {:.2}s", request_started.elapsed().as_secs_f64()));
                 let mut body = String::new();
                 let _ = response.into_reader().take(8192).read_to_string(&mut body);
@@ -1180,6 +1198,9 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
                     let _ = tx.send(Event::ScreenshotVision { id, detail: format!("Image request rejected (HTTP {code}); model did not receive a successful image response.") });
                 }
                 if round == max_rounds { return Err(format!("Image request rejected (HTTP {code}). Check the vision projector, runtime logs and context capacity.")); }
+                if crate::computer::live_active() {
+                    return Err(format!("Live desktop image rejected (HTTP {code}). Check the vision model and context capacity."));
+                }
                 vision = false;
                 status(tx, format!("Image request rejected (HTTP {code}). Continuing with text only; check projector and runtime logs."));
                 recovery_hint = "Image request rejected. Use textual measurements only; do not claim to have seen screenshots.".into();
@@ -1212,6 +1233,7 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
             cancel,
             !batching,
             stream::AgentCallbacks {
+                interrupt: config.live_desktop.then_some(&crate::computer::direction_pending as &dyn Fn() -> bool),
                 publish: |reasoning: bool, text: &str| {
                     if !text.is_empty() && first_output.get().is_none() { first_output.set(Some(request_started.elapsed())); }
                     let _ = tx.send(Event::Delta { reasoning, text: text.to_owned(), at: Instant::now() });
@@ -1238,6 +1260,14 @@ Agenthera waits for a cancellation-aware settling interval inside each input act
             },
         );
         check_cancel(cancel)?;
+        if config.live_desktop && crate::computer::direction_pending() {
+            let _ = tx.send(Event::RoundTools);
+            for id in tool_ids.into_iter().filter(|id| *id != 0) {
+                let _ = tx.send(Event::ToolFinished { id, detail: "Superseded by a new live direction before execution.".into(), success: false });
+            }
+            round -= 1;
+            continue;
+        }
         let completion = match decoded {
             Ok(completion) => completion,
             Err(error) => {
@@ -2511,11 +2541,14 @@ fn execute_computer(
                 return Err("Computer Use requires screenshot image delivery. Enable image delivery in model settings and select a compatible vision model before starting.".into());
             }
             if !crate::computer::active() {
+                let live_notice = if config.live_desktop {
+                    " Live desktop samples the selected monitor throughout the task and sends snapshots to the model. You can separately enable the microphone. Recognized speech is sent as chat text."
+                } else { "" };
                 request_approval(tx, cancel, None, "Allow Agenthera to control the desktop".into(),
-                    "Agenthera captures active displays from native pixels and sends quarter-scale previews (25% of native width and height) to the configured inference endpoint. It can optionally isolate a specific application window when necessary. Screenshots are sent to the configured inference endpoint. Visible messages, account details and notifications may be exposed to that model. It can move the pointer, click, type and press keys. Approval is required for every new session. Press Esc at any time, even in another application, to revoke control, cancel this agent turn and release held inputs.".into())?;
+                    format!("Agenthera sends quarter scale desktop images to your configured vision model. Visible messages, account details and notifications may be exposed. Agenthera can move the pointer, click, type and press keys. Press Esc anywhere to revoke control, cancel the task and release held inputs.{live_notice}"))?;
                 check_cancel(cancel)?;
                 let task_cancel = config.computer_cancel.as_ref().ok_or("Computer cancellation is unavailable; restart this task.")?.clone();
-                crate::computer::start(task_cancel)?;
+                crate::computer::start(task_cancel, config.live_desktop)?;
             }
             Ok(r#"Desktop control is active. Press Esc globally at any time to revoke control and cancel this agent turn. Approval succeeded. Next call action=monitors without a monitor argument to capture every display into one orientation composite. Each display is sourced at native resolution, but its attached preview is reduced to 25% of native width and height. Inspect the composite and its monitor mapping; never click using composite coordinates. Before precise interaction, call action=monitors with the selected monitor index. That selected display is also attached at 25% of native width and height, and its exact attached image dimensions define the coordinate frame. Keep monitor:N on every later screenshot, targets, view and input action. Do not multiply screenshot coordinates by four; Agenthera maps them to native physical pixels once. On Windows, inspect UI Automation with action=targets and prefer exact target_id based actions: click_target invokes native control patterns, type with target_id uses ValuePattern.SetValue when supported, and keypress with target_id focuses the element first. Pixel coordinates are fallback only for controls without a usable accessible action; visual clicks use the complete visible bounds and click their center. Use action=windows followed by action=window only when a minimized, hidden, separate or app-scoped client area must be isolated; do not combine window_id and monitor. Every scroll requires integer x and y screenshot pixels inside the intended scrollable area, plus screenshot_id and monitor:N. Every visual input uses the latest screenshot_id and returns one post-action screenshot after a cancellation-aware settle delay. Verify the expected state change and use the new screenshot_id for the next action. Before changing settings, verify the page title, selected entity and settings scope; do not edit a nested channel or role when the user requested server-level settings. Use refresh:true only when the display changed outside Agenthera. Pointer travel uses time-based spherical interpolation (SLERP) from the OS cursor position. Inspect the post-action screenshot before continuing."#.into())
         }
@@ -2525,6 +2558,9 @@ fn execute_computer(
         }
         _ => {
             check_cancel(cancel)?;
+            if config.live_desktop && crate::computer::direction_pending() {
+                return Err("A new live direction arrived before this desktop action. Wait for the new direction and reevaluate the action.".into());
+            }
             if !crate::computer::active() {
                 return Err("Computer control is not active. Call action=start first and obtain explicit user approval; wait for it to report desktop control active, then call action=monitors to capture all displays. No display capture or desktop input was performed.".into());
             }

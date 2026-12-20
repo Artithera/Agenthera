@@ -10,6 +10,10 @@ use serde::Deserialize;
 use std::{os::windows::process::CommandExt, process::Command};
 #[path = "window.rs"]
 mod window;
+mod live;
+pub(crate) use live::{direction_pending, live_active, live_frame, live_observation, send_direction, take_directions};
+#[cfg(windows)]
+pub(crate) use live::{microphone_state, toggle_microphone, MicrophoneState};
 use self::window::NativeWindow;
 use image::{Rgb, RgbImage};
 use serde_json::Value;
@@ -132,6 +136,7 @@ struct Shared {
     selected_window: Arc<Mutex<Option<String>>>,
     window_refresh_required: Arc<Mutex<bool>>,
     monitor_inventory_required: Arc<Mutex<bool>>,
+    live: Option<Arc<live::LiveDesktop>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -491,7 +496,11 @@ impl CaptureHistory {
     }
 }
 
-struct Session { shared: Shared, watcher: Option<thread::JoinHandle<()>> }
+struct Session {
+    shared: Shared,
+    watcher: Option<thread::JoinHandle<()>>,
+    live_worker: Option<thread::JoinHandle<()>>,
+}
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static X11_THREADS_READY: OnceLock<bool> = OnceLock::new();
@@ -537,7 +546,7 @@ fn current() -> Result<Shared, String> {
         .ok_or_else(|| "Computer control is not active. Start a session and obtain permission first.".into())
 }
 
-pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
+pub fn start(task_cancel: Arc<AtomicBool>, live_desktop: bool) -> Result<(), String> {
     if task_cancel.load(Ordering::Acquire) { return Err("Agent task is already cancelled.".into()); }
     #[cfg(windows)]
     ensure_dpi_awareness()?;
@@ -555,6 +564,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
         selected_window: Arc::new(Mutex::new(None)),
         window_refresh_required: Arc::new(Mutex::new(false)),
         monitor_inventory_required: Arc::new(Mutex::new(true)),
+        live: live_desktop.then(|| Arc::new(live::LiveDesktop::default())),
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_state = shared.clone();
@@ -563,7 +573,7 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
     match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(())) => {
             *slot().lock().map_err(|_| "Computer control state unavailable.")? =
-                Some(Session { shared, watcher: Some(watcher) });
+                Some(Session { shared, watcher: Some(watcher), live_worker: None });
             #[cfg(windows)]
             {
                 let overlay = enumerate_monitors().and_then(|monitors| {
@@ -581,6 +591,20 @@ pub fn start(task_cancel: Arc<AtomicBool>) -> Result<(), String> {
                     hide_control_overlay();
                     revoke();
                     return Err("Computer control was revoked during startup.".into());
+                }
+            }
+            if live_desktop {
+                let worker = current().and_then(live::start_capture);
+                match worker {
+                    Ok(worker) => {
+                        if let Some(session) = slot().lock().map_err(|_| "Computer control state unavailable.")?.as_mut() {
+                            session.live_worker = Some(worker);
+                        }
+                    }
+                    Err(error) => {
+                        revoke();
+                        return Err(error);
+                    }
                 }
             }
             Ok(())
@@ -607,7 +631,9 @@ pub fn revoke() {
     if let Some(mut session) = session {
         session.shared.active.store(false, Ordering::Release);
         session.shared.cancelled.store(true, Ordering::Release);
+        if let Some(live) = &session.shared.live { live.stop_microphone(); }
         release_all(&session.shared);
+        if let Some(worker) = session.live_worker.take() { worker.thread().unpark(); let _ = worker.join(); }
         if let Some(worker) = session.watcher.take() { let _ = worker.join(); }
     }
 }
@@ -618,6 +644,7 @@ fn emergency(shared: &Shared) {
     shared.active.store(false, Ordering::Release);
     shared.cancelled.store(true, Ordering::Release);
     shared.task_cancel.store(true, Ordering::Release);
+    if let Some(live) = &shared.live { live.stop_microphone(); }
     release_all(shared);
 }
 
@@ -2972,14 +2999,25 @@ fn capture(
     region: CaptureRegion,
     desktop_origin: (i32, i32),
 ) -> Result<Preview, String> {
+    capture_windows(monitor, region, desktop_origin, (region.width, region.height))
+}
+
+#[cfg(windows)]
+fn capture_windows(
+    monitor: &Monitor,
+    region: CaptureRegion,
+    desktop_origin: (i32, i32),
+    (width, height): (u32, u32),
+) -> Result<Preview, String> {
     region.validate(monitor)?;
-    let (w, h) = (region.width as i32, region.height as i32);
-    if w <= 0 || h <= 0 || w as u64 * h as u64 > 25_000_000 {
+    let (source_width, source_height) = (region.width as i32, region.height as i32);
+    if u64::from(region.width) * u64::from(region.height) > 25_000_000 {
         return Err(format!(
             "Monitor {} viewport capture dimensions exceed the supported limit.",
             monitor.index
         ));
     }
+    let (w, h) = (width as i32, height as i32);
     let (source_x, source_y) = capture_origin(monitor, region, desktop_origin)?;
     let screen = unsafe { GetDC(ptr::null_mut()) };
     if screen.is_null() { return Err("Desktop display context unavailable.".into()); }
@@ -2988,7 +3026,19 @@ fn capture(
     let bmp = unsafe { CreateCompatibleBitmap(screen, w, h) };
     if bmp.is_null() { unsafe { DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); } return Err("Desktop bitmap allocation failed.".into()); }
     let old = unsafe { SelectObject(mem, bmp) };
-    let ok = unsafe { BitBlt(mem, 0, 0, w, h, screen, source_x, source_y, 0x00cc0020) };
+    const SRCCOPY: u32 = 0x00cc0020;
+    let ok = unsafe {
+        if (w, h) == (source_width, source_height) {
+            BitBlt(mem, 0, 0, w, h, screen, source_x, source_y, SRCCOPY)
+        } else {
+            const HALFTONE: i32 = 4;
+            if SetStretchBltMode(mem, HALFTONE) == 0 || SetBrushOrgEx(mem, 0, 0, ptr::null_mut()) == 0 {
+                0
+            } else {
+                StretchBlt(mem, 0, 0, w, h, screen, source_x, source_y, source_width, source_height, SRCCOPY)
+            }
+        }
+    };
     unsafe { SelectObject(mem, old); }
     if ok == 0 {
         unsafe { DeleteObject(bmp); DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); }
@@ -3005,7 +3055,7 @@ fn capture(
     };
     let count = unsafe { GetDIBits(screen, bmp, 0, h as u32, bytes.as_mut_ptr() as *mut c_void, &mut info, 0) };
     unsafe { DeleteObject(bmp); DeleteDC(mem); ReleaseDC(ptr::null_mut(), screen); }
-    if count == 0 { return Err(format!("Reading pixels from monitor {} failed.", monitor.index)); }
+    if count != h { return Err(format!("Reading pixels from monitor {} failed.", monitor.index)); }
     let mut rgb = RgbImage::new(w as u32, h as u32);
     for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
         rgb.put_pixel(i as u32 % w as u32, i as u32 / w as u32, Rgb([pixel[2], pixel[1], pixel[0]]));
@@ -3278,6 +3328,12 @@ extern "system" {
         sx: c_int,
         sy: c_int,
         rop: u32,
+    ) -> c_int;
+    fn SetStretchBltMode(dc: *mut c_void, mode: c_int) -> c_int;
+    fn SetBrushOrgEx(dc: *mut c_void, x: c_int, y: c_int, old: *mut CursorPoint) -> c_int;
+    fn StretchBlt(
+        dest: *mut c_void, dx: c_int, dy: c_int, dw: c_int, dh: c_int,
+        source: *mut c_void, sx: c_int, sy: c_int, sw: c_int, sh: c_int, rop: u32,
     ) -> c_int;
     fn GetDIBits(
         dc: *mut c_void,
@@ -4486,6 +4542,7 @@ mod tests {
             selected_window: Arc::new(Mutex::new(None)),
             window_refresh_required: Arc::new(Mutex::new(false)),
             monitor_inventory_required: Arc::new(Mutex::new(false)),
+            live: None,
         };
         emergency(&shared);
         assert!(!shared.active.load(Ordering::Acquire));
@@ -4507,6 +4564,7 @@ mod tests {
             selected_window: Arc::new(Mutex::new(None)),
             window_refresh_required: Arc::new(Mutex::new(false)),
             monitor_inventory_required: Arc::new(Mutex::new(false)),
+            live: None,
         };
         let held = drain_held(&shared);
         assert_eq!(held.len(), 2);
@@ -4629,6 +4687,7 @@ mod tests {
             selected_window: Arc::new(Mutex::new(None)),
             window_refresh_required: Arc::new(Mutex::new(false)),
             monitor_inventory_required: Arc::new(Mutex::new(false)),
+            live: None,
         };
         let cancel_thread = {
             let task_cancel = task_cancel.clone();

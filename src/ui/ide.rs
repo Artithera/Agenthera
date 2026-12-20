@@ -413,7 +413,10 @@ struct ComputerPreviewTab {
     revision: String,
     title: String,
     screens: Vec<ComputerPreviewImage>,
+    live_sequence: Option<std::time::Instant>,
 }
+
+const LIVE_COMPUTER_TAB: u64 = u64::MAX - 1;
 
 struct ComputerPreviewImage {
     label: String,
@@ -772,18 +775,74 @@ impl Editor {
             revision: crate::history::new_id(),
             title: "Computer Use · Latest".into(),
             screens,
+            live_sequence: None,
         };
+        let watching_live = self.selected.is_some_and(|index| {
+            matches!(self.tabs.get(index), Some(Tab::ComputerPreview(tab)) if tab.id == LIVE_COMPUTER_TAB)
+        });
         if let Some(index) = self.tabs.iter().position(|tab| {
             matches!(tab, Tab::ComputerPreview(existing) if existing.id == u64::MAX)
                 || matches!(tab, Tab::Image(existing) if existing.id == u64::MAX)
         }) {
             self.tabs[index] = Tab::ComputerPreview(preview);
-            self.selected = Some(index);
+            if !watching_live { self.selected = Some(index); }
         } else {
             self.tabs.push(Tab::ComputerPreview(preview));
-            self.selected = Some(self.tabs.len() - 1);
+            if !watching_live { self.selected = Some(self.tabs.len() - 1); }
         }
         self.notice.clear();
+    }
+
+    pub fn open_live_computer(&mut self) {
+        let index = self.tabs.iter().position(|tab| {
+            matches!(tab, Tab::ComputerPreview(preview) if preview.id == LIVE_COMPUTER_TAB)
+        }).unwrap_or_else(|| {
+            self.tabs.push(Tab::ComputerPreview(ComputerPreviewTab {
+                id: LIVE_COMPUTER_TAB,
+                revision: crate::history::new_id(),
+                title: "Live desktop".into(),
+                screens: Vec::new(),
+                live_sequence: None,
+            }));
+            self.tabs.len() - 1
+        });
+        self.selected = Some(index);
+        self.poll_live_computer();
+    }
+
+    pub fn poll_live_computer(&mut self) {
+        if !crate::computer::live_active() {
+            for tab in &mut self.tabs {
+                if let Tab::ComputerPreview(preview) = tab {
+                    if preview.id == LIVE_COMPUTER_TAB {
+                        preview.screens.clear();
+                        preview.live_sequence = None;
+                    }
+                }
+            }
+            return;
+        }
+        let Some(Tab::ComputerPreview(preview)) = self.selected.and_then(|index| self.tabs.get_mut(index)) else { return };
+        if preview.id != LIVE_COMPUTER_TAB { return; }
+        let Some(frame) = crate::computer::live_frame() else {
+            if preview.live_sequence.is_some_and(|time| time.elapsed() >= std::time::Duration::from_secs(1)) {
+                preview.screens.clear();
+                preview.live_sequence = None;
+            }
+            return;
+        };
+        if preview.live_sequence == Some(frame.sequence()) { return; }
+        preview.live_sequence = Some(frame.sequence());
+        let image = frame.image.color_image();
+        if let Some(screen) = preview.screens.first_mut() {
+            if let Some(texture) = &mut screen.texture {
+                texture.set(image.clone(), egui::TextureOptions::LINEAR);
+            }
+            screen.image = image;
+            screen.label = frame.title();
+        } else {
+            preview.screens.push(ComputerPreviewImage { label: frame.title(), image, texture: None });
+        }
     }
 
     pub fn open_image(&mut self, id: u64, title: String, image: egui::ColorImage) {
@@ -1103,12 +1162,21 @@ impl Editor {
         }
         if let Tab::ComputerPreview(preview) = &mut self.tabs[index] {
             let count = preview.screens.len();
+            if count == 0 {
+                ui.label(if crate::computer::live_active() {
+                    "Waiting for a selected monitor. Application windows use the latest screenshot tab."
+                } else {
+                    "Live desktop is stopped."
+                });
+                return None;
+            }
             ui.horizontal(|ui| {
                 icon(ui, Glyph::Layers, 15.0, MUTED);
                 ui.label(RichText::new(&preview.title).size(13.0).color(MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{count} separate display image(s) · Read only"))
+                        RichText::new(if preview.id == LIVE_COMPUTER_TAB { "Read only".into() }
+                            else { format!("{count} separate display image(s) · Read only") })
                             .size(12.0)
                             .color(MUTED),
                     );

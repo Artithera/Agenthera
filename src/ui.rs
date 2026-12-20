@@ -1343,6 +1343,10 @@ impl Agenthera {
                 Event::ComputerScreenshot { images } => {
                     self.ide.editor.open_computer_images(images);
                 }
+                Event::LiveDirection(text) => {
+                    self.sessions[self.selected].messages.push(Message::new("user", text));
+                    self.mark_history(self.selected, true);
+                }
                 Event::ScreenshotVision { id, detail } => {
                     if let Some(card) = self.sessions[self.selected].messages.iter_mut().rev().filter_map(|m| m.tool.as_mut()).find(|t| t.id == id && (t.screenshot_artifact.is_some() || t.name == "computer")) {
                         card.screenshot_vision = Some(detail);
@@ -1648,7 +1652,8 @@ impl Agenthera {
     fn composer_footer(&mut self, ui: &mut egui::Ui, send_key: bool) {
         let busy = self.busy();
         let semantic_busy = self.semantic.active() || (!busy && self.inference_gate.load(Ordering::Acquire));
-        let can_send = !busy && !semantic_busy && !self.draft.trim().is_empty();
+        let live = busy && self.approval.is_none() && crate::computer::live_active();
+        let can_send = (!busy || live) && !semantic_busy && !self.draft.trim().is_empty();
         let mut send = false;
         Frame::default().fill(TEXT_BLOCK).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 7, se: 7 })
             .inner_margin(8).show(ui, |ui| {
@@ -1656,6 +1661,11 @@ impl Agenthera {
                 ui.horizontal(|ui| {
                     ui.menu_button("+", |ui| {
                         self.team_toggle(ui, busy);
+                        if ui.add_enabled(!busy && self.config.computer_use_enabled, Self::composer_button("Live desktop", self.config.live_desktop))
+                            .on_hover_text("Sample the selected monitor during approved Computer Use and accept directions while the task runs.")
+                            .clicked() {
+                            self.config.live_desktop = !self.config.live_desktop;
+                        }
                         if ui.add_enabled(!busy && self.config.managed, egui::Button::new(if self.config.reasoning { "Reasoning enabled" } else { "Reasoning disabled" })).clicked() {
                             self.config.reasoning = !self.config.reasoning;
                         }
@@ -1664,6 +1674,14 @@ impl Agenthera {
                         }
                         if ui.button("Agent settings").clicked() { self.settings_tab = 2; self.settings = true; ui.close(); }
                     }).response.on_hover_text("Task options");
+                    if live {
+                        if ui.small_button("Live view").clicked() {
+                            self.ide.section = ide::Section::Workspace;
+                            self.ide.editor.open_live_computer();
+                        }
+                        #[cfg(windows)]
+                        self.live_microphone(ui);
+                    }
                     let capacity = self.runtime.connection.as_ref().filter(|_| self.config.managed).map(|c| u64::from(c.context))
                         .unwrap_or(if self.config.managed { u64::from(self.runtime_settings.context) } else { u64::from(self.config.context_capacity) });
                     let count = if self.config.managed && self.runtime_settings.auto_inference && self.runtime.connection.is_none() {
@@ -1677,7 +1695,36 @@ impl Agenthera {
                     });
                 });
             });
-        if send { self.start(); }
+        if send && live {
+            match crate::computer::send_direction(&self.draft) {
+                Ok(()) => {
+                    self.draft.clear();
+                    self.mark_history(self.selected, false);
+                }
+                Err(error) => self.status = error.into(),
+            }
+        } else if send {
+            self.start();
+        }
+    }
+
+    #[cfg(windows)]
+    fn live_microphone(&mut self, ui: &mut egui::Ui) {
+        use crate::computer::MicrophoneState;
+        let state = crate::computer::microphone_state();
+        let (label, help) = match &state {
+            MicrophoneState::Off => ("Mic off", "Turn on Windows speech recognition. Recognized directions are sent to the model as text."),
+            MicrophoneState::Starting => ("Starting mic…", "Click to cancel microphone startup."),
+            MicrophoneState::Listening => ("Listening", "Click to mute the microphone."),
+            MicrophoneState::Stopping => ("Muting…", "Windows speech recognition is closing."),
+            MicrophoneState::Error(error) => ("Mic error", error.as_str()),
+        };
+        if ui.add_enabled(!matches!(state, MicrophoneState::Stopping), egui::Button::new(label).small())
+            .on_hover_text(help).clicked() {
+            if let Err(error) = crate::computer::toggle_microphone() {
+                self.status = error;
+            }
+        }
     }
 
     fn team_toggle(&mut self, ui: &mut egui::Ui, busy: bool) {
@@ -1710,6 +1757,7 @@ impl Agenthera {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let busy = self.busy();
+                        let live = busy && self.approval.is_none() && crate::computer::live_active();
                         let mut send_key = false;
                         Frame::default().inner_margin(12).show(ui, |ui| {
                             egui::ScrollArea::vertical().id_salt("draft_edit").max_height(180.0).show(ui, |ui| {
@@ -1717,8 +1765,8 @@ impl Agenthera {
                                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
                                     composer.layout(ui, buf.as_str(), width)
                                 };
-                                let input = ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.draft)
-                                    .hint_text("Ask Agenthera to inspect or change your project…")
+                                let input = ui.add_enabled(!busy || live, egui::TextEdit::multiline(&mut self.draft)
+                                    .hint_text(if live { "Give a direction during this task…" } else { "Ask Agenthera to inspect or change your project…" })
                                     .desired_rows(3).desired_width(f32::INFINITY).frame(Frame::NONE)
                                     .return_key(egui::KeyboardShortcut::new(if chat.ctrl_enter { egui::Modifiers::NONE } else { egui::Modifiers::SHIFT }, egui::Key::Enter))
                                     .layouter(&mut layouter));
@@ -3147,6 +3195,7 @@ fn render_output(
 impl eframe::App for Agenthera {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
+        self.ide.editor.poll_live_computer();
         self.checkpoint_history();
         self.runtime.poll();
         if matches!(self.pending_send, Some(PendingSend::Loading)) {

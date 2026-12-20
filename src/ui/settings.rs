@@ -1084,6 +1084,10 @@ impl Agenthera {
                             &mut self.config.computer_use_enabled,
                             "Enable Agenthera desktop control",
                         ));
+                        ui.add_enabled(!self.busy() && self.config.computer_use_enabled, egui::Checkbox::new(
+                            &mut self.config.live_desktop,
+                            "Enable live desktop by default",
+                        ));
                         muted(ui, "Disabled by default. Every session requires separate approval. Screenshots are sent to the configured vision model; anything visible on screen may be exposed.");
                         muted(ui, if cfg!(windows) {
                             "Windows: per monitor desktop capture and input are supported. Use monitor specific screenshots for accurate targeting. Press Esc globally or use Stop control to revoke access and cancel the task."

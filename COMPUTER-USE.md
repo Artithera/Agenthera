@@ -8,6 +8,14 @@ Enable **Agenthera desktop control** under Settings → Agent. Starting a contro
 
 The model receives desktop screenshots through the configured inference endpoint. This can expose anything visible on the desktop, including private messages, account details and notifications. Enable vision only with an inference endpoint you trust. Desktop screenshots are attached transiently for the next model request and are not persisted in conversation history or debug exports. Typed text is not added to the chat transcript by the computer tool.
 
+## Live desktop
+
+Enable desktop control in Settings → Agent, configure a vision model, and select **Live desktop** in the composer’s **+** menu. Ask Agenthera to use the desktop and approve the control request. **Live view** opens a monitor preview once the agent selects a display. The preview samples up to four times per second, including while the model is responding or an action is settling. Agenthera keeps only the latest live sample in memory. Application window targeting uses the regular screenshot preview.
+
+The existing Chat Completions endpoint accepts images per request. Agenthera uses the fresh screenshot from a desktop action when one is available and can attach the latest live sample to other requests. Coordinate actions still require the exact screenshot ID delivered to the model.
+
+Type and send a direction in the composer while the task runs. On Windows, select **Mic off** to start dictation with the installed Windows speech recognition language and default microphone. Recognized phrases enter the conversation as user messages. The microphone starts muted, and Agenthera sends text to the model and keeps it in chat history. Audio stays with the local speech recognizer. A new direction supersedes pending model output before its desktop action. An action already in progress can finish. Select **Stop** or press **Esc** to stop the task and close capture and dictation.
+
 ## Emergency stop
 
 Press **Esc** at any time while control is active, even when another application has focus. Esc revokes desktop control, cancels the current agent turn and releases keys or mouse buttons held by Agenthera. The in-app Stop control does the same. After Esc, the current task must be started again by the user.
