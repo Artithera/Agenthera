@@ -98,7 +98,7 @@ fn live_desktop_approval_capture_steering_and_stop_end_to_end() {
     listener.set_nonblocking(true).unwrap();
     let config = Config {
         endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
-        context_capacity: 32_768,
+        context_capacity: 8_192,
         max_tokens: 512,
         workspace_memory: false,
         computer_use_enabled: true,
@@ -135,6 +135,20 @@ fn live_desktop_approval_capture_steering_and_stop_end_to_end() {
     call(socket, "displays", "computer", json!({"action":"monitors"}));
     let (socket, body) = request(&listener);
     assert!(image_evidence(&body).contains("all displays"));
+    call(
+        socket,
+        "wait",
+        "computer",
+        json!({"action":"wait","monitor":0,"duration_ms":10}),
+    );
+    let (socket, body) = request(&listener);
+    assert!(image_evidence(&body).contains("monitor 0"));
+    assert!(body["messages"].as_array().unwrap().iter().any(|message| {
+        message["tool_call_id"] == "wait"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Waited"))
+    }));
     call(
         socket,
         "select",
